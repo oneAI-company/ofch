@@ -15,53 +15,17 @@ use ofch_core::mcp_host::{pass_on, Change, McpHost};
 use ofch_core::sandbox::redact_secrets;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
 
 type Emit = Arc<dyn Fn(Value) + Send + Sync>;
 
-/// An app opened from the Dock gets a short PATH without `npx` or `uvx`, so ask the user's own shell once.
-fn shell_path() -> Option<OsString> {
-    static PATH: OnceLock<Option<OsString>> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
-        let mut cmd = Command::new(shell);
-        cmd.args(["-lic", "printf '\\n%s' \"$PATH\""]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-        #[cfg(unix)]
-        unsafe {
-            std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
-                libc::setsid();
-                Ok(())
-            });
-        }
-        let mut child = cmd.spawn().ok()?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while child.try_wait().ok()?.is_none() {
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let out = child.wait_with_output().ok()?.stdout;
-        String::from_utf8_lossy(&out).lines().last().filter(|p| p.contains('/')).map(OsString::from)
-    })
-    .clone()
-}
-
 /// Servers that run on this Mac start in the same sandbox as the agent's commands.
 fn launch(data_dir: &Path, readonly_folders: &[PathBuf], trust: bool) -> Launch {
-    let local = mcp::load_servers().values().any(|s| s["command"].is_string());
-    Launch {
-        wrap: sandbox_wrap(data_dir, readonly_folders, trust),
-        path: if local { shell_path() } else { None },
-        ..Launch::default()
-    }
+    crate::shell_path::ready(); // for `npx` and `uvx`
+    Launch { wrap: sandbox_wrap(data_dir, readonly_folders, trust), ..Launch::default() }
 }
 
 /// Tools the user allowed for one chat. Kept next to the approvals, where the agent cannot write.

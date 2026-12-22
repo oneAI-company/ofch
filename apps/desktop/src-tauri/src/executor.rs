@@ -755,6 +755,7 @@ pub fn exec_bash_scrubbed(
     let _ = fs::create_dir_all(logs_dir);
 
     let bin_dir = ensure_cli_trampolines(data_dir);
+    crate::shell_path::ready();
     let base_path = std::env::var("PATH").unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".into());
 
     let script_path = home_dir.join(format!("exec-{}.sh", random_hex(4)));
@@ -1266,6 +1267,7 @@ pub fn exec_bash_host_approved(
     let _ = fs::create_dir_all(logs_dir);
     let real_home = get_real_home_dir();
     let bin_dir = ensure_cli_trampolines(data_dir);
+    crate::shell_path::ready();
     let base_path = std::env::var("PATH")
         .unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".into());
 
