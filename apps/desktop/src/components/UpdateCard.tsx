@@ -121,7 +121,7 @@ export function UpdateSettings({ updater }: { updater: Updater }) {
               ? "Restart to finish the update."
               : info
                 ? `Version ${info.version} is available.`
-                : "Checks oneai.company at launch and once a day.";
+                : "Checks oneai.company at launch and every hour.";
   const hasUpdate = phase === "available" || phase === "failed";
   return (
     <div className="update-settings">

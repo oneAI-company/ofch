@@ -3,10 +3,13 @@
 
 use crate::RuntimeHandle;
 use serde::Serialize;
+use std::time::Duration;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::Mutex;
+
+const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The update found by the last check, kept so that installing uses exactly what the user saw.
 #[derive(Default)]
@@ -27,7 +30,9 @@ pub struct DownloadProgress {
 
 #[tauri::command]
 pub(crate) async fn check_for_update(app: AppHandle, found: State<'_, FoundUpdate>) -> Result<Option<UpdateInfo>, String> {
-    let update = app.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| e.to_string())?;
+    let updater = app.updater().map_err(|e| e.to_string())?;
+    // A connection that hangs, for example after the Mac was asleep, would block every later check
+    let update = tokio::time::timeout(CHECK_TIMEOUT, updater.check()).await.map_err(|_| "timed out")?.map_err(|e| e.to_string())?;
     let info = update.as_ref().map(|u| UpdateInfo {
         version: u.version.clone(),
         current_version: u.current_version.clone(),

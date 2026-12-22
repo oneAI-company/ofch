@@ -8,7 +8,7 @@ One AI Harness is designed from day one for token-billed enterprise engineering 
 - **No raw corporate LLM keys on developer laptops:** Organization Vertex AI service accounts, Anthropic, OpenAI, and AWS Bedrock keys live strictly in Google Cloud Secret Manager on One AI Company Cloud and are never transmitted to desktop clients.
 - **Native macOS Keychain storage:** Desktop session JWTs, per-device HMAC signing keys, and optional BYOK keys are stored exclusively in Apple's encrypted macOS Keychain (`company.oneai.harness` via `Security.framework`). Plaintext secrets are never written to `~/.one-ai-company-ofch/settings.json`; legacy entries are automatically migrated and scrubbed on launch.
 - **Strict filesystem permissions:** Local data directories (`~/.one-ai-company-ofch/`, `sessions/`) enforce `0700` permissions; local state and transcript files enforce `0600`.
-- **Signed updates:** The app asks `oneai.company` for a newer version at launch and once a day (can be turned off in Settings). It installs a package only after you click, and only if the package carries a valid signature from our update key. The public half of that key is built into the app.
+- **Signed updates:** The app asks `oneai.company` for a newer version at launch and every hour (can be turned off in Settings). It installs a package only after you click, and only if the package carries a valid signature from our update key. The public half of that key is built into the app.
 - **Server-side orchestration:** Prompt assembly, cost optimization, and tool safety gates execute strictly on One AI Company Cloud (`POST /api/v1/agent/step`) — zero orchestration IP or Python scripts are shipped inside the macOS bundle.
 
 ---
