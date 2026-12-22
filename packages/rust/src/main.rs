@@ -1918,6 +1918,59 @@ fn print_help(theme: &Theme) {
     );
 }
 
+/// Reads the flags into `opts` and returns the prompt. Everything after `--` belongs to the prompt.
+fn read_flags(args: &[String], opts: &mut RunOpts, theme: &mut Theme) -> Result<String, String> {
+    let mut prompt: Vec<&str> = Vec::new();
+    let mut rest = args.iter().map(String::as_str).peekable();
+    while let Some(arg) = rest.next() {
+        if arg == "--" {
+            prompt.extend(rest);
+            break;
+        }
+        let (name, attached) = match arg.split_once('=') {
+            Some((name, value)) if arg.starts_with('-') => (name, Some(value)),
+            _ => (arg, None),
+        };
+        // A prompt can start with a dash too, for example a list. A flag has no spaces in its name.
+        if name == "-" || !name.starts_with('-') || name.contains(char::is_whitespace) {
+            prompt.push(arg);
+            continue;
+        }
+        let mut value = || {
+            let value = attached.or_else(|| rest.next_if(|next| !next.starts_with("--")));
+            value.filter(|v| !v.is_empty()).ok_or(format!("{name} needs a value."))
+        };
+        match (name, attached) {
+            ("-m" | "--model", _) => opts.model = value()?.to_string(),
+            ("-e" | "--effort", _) => opts.effort = value()?.to_string(),
+            ("-w" | "--workspace", _) => opts.workspace = PathBuf::from(value()?),
+            ("-f" | "--file", _) => opts.files.push(PathBuf::from(value()?)),
+            ("--theme", _) => *theme = find_theme(value()?),
+            ("--max-turns", _) => {
+                let v = value()?;
+                let turns = v.parse().ok().filter(|n| *n > 0);
+                opts.max_turns = turns.ok_or(format!("--max-turns needs a whole number like 20, not \"{v}\"."))?;
+            }
+            ("--max-cost", _) => {
+                let v = value()?;
+                let usd = v.parse().ok().filter(|n: &f64| n.is_finite() && *n >= 0.0);
+                opts.max_cost = Some(usd.ok_or(format!("--max-cost needs a number like 0.50, not \"{v}\"."))?);
+            }
+            ("-c" | "--continue", None) => opts.continue_session = true,
+            ("--resume", None) => opts.resume_session = true,
+            ("--json", None) => opts.json_mode = true,
+            ("--notify", None) => opts.notify = true,
+            ("--confirm", None) => opts.confirm_bash = true,
+            ("--trust" | "--sandbox", None) => {} // see `trust_setting`
+            ("--timestamps", None) => opts.show_timestamps = true,
+            ("--auto-check", None) => opts.auto_check = true,
+            ("--no-browser", None) => opts.no_browser = true,
+            _ => return Err(format!("Unknown option {arg}. If it belongs to the prompt, put -- in front of the prompt.")),
+        }
+    }
+    Ok(prompt.join(" ").trim().to_string())
+}
+
 fn trust_setting(args: &[String], saved: &serde_json::Map<String, Value>) -> bool {
     match args.iter().rev().find(|a| *a == "--trust" || *a == "--sandbox") {
         Some(flag) => flag == "--trust",
@@ -1946,12 +1999,14 @@ fn main() {
 fn run_cli(args: Vec<String>) -> i32 {
     let saved_cfg = load_config();
     let mut theme = saved_theme();
+    // What follows `--` is the prompt
+    let flags = args.split(|a| a == "--").next().unwrap_or_default();
 
-    if args.iter().any(|a| a == "-h" || a == "--help") {
+    if flags.iter().any(|a| a == "-h" || a == "--help") {
         print_help(&theme);
         return 0;
     }
-    if args.iter().any(|a| a == "-v" || a == "--version") {
+    if flags.iter().any(|a| a == "-v" || a == "--version") {
         println!("ofch {VERSION}");
         return 0;
     }
@@ -2042,7 +2097,7 @@ fn run_cli(args: Vec<String>) -> i32 {
         no_browser: false,
         notify: saved_cfg.get("notify").and_then(|v| v.as_bool()).unwrap_or(false),
         confirm_bash: false,
-        trust: trust_setting(&args, &saved_cfg),
+        trust: trust_setting(flags, &saved_cfg),
         mcp_allowed: HashSet::new(),
         show_timestamps: saved_cfg.get("timestamps").and_then(|v| v.as_bool()).unwrap_or(false),
         auto_check: saved_cfg.get("auto_check").and_then(|v| v.as_bool()).unwrap_or(true),
@@ -2051,33 +2106,14 @@ fn run_cli(args: Vec<String>) -> i32 {
         cancel: Arc::new(AtomicBool::new(false)),
     };
 
-    let mut prompt_parts = Vec::new();
-    let mut i = 0;
-    if args.first().map(|s| s.as_str()) == Some("exec") {
-        opts.exec_mode = true;
-        i = 1;
-    }
-    while i < args.len() {
-        match args[i].as_str() {
-            "-m" | "--model" if i + 1 < args.len() => { opts.model = args[i + 1].clone(); i += 2; }
-            "-e" | "--effort" if i + 1 < args.len() => { opts.effort = args[i + 1].clone(); i += 2; }
-            "-w" | "--workspace" if i + 1 < args.len() => { opts.workspace = PathBuf::from(&args[i + 1]); i += 2; }
-            "-f" | "--file" if i + 1 < args.len() => { opts.files.push(PathBuf::from(&args[i + 1])); i += 2; }
-            "--theme" if i + 1 < args.len() => { theme = find_theme(&args[i + 1]); i += 2; }
-            "--max-turns" if i + 1 < args.len() => { opts.max_turns = args[i + 1].parse().unwrap_or(DEFAULT_MAX_TURNS); i += 2; }
-            "--max-cost" if i + 1 < args.len() => { opts.max_cost = args[i + 1].parse().ok(); i += 2; }
-            "-c" | "--continue" => { opts.continue_session = true; i += 1; }
-            "--resume" => { opts.resume_session = true; i += 1; }
-            "--json" => { opts.json_mode = true; i += 1; }
-            "--notify" => { opts.notify = true; i += 1; }
-            "--confirm" => { opts.confirm_bash = true; i += 1; }
-            "--trust" | "--sandbox" => { i += 1; }
-            "--timestamps" => { opts.show_timestamps = true; i += 1; }
-            "--auto-check" => { opts.auto_check = true; i += 1; }
-            "--no-browser" => { opts.no_browser = true; i += 1; }
-            other => { prompt_parts.push(other.to_string()); i += 1; }
+    opts.exec_mode = args.first().is_some_and(|a| a == "exec");
+    let mut prompt = match read_flags(&args[opts.exec_mode as usize..], &mut opts, &mut theme) {
+        Ok(prompt) => prompt,
+        Err(e) => {
+            eprintln!("{e} Nothing was run.");
+            return 2;
         }
-    }
+    };
 
     // A saved session needs the full path, or `-c` cannot find it later
     opts.workspace = std::path::absolute(&opts.workspace).unwrap_or(opts.workspace);
@@ -2091,7 +2127,6 @@ fn run_cli(args: Vec<String>) -> i32 {
         opts.confirm_bash |= saved_cfg.get("confirm").and_then(|v| v.as_bool()).unwrap_or(default);
     }
     let piped = read_piped_stdin();
-    let mut prompt = prompt_parts.join(" ").trim().to_string();
     if !piped.is_empty() {
         let trimmed = truncate_middle(&piped, MAX_OUTPUT_CHARS);
         prompt = if prompt.is_empty() { trimmed } else { format!("{prompt}\n\n<stdin>\n{trimmed}\n</stdin>") };

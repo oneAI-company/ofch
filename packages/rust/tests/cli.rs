@@ -237,3 +237,31 @@ fn continue_stays_in_this_folder() {
     assert!(s.run(&["exec", "-w", s.dir.join("link").to_str().unwrap(), "-c", "go on"]).status.success());
     assert_eq!(s.requests()[2]["thread_id"], s.requests()[1]["thread_id"]);
 }
+
+#[test]
+fn wrong_flags_stop_before_anything_runs() {
+    let s = Setup::new(vec![answer("Done.")]);
+    for args in [
+        vec!["--max-cost=0,5"],
+        vec!["--max-cost", "$0.50"],
+        vec!["--max-cost", "-1"],
+        vec!["--max-turns=0"],
+        vec!["--max-turns", "1.5"],
+        vec!["--maxcost", "1"],
+        vec!["--json=yes"],
+        vec!["--model"],
+    ] {
+        let mut all = vec!["exec", "go"];
+        all.extend(&args);
+        let out = s.run(&all);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert_eq!(text(&out.stderr).trim().lines().count(), 1, "{args:?}: {}", text(&out.stderr));
+    }
+    assert!(s.requests().is_empty());
+
+    fs::create_dir(s.dir.join("project/sub")).unwrap();
+    assert!(s.run(&["exec", "--max-cost=0.5", "--model=m-1", "--workspace=sub", "--", "why", "does", "--json", "fail"]).status.success());
+    let sent = s.requests()[0].clone();
+    assert_eq!((sent["max_cost_usd"].as_f64(), sent["model"].as_str(), sent["prompt"].as_str()), (Some(0.5), Some("m-1"), Some("why does --json fail")));
+    assert!(sent["workspace_meta"]["workspace_dir"].as_str().unwrap().ends_with("/project/sub"));
+}
