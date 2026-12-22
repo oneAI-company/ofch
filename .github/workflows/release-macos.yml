@@ -17,7 +17,9 @@ permissions:
 
 jobs:
   build-macos:
-    runs-on: macos-latest
+    # Intel on purpose: GitHub often has no free Apple Silicon Mac and then drops the job after 15 minutes.
+    # The app is still built for Apple Silicon.
+    runs-on: macos-26-intel
     timeout-minutes: 90
     permissions:
       contents: write
@@ -76,7 +78,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-dmg
-          path: target/release/bundle/dmg/*.dmg
+          path: target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
           retention-days: 3
 
       - name: Add the app to the draft release
@@ -84,7 +86,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          BUNDLE=../../target/release/bundle
+          BUNDLE=../../target/aarch64-apple-darwin/release/bundle
           cp "$BUNDLE"/dmg/*.dmg "$RUNNER_TEMP/One-Fucking-Cheap-Harness-aarch64.dmg"
           gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/One-Fucking-Cheap-Harness-aarch64.dmg" \
             "$BUNDLE"/updater/*.app.tar.gz "$BUNDLE"/updater/desktop.json --clobber

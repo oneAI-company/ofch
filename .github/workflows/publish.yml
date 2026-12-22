@@ -118,10 +118,10 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-26-intel
             target: aarch64-apple-darwin
             asset: ofch-macos-arm64
-          - os: macos-latest
+          - os: macos-26-intel
             target: x86_64-apple-darwin
             asset: ofch-macos-x64
           - os: ubuntu-latest
