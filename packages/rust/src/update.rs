@@ -1,4 +1,4 @@
-//! Daily "is there a newer version?" check. The npm, PyPI and Rust CLIs share the cached answer.
+//! Hourly "is there a newer version?" check. The npm, PyPI and Rust CLIs share the cached answer.
 //! The feed only supplies version numbers. The update commands are fixed in here.
 
 use crate::config::config_dir;
@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const FEED_URL: &str = "https://oneai.company/updates/ofch.json";
-const INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
-const RETRY_MS: u64 = 60 * 60 * 1000;
+const INTERVAL_MS: u64 = 60 * 60 * 1000;
+const RETRY_MS: u64 = 2 * 60 * 1000;
 const CHANNELS: [&str; 4] = ["npm", "pypi", "crates", "github"];
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -89,7 +89,7 @@ fn fetch_latest() -> Option<Value> {
     Some(Value::Object(latest))
 }
 
-/// Refresh the cache in the background when it is older than a day. Never delays the command.
+/// Refresh the cache in the background when it is older than an hour. Never delays the command.
 pub fn start(args: &[String]) {
     let set = |k: &str| env::var(k).is_ok_and(|v| !v.is_empty());
     let scripted = matches!(args.first().map(String::as_str), Some("exec" | "acp" | "mcp"))

@@ -1486,11 +1486,11 @@ async function runTurnLoop(prompt, opts, state) {
 }
 
 // ── Update notice ───────────────────────────────────────────────────────────
-// Asks oneai.company once a day which version is current. The npm, PyPI and Rust CLIs share the
+// Asks oneai.company once an hour which version is current. The npm, PyPI and Rust CLIs share the
 // cached answer. The feed only supplies version numbers; the update commands are fixed in here.
 const UPDATE_FEED_URL = "https://oneai.company/updates/ofch.json";
-const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
-const UPDATE_RETRY_MS = 60 * 60 * 1000;
+const UPDATE_INTERVAL_MS = 60 * 60 * 1000;
+const UPDATE_RETRY_MS = 2 * 60 * 1000;
 const UPDATE_CHANNELS = ["npm", "pypi", "crates", "github"];
 
 let updateChecksOn = false;
@@ -2349,7 +2349,7 @@ ${bold("Options")}
 
 ${bold("Environment")}
   ${dim("OFCH_API_URL")}                       One AI Cloud base URL ${dim(`(default: ${DEFAULT_API_URL})`)}
-  ${dim("OFCH_NO_UPDATE_CHECK=1")}             Don't look for new versions once a day
+  ${dim("OFCH_NO_UPDATE_CHECK=1")}             Don't look for new versions every hour
   ${dim("ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY")}  Optional transient BYOK keys
 `);
 }

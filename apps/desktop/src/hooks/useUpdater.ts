@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isTauri } from "../lib/api";
+import { createUpdateSchedule, FIRST_CHECK_MS, TICK_MS } from "../lib/updateTiming";
 
 export interface UpdateInfo {
   version: string;
@@ -27,13 +28,12 @@ export interface Updater {
   /** Whether the card should be on screen. */
   visible: boolean;
   setAutomatic: (on: boolean) => void;
-  checkNow: () => Promise<void>;
+  checkNow: () => Promise<boolean>;
   install: () => Promise<void>;
   restart: () => Promise<void>;
   later: () => void;
 }
 
-const FIRST_CHECK_MS = 8_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const AUTO_KEY = "oneai.updates.automatic";
 const SNOOZE_KEY = "oneai.updates.snooze";
@@ -53,7 +53,7 @@ function isSnoozed(version: string): boolean {
 }
 
 /**
- * Looks for a new version shortly after launch and once a day, and installs it when asked.
+ * Looks for a new version shortly after launch and every hour, also after the Mac was asleep, and installs it when asked.
  * `runningTasks` decides whether an installed update may restart the app right away.
  */
 export function useUpdater(runningTasks: number): Updater {
@@ -69,19 +69,22 @@ export function useUpdater(runningTasks: number): Updater {
   const runningRef = useRef(runningTasks);
   runningRef.current = runningTasks;
 
-  const check = useCallback(async (manual: boolean) => {
-    if (!isTauri() || ["checking", "downloading", "ready"].includes(phaseRef.current)) return;
+  /** False if the feed could not be read. */
+  const check = useCallback(async (manual: boolean): Promise<boolean> => {
+    if (!isTauri() || ["checking", "downloading", "ready"].includes(phaseRef.current)) return true;
     const before = phaseRef.current;
     if (manual) setPhase("checking");
     try {
       const found = await call<UpdateInfo | null>("check_for_update");
-      if (["downloading", "ready"].includes(phaseRef.current)) return;
+      if (["downloading", "ready"].includes(phaseRef.current)) return true;
       setInfo(found);
       setPhase(found ? "available" : "current");
       setVisible(Boolean(found) && (manual || !isSnoozed(found!.version)));
+      return true;
     } catch {
       // A background check that fails (offline, feed down) is not worth interrupting anyone for.
       setPhase(manual ? "unreachable" : before);
+      return false;
     }
   }, []);
 
@@ -92,11 +95,16 @@ export function useUpdater(runningTasks: number): Updater {
 
   useEffect(() => {
     if (!automatic || (import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV) return;
-    const first = window.setTimeout(() => void check(false), FIRST_CHECK_MS);
-    const daily = window.setInterval(() => void check(false), DAY_MS);
+    const schedule = createUpdateSchedule(() => check(false));
+    const runIfDue = () => void schedule();
+    const first = window.setTimeout(runIfDue, FIRST_CHECK_MS + 100);
+    const ticks = window.setInterval(runIfDue, TICK_MS);
+    // Timers slow down or stop while the window is hidden
+    window.addEventListener("focus", runIfDue);
     return () => {
       window.clearTimeout(first);
-      window.clearInterval(daily);
+      window.clearInterval(ticks);
+      window.removeEventListener("focus", runIfDue);
     };
   }, [automatic, check]);
 

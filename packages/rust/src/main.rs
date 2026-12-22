@@ -1733,7 +1733,7 @@ fn print_help(theme: &Theme) {
   {}                         Show this help\n\n\
 {}\n\
   {}                       One AI Cloud base URL {}\n\
-  {}             Don't look for new versions once a day\n\
+  {}             Don't look for new versions every hour\n\
   {}  Optional transient BYOK keys\n",
         badge1(theme, c),
         bold("OFCH", c),

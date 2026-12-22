@@ -1,4 +1,4 @@
-"""Daily "is there a newer version?" check. The npm, PyPI and Rust CLIs share the cached answer.
+"""Hourly "is there a newer version?" check. The npm, PyPI and Rust CLIs share the cached answer.
 
 The feed only supplies version numbers. The update commands are fixed in here.
 """
@@ -17,8 +17,8 @@ from typing import Any
 from . import __version__
 
 FEED_URL = "https://oneai.company/updates/ofch.json"
-INTERVAL_MS = 24 * 60 * 60 * 1000
-RETRY_MS = 60 * 60 * 1000
+INTERVAL_MS = 60 * 60 * 1000
+RETRY_MS = 2 * 60 * 1000
 CHANNELS = ("npm", "pypi", "crates", "github")
 _VERSION = re.compile(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})", re.ASCII)
 
@@ -79,7 +79,7 @@ def _refresh(previous: dict[str, Any], now_ms: int) -> None:
 
 
 def start() -> None:
-    """Refresh the cache in the background when it is older than a day. Never delays the command."""
+    """Refresh the cache in the background when it is older than an hour. Never delays the command."""
     if not enabled():
         return
     cache, now_ms = read_cache(), int(time.time() * 1000)
