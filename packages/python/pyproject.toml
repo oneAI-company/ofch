@@ -26,7 +26,7 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://ofch.dev"
+Homepage = "https://oneai.company/harness"
 Repository = "https://github.com/oneAI-company/ofch"
 Benchmarks = "https://oneai.company/benchmark"
 

@@ -318,7 +318,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p = argparse.ArgumentParser(
         prog="ofch",
-        description=f"OFCH (One Fucking Cheap Harness) v{__version__} - by One AI Company (https://ofch.dev)",
+        description=f"OFCH (One Fucking Cheap Harness) v{__version__} - by One AI Company (https://oneai.company/harness)",
     )
     p.add_argument("-v", "--version", action="version", version=f"ofch {__version__}")
     p.add_argument("-m", "--model", default=DEFAULT_MODEL, help=f"Model ID (default: {DEFAULT_MODEL})")
