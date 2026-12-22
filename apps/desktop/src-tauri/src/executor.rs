@@ -44,6 +44,7 @@ struct RunControlInner {
     active_model: String,
     active_effort: String,
     steer_queue: Vec<String>,
+    after_stop: Vec<String>,
 }
 
 impl RunControl {
@@ -55,6 +56,7 @@ impl RunControl {
                 active_model: model,
                 active_effort: effort,
                 steer_queue: Vec::new(),
+                after_stop: Vec::new(),
             }),
         }
     }
@@ -93,6 +95,15 @@ impl RunControl {
     pub fn pop_steers(&self) -> Vec<String> {
         let mut g = self.inner.lock().unwrap();
         std::mem::take(&mut g.steer_queue)
+    }
+
+    /// A message that came after Stop, while this run was still ending. It starts the next run.
+    pub fn push_after_stop(&self, text: String) {
+        self.inner.lock().unwrap().after_stop.push(text);
+    }
+
+    pub fn pop_after_stop(&self) -> Vec<String> {
+        std::mem::take(&mut self.inner.lock().unwrap().after_stop)
     }
 }
 
@@ -1834,6 +1845,9 @@ pub async fn run_thin_turn_loop(
                 }
             }
             contents.push(json!({ "role": "user", "parts": steer_content_parts }));
+            // The next step can fail, so save it now
+            write_transcript_atomic(&transcript_path, &contents);
+            write_transcript_atomic(&last_good_path, &contents);
             let mut steer_hist = json!({
                 "kind": "user",
                 "text": steers.iter().map(|s| format!("[User steer]: {s}")).collect::<Vec<_>>().join("\n"),
@@ -1897,9 +1911,24 @@ pub async fn run_thin_turn_loop(
             project_rules.add_to(meta);
         }
 
-        let step_res = match cloud.agent_step(settings, &step_payload, &model_id).await {
-            Ok(v) => v,
-            Err(err) => {
+        let stopped = async {
+            while !control.abort_flag.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let answer = tokio::select! {
+            biased;
+            res = cloud.agent_step(settings, &step_payload, &model_id) => Some(res),
+            _ = stopped => None,
+        };
+        let step_res = match answer {
+            Some(Ok(v)) => v,
+            None => {
+                status = "aborted".into();
+                emit(json!({ "type": "aborted" }));
+                break;
+            }
+            Some(Err(err)) => {
                 status = format!("error_{}", err.status);
                 final_text = err.message.clone();
                 ui_history.push(json!({

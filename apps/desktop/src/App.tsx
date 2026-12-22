@@ -2497,12 +2497,34 @@ export default function App() {
                         <div className="queued-tray-head">
                           <span>
                             Queued ({activeThread.queued_prompts!.length}) ·{" "}
-                            {isWaiting ? "Waiting on timer" : "Waiting on active run"}
+                            {isRunning
+                              ? "Waiting on active run"
+                              : isWaiting
+                                ? "Waiting on timer"
+                                : "On hold until your next message"}
                           </span>
                         </div>
                         {activeThread.queued_prompts!.map((qp, qIdx) => (
                           <div key={qIdx} className="queued-tray-row">
                             <span className="queued-tray-text">{qp}</span>
+                            {!isRunning && !isWaiting && (
+                              <button
+                                type="button"
+                                className="queued-tray-send"
+                                title="Send this message now"
+                                onClick={async () => {
+                                  if (!cloudStatus?.signed_in) return openSignInScreen();
+                                  try {
+                                    await api.sendQueuedMessage(activeThread.id, qIdx);
+                                  } catch (err) {
+                                    notify(err instanceof Error ? err.message : "Failed sending message");
+                                  }
+                                  await refreshActiveDetails(activeThread.id);
+                                }}
+                              >
+                                Send
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="queued-tray-rm"

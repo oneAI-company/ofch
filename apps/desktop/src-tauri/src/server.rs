@@ -477,7 +477,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/threads/:thread_id/uploads",
             post(h_upload_thread_attachment).layer(axum::extract::DefaultBodyLimit::max(70 * 1024 * 1024)),
         )
-        .route("/api/threads/:thread_id/queued/:idx", delete(h_delete_queued_message))
+        .route("/api/threads/:thread_id/queued/:idx", delete(h_delete_queued_message).post(h_send_queued_message))
         .route("/api/threads/:thread_id/timers", get(h_list_timers).post(h_create_timer))
         .route("/api/threads/:thread_id/timers/:timer_id", delete(h_cancel_timer))
         .route("/api/threads/:thread_id/timers/:timer_id/wake", post(h_wake_timer))
@@ -1521,19 +1521,22 @@ fn new_run_control(state: &AppState, thread_id: &str) -> Arc<RunControl> {
     ctrl
 }
 
+/// Keep a message until the active run has ended. After Stop it starts then, and otherwise it waits its turn.
+fn queue_behind(state: &AppState, ctrl: &RunControl, thread_id: &str, prompt: String) {
+    if ctrl.abort_flag.load(Ordering::Relaxed) {
+        ctrl.push_after_stop(prompt);
+    } else {
+        state.followups.lock().unwrap().entry(thread_id.to_string()).or_default().push_back(prompt);
+    }
+}
+
 /// Claim the thread for a new run, or queue `prompt` when one is already active. Check and claim
 /// happen under one `active_runs` lock, so two quick sends can never start two runs.
 fn claim_or_queue_run(state: &AppState, thread_id: &str, prompt: &str) -> Option<Arc<RunControl>> {
     let ctrl = new_run_control(state, thread_id);
     let mut active = state.active_runs.lock().unwrap();
-    if active.contains_key(thread_id) {
-        state
-            .followups
-            .lock()
-            .unwrap()
-            .entry(thread_id.to_string())
-            .or_default()
-            .push_back(prompt.to_string());
+    if let Some(running) = active.get(thread_id) {
+        queue_behind(state, running, thread_id, prompt.to_string());
         return None;
     }
     active.insert(thread_id.to_string(), ctrl.clone());
@@ -1673,11 +1676,16 @@ fn spawn_background_run(state: Arc<AppState>, thread_id: String, initial_prompt:
             // is either queued before we look, or sees the thread as free.
             let next = {
                 let mut active = state.active_runs.lock().unwrap();
-                let queued = if done_ok && !has_armed_timer {
-                    state.followups.lock().unwrap().get_mut(&thread_id).and_then(|q| q.pop_front())
-                } else {
-                    None
-                };
+                let mut followups = state.followups.lock().unwrap();
+                let queue = followups.entry(thread_id.clone()).or_default();
+                let after_stop = ctrl.pop_after_stop();
+                let stopped = ctrl.abort_flag.load(Ordering::Relaxed);
+                let go_on = !after_stop.is_empty() || (done_ok && !stopped && !has_armed_timer);
+                // What the run has not read comes before the rest of the queue
+                for p in after_stop.into_iter().chain(ctrl.pop_steers()).rev() {
+                    queue.push_front(p);
+                }
+                let queued = if go_on { queue.pop_front() } else { None };
                 if queued.is_some() {
                     active.insert(thread_id.clone(), next_ctrl.clone());
                 } else {
@@ -1944,18 +1952,12 @@ async fn h_send_message(
             if let Some(e) = req.effort {
                 ctrl.set_effort(e);
             }
-            if req.mode == "steer" {
+            if req.mode == "steer" && !ctrl.abort_flag.load(Ordering::Relaxed) {
                 ctrl.push_steer(prompt.clone());
                 state.broadcast(json!({ "type": "steered", "thread_id": thread_id, "text": prompt }));
                 return Json(json!({ "queued": false, "steered": true })).into_response();
             }
-            state
-                .followups
-                .lock()
-                .unwrap()
-                .entry(thread_id.clone())
-                .or_default()
-                .push_back(prompt);
+            queue_behind(&state, ctrl, &thread_id, prompt);
             state.broadcast(json!({ "type": "thread_updated", "thread_id": thread_id }));
             return Json(json!({ "queued": true, "steered": false })).into_response();
         }
@@ -2002,6 +2004,19 @@ async fn h_delete_queued_message(
         state.broadcast(json!({ "type": "thread_updated", "thread_id": thread_id }));
     }
     Json(json!({ "ok": true, "removed": removed })).into_response()
+}
+
+/// Start a run with a message that is on hold.
+async fn h_send_queued_message(
+    State(state): State<Arc<AppState>>,
+    AxPath((thread_id, idx)): AxPath<(String, usize)>,
+) -> Response {
+    let prompt = state.followups.lock().unwrap().get_mut(&thread_id).and_then(|q| q.remove(idx));
+    let Some(prompt) = prompt else {
+        return err_resp(StatusCode::NOT_FOUND, "Queued message not found");
+    };
+    let started = spawn_background_run(state, thread_id, prompt);
+    Json(json!({ "started": started })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -2146,12 +2161,13 @@ async fn h_abort_thread(State(state): State<Arc<AppState>>, AxPath(thread_id): A
         let map = state.active_runs.lock().unwrap();
         if let Some(ctrl) = map.get(&thread_id) {
             ctrl.abort_flag.store(true, Ordering::Relaxed);
+            // Queued messages stay, but none of them starts on its own after Stop
+            state.followups.lock().unwrap().entry(thread_id.clone()).or_default().extend(ctrl.pop_after_stop());
             true
         } else {
             false
         }
     };
-    state.followups.lock().unwrap().remove(&thread_id);
     if !had_active {
         if let Some(mut t) = state.store.get_thread(&thread_id) {
             if t.get("status").and_then(|v| v.as_str()) == Some("running") {
@@ -3449,6 +3465,95 @@ mod tests {
                 assert!(!own || fs::read_to_string(&file).unwrap() != "OTHER", "{}", file.display());
             }
         }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Wait until the cloud has been asked `n` times.
+    async fn when_asked(seen: &Mutex<Vec<Value>>, n: usize) {
+        for _ in 0..200 {
+            if seen.lock().unwrap().len() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the cloud was not asked {n} times");
+    }
+
+    fn prompts(seen: &Mutex<Vec<Value>>) -> Vec<String> {
+        seen.lock().unwrap().iter().map(|r| r["prompt"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn test_stop_cancels_the_step_and_keeps_every_message() {
+        // Answers to "slow ..." take far longer than this test waits
+        let slow = |p: &Value| if p["prompt"].as_str().unwrap().starts_with("slow") { 20_000 } else { 0 };
+        let (url, seen) = mock_cloud(move |_, p| (slow(p), 200, model_says("Done.", &[]))).await;
+        let (state, tmp) = app_with_thread(&url);
+        let stop = || async { drop(h_abort_thread(State(state.clone()), AxPath("thr-1".into())).await) };
+
+        send(&state, "slow start", "send").await;
+        when_asked(&seen, 1).await;
+        send(&state, "a steer", "steer").await;
+        send(&state, "a follow-up", "queue").await;
+        let t = Instant::now();
+        stop().await;
+        let thread = when_idle(&state).await;
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        // Nothing starts on its own, and both messages are still there
+        assert_eq!(thread["status"], "aborted");
+        assert_eq!(thread["queued_prompts"], json!(["a steer", "a follow-up"]));
+        assert_eq!(prompts(&seen), ["slow start"]);
+        send(&state, "next", "send").await;
+        assert_eq!(when_idle(&state).await["queued_prompts"], json!([]));
+        assert_eq!(prompts(&seen)[1..], ["next", "a steer", "a follow-up"]);
+
+        // A message that comes after Stop, while the run is still ending, starts a new run
+        send(&state, "slow again", "send").await;
+        when_asked(&seen, 5).await;
+        send(&state, "before", "queue").await;
+        stop().await;
+        send(&state, "after", "steer").await;
+        assert_eq!(when_idle(&state).await["queued_prompts"], json!([]));
+        assert_eq!(prompts(&seen)[5..], ["after", "before"]);
+
+        // Unless Stop is pressed once more
+        send(&state, "slow end", "send").await;
+        when_asked(&seen, 8).await;
+        stop().await;
+        send(&state, "too late", "send").await;
+        stop().await;
+        assert_eq!(when_idle(&state).await["queued_prompts"], json!(["too late"]));
+        assert_eq!(prompts(&seen).len(), 8);
+        h_send_queued_message(State(state.clone()), AxPath(("thr-1".into(), 0))).await;
+        assert_eq!(when_idle(&state).await["queued_prompts"], json!([]));
+        assert_eq!(prompts(&seen)[8..], ["too late"]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_a_steer_is_never_lost() {
+        let (url, seen) = mock_cloud(|n, _| match n {
+            0 => (300, 200, model_says("Done.", &[])),
+            2 => (300, 200, model_says("", &[("bash", json!({ "command": "echo hi" }))])),
+            3 => (0, 500, json!({ "detail": "out of order" })),
+            _ => (0, 200, model_says("Done.", &[])),
+        })
+        .await;
+        let (state, tmp) = app_with_thread(&url);
+
+        // Sent while the model writes its last answer: it becomes the next message
+        send(&state, "one", "send").await;
+        when_asked(&seen, 1).await;
+        send(&state, "two", "steer").await;
+        assert_eq!(when_idle(&state).await["status"], "done");
+        assert_eq!(prompts(&seen), ["one", "two"]);
+
+        // Read by the run just before a step that fails: it is in the saved history
+        send(&state, "three", "send").await;
+        when_asked(&seen, 3).await;
+        send(&state, "four", "steer").await;
+        assert_eq!(when_idle(&state).await["status"], "error_500");
+        assert!(transcript(&state).contains("four"));
         let _ = fs::remove_dir_all(&tmp);
     }
 

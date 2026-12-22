@@ -166,6 +166,8 @@ export const api = {
     }),
   deleteQueuedMessage: (id: string, idx: number) =>
     req<{ ok: boolean; removed: boolean }>(`/api/threads/${id}/queued/${idx}`, { method: "DELETE" }),
+  sendQueuedMessage: (id: string, idx: number) =>
+    req<{ started: boolean }>(`/api/threads/${id}/queued/${idx}`, { method: "POST" }),
   listTimers: (id: string) => req<{ timers: ThreadTimer[] }>(`/api/threads/${id}/timers`),
   cancelTimer: (id: string, timerId: string) =>
     req<{ ok: boolean; cancelled: number }>(`/api/threads/${id}/timers/${encodeURIComponent(timerId)}`, { method: "DELETE" }),
