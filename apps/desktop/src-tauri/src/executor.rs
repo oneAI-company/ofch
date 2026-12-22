@@ -213,7 +213,7 @@ fn function_response(name: &str, exit_code: i32, output: &str) -> Value {
 }
 
 /// One answer for every call in `model_content`, in the same order, because providers refuse anything else.
-/// `answers[i]` belongs to `ran[i]`. A call that is not in `ran` was blocked, and the model is told so.
+/// `answers[i]` belongs to `ran[i]`. A call that is not in `ran` was blocked, and `notice` says why.
 fn answer_every_call(model_content: &Value, ran: &[Value], answers: Vec<Value>, notice: &str) -> Vec<Value> {
     let args = |c: &Value| c.get("args").filter(|a| !a.is_null()).cloned().unwrap_or_else(|| json!({}));
     let calls = function_calls(model_content);
@@ -226,8 +226,10 @@ fn answer_every_call(model_content: &Value, ran: &[Value], answers: Vec<Value>, 
             *slot = left.iter().position(|(c, _)| same(c)).map(|i| left.remove(i).1);
         }
     }
-    let reason = if notice.is_empty() { String::new() } else { format!(" {notice}") };
-    let blocked = format!("[Not run: blocked by a safety policy.{reason}]");
+    let blocked = match notice {
+        "" => "[Not run]".to_string(),
+        why => format!("[Not run: blocked by a safety policy. {why}]"),
+    };
     let answered = found.into_iter().zip(calls);
     answered.map(|(a, c)| a.unwrap_or_else(|| function_response(tool_name(c), 126, &blocked))).collect()
 }
@@ -2060,7 +2062,9 @@ pub async fn run_thin_turn_loop(
                 emit(json!({ "type": "error", "turn": turn_num, "error": final_text }));
                 break;
             }
-            status = "done".into();
+            // For an answer that is cut off or refused, the text already says why and what the user can do
+            let complete = step_res.get("stop_reason").and_then(|v| v.as_str()).unwrap_or("").is_empty();
+            status = if complete { "done" } else { "incomplete_reply" }.into();
             contents.push(model_content);
             turn_record["transcript_len"] = json!(contents.len());
             write_transcript_atomic(&transcript_path, &contents);
@@ -2069,7 +2073,7 @@ pub async fn run_thin_turn_loop(
             // Auto-mark final in_progress step(s) done when no pending/failed steps remain,
             // and clear stale checklists from earlier runs when this run finished cleanly without
             // touching update_steps or pausing for host approval.
-            let mut cur_steps = read_plan_steps(&sess);
+            let mut cur_steps = if complete { read_plan_steps(&sess) } else { Vec::new() };
             if !cur_steps.is_empty() && !steps_updated_this_run && read_pending_host_approval(&sess).is_none() {
                 write_plan_steps(&sess, &[]);
                 emit(json!({ "type": "steps_updated", "turn": turn_num, "steps": [] }));
@@ -2080,7 +2084,11 @@ pub async fn run_thin_turn_loop(
             ui_history.push(turn_record.clone());
             let _ = atomic_write_json(&history_path, &Value::Array(ui_history.clone()));
             emit(json!({ "type": "turn_end", "turn_record": turn_record, "_prev_cost": prev_cost }));
-            emit(json!({ "type": "final", "turn": turn_num, "cost_usd": run_cost, "text": final_text.chars().take(300).collect::<String>() }));
+            if complete {
+                emit(json!({ "type": "final", "turn": turn_num, "cost_usd": run_cost, "text": final_text.chars().take(300).collect::<String>() }));
+            } else {
+                emit(json!({ "type": "error", "turn": turn_num, "error": "The answer is not complete." }));
+            }
             break;
         }
 

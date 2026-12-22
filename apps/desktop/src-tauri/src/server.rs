@@ -3635,6 +3635,11 @@ mod tests {
             let out = match p["prompt"].as_str().unwrap() {
                 "endless" => model_says("", &[("update_steps", json!({ "steps": [] }))]),
                 "silent" => model_says("", &[]),
+                "long" => {
+                    let mut out = model_says("Half of it. The answer was cut off.", &[]);
+                    out["stop_reason"] = json!("output_limit");
+                    out
+                }
                 _ => model_says("Done.", &[]),
             };
             // Long enough for "later" to arrive before the run ends
@@ -3643,7 +3648,7 @@ mod tests {
         .await;
         let (state, tmp) = app_with_thread(&url);
         let mut events = state.sse_tx.subscribe();
-        for (prompt, status, steps) in [("endless", "step_limit", 40), ("silent", "empty_reply", 1)] {
+        for (prompt, status, steps) in [("endless", "step_limit", 40), ("silent", "empty_reply", 1), ("long", "incomplete_reply", 1)] {
             seen.lock().unwrap().clear();
             send(&state, prompt, "send").await;
             when_asked(&seen, 1).await;
@@ -3660,7 +3665,8 @@ mod tests {
         while let Ok(ev) = events.try_recv() {
             said.extend(ev["error"].as_str().map(String::from));
         }
-        assert_eq!(said, ["Stopped after 40 steps. Continue to go on.", "The model sent an empty answer."]);
+        let early = ["Stopped after 40 steps. Continue to go on.", "The model sent an empty answer.", "The answer is not complete."];
+        assert_eq!(said, early);
         // Providers refuse an empty message in the history
         let saved: Vec<Value> = serde_json::from_str(&transcript(&state)).unwrap();
         assert!(saved.iter().all(|e| e["parts"].as_array().is_some_and(|p| !p.is_empty())));

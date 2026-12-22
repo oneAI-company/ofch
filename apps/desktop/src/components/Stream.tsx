@@ -36,6 +36,7 @@ const STOP_NOTES: Record<string, string> = {
   daily_cap: "Run paused: daily spend cap reached. You can change it in Settings.",
   step_limit: "Run paused: it reached the limit of steps for one run.",
   empty_reply: "Run stopped: the model sent an empty answer.",
+  incomplete_reply: "Run stopped: the answer is not complete.",
 };
 
 const STARTERS = [
