@@ -59,6 +59,7 @@ import {
   resolveActiveTheme,
 } from "./lib/themes";
 import { formatAgentCompletionReport } from "./lib/voiceTools";
+import { visibleText } from "./lib/visibleText";
 
 interface VoiceRequest {
   title: string;
@@ -971,6 +972,20 @@ export default function App() {
   useEffect(() => {
     setAttachedFiles([]);
   }, [activeThread?.id]);
+
+  async function approveMcpChange(threadId: string, apr: Thread["pending_approval"], always: boolean) {
+    if (!apr) return;
+    setApprovingId(apr.id);
+    try {
+      const res = await api.approveHostCommand(threadId, apr.id, always);
+      notify(res.ok ? `${apr.tool} done: agent continuing` : `${apr.tool} failed: agent continuing`);
+      await refreshActiveDetails(threadId);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Approval failed");
+    } finally {
+      setApprovingId(null);
+    }
+  }
 
   async function toggleTrustMode(forceValue?: boolean) {
     const next = typeof forceValue === "boolean" ? forceValue : !settings?.trust_mode;
@@ -2341,7 +2356,8 @@ export default function App() {
                               letterSpacing: "0.04em",
                             }}
                           >
-                            HOST CREDENTIAL APPROVAL · {activeThread.pending_approval.blocked_path}
+                            {activeThread.pending_approval.kind === "mcp" ? "MCP CHANGE" : "HOST CREDENTIAL APPROVAL"} ·{" "}
+                            {activeThread.pending_approval.blocked_path}
                           </span>
                         </div>
                         <div style={{ fontSize: 13, color: "var(--ink-primary)", lineHeight: 1.4 }}>
@@ -2359,11 +2375,13 @@ export default function App() {
                             color: "var(--ink-primary)",
                             whiteSpace: "pre-wrap",
                             wordBreak: "break-all",
-                            maxHeight: 84,
+                            maxHeight: activeThread.pending_approval.kind === "mcp" ? 220 : 84,
                             overflowY: "auto",
                           }}
                         >
-                          {activeThread.pending_approval.command}
+                          {activeThread.pending_approval.kind === "mcp"
+                            ? `${activeThread.pending_approval.tool} ${visibleText(JSON.stringify(activeThread.pending_approval.args, null, 2))}`
+                            : activeThread.pending_approval.command}
                         </code>
                         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
                           <button
@@ -2378,11 +2396,23 @@ export default function App() {
                               setActiveThread((prev) =>
                                 prev?.pending_approval?.id === apr.id ? { ...prev, pending_approval: null } : prev,
                               );
-                              notify("Host approval dismissed");
+                              notify(apr.kind === "mcp" ? "Change dismissed" : "Host approval dismissed");
                             }}
                           >
                             Dismiss
                           </button>
+                          {activeThread.pending_approval.kind === "mcp" ? (
+                            <button
+                              type="button"
+                              className="ghost-btn"
+                              disabled={approvingId === activeThread.pending_approval.id}
+                              style={{ height: 30, fontSize: 12.5 }}
+                              title={`Run it, and don't ask again for ${activeThread.pending_approval.tool} in this chat`}
+                              onClick={() => void approveMcpChange(activeThread.id, activeThread.pending_approval, true)}
+                            >
+                              Always in this chat
+                            </button>
+                          ) : (
                           <button
                             type="button"
                             className="ghost-btn"
@@ -2412,6 +2442,7 @@ export default function App() {
                             <Zap size={12} />
                             <span>Enable Trust &amp; run</span>
                           </button>
+                          )}
                           <button
                             type="button"
                             className="send-btn"
@@ -2420,6 +2451,7 @@ export default function App() {
                             onClick={async () => {
                               const apr = activeThread.pending_approval;
                               if (!apr) return;
+                              if (apr.kind === "mcp") return approveMcpChange(activeThread.id, apr, false);
                               setApprovingId(apr.id);
                               try {
                                 const res = await api.approveHostCommand(activeThread.id, apr.id);
@@ -2437,8 +2469,10 @@ export default function App() {
                             }}
                           >
                             {approvingId === activeThread.pending_approval.id
-                              ? "Running on host…"
-                              : "Approve & run once on host"}
+                              ? "Running…"
+                              : activeThread.pending_approval.kind === "mcp"
+                                ? "Allow once"
+                                : "Approve & run once on host"}
                           </button>
                         </div>
                       </div>

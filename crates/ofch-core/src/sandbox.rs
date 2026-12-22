@@ -110,7 +110,11 @@ fn seatbelt_profile(home: Option<&Path>, data_dir: &Path, readonly_dirs: &[PathB
 
     let denied_dirs = with_resolved(join_all(&homes, CREDENTIAL_DIRS).chain(join_all(&data, PRIVATE_DATA_SUBDIRS)));
     let denied_files = with_resolved(
-        join_all(&homes, CREDENTIAL_FILES).chain(join_all(&data, PRIVATE_DATA_FILES)).chain(private_files.iter().cloned()),
+        join_all(&homes, CREDENTIAL_FILES)
+            .chain(join_all(&data, PRIVATE_DATA_FILES))
+            // The agent reaches MCP servers through `mcp_host`, so it never needs these, not even in trust mode
+            .chain([crate::mcp::config_path(), crate::mcp_auth::store_path()])
+            .chain(private_files.iter().cloned()),
     );
     let read_only = with_resolved(
         join_all(&data, &["bin"])

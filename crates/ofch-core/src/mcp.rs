@@ -1,0 +1,537 @@
+//! MCP client, shared by the CLI and the Mac app. Both use the same `mcp.json` and the same logins.
+//!
+//! Tool definitions never go into the prompt, because they would be paid for on every turn. The agent runs
+//! `ofch mcp ...` in its shell when it needs a server, and `mcp_host` answers that from outside the sandbox.
+
+use crate::mcp_auth;
+use reqwest::blocking::Client;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The folder with our settings: `$XDG_CONFIG_HOME/ofch` or `~/.config/ofch`.
+pub fn config_dir() -> PathBuf {
+    let base = std::env::var("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|_| {
+        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+        PathBuf::from(home).join(".config")
+    });
+    base.join("ofch")
+}
+
+/// Whether the agent can be told about a server with this name. It ends up in the prompt and in shell commands.
+pub fn valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && !name.starts_with('-') && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.@-".contains(c))
+}
+
+/// How to start servers that run on this computer, and when to give up.
+#[derive(Clone, Default)]
+pub struct Launch {
+    /// The words that start the sandbox, or nothing
+    pub wrap: Vec<String>,
+    /// The Mac app has a short PATH, so it passes the one from the user's shell
+    pub path: Option<OsString>,
+    /// Set when nobody waits for the answer any more
+    pub stop: Arc<AtomicBool>,
+}
+
+pub fn config_path() -> PathBuf {
+    config_dir().join("mcp.json")
+}
+
+pub fn load_servers() -> Map<String, Value> {
+    fs::read_to_string(config_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("mcpServers").or(Some(&v)).and_then(|x| x.as_object()).cloned())
+        .unwrap_or_default()
+}
+
+pub fn save_servers(servers: &Map<String, Value>) -> Result<(), String> {
+    let p = config_path();
+    let target = fs::canonicalize(&p).unwrap_or(p);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let body = serde_json::to_string_pretty(&json!({ "mcpServers": servers })).map_err(|e| e.to_string())? + "\n";
+    fs::write(&target, body).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+pub fn server_names() -> Vec<String> {
+    load_servers().keys().cloned().collect()
+}
+
+/// One MCP connection: `initialize` first, then any number of requests.
+enum Connection {
+    Http { client: Client, url: String, headers: Vec<(String, String)>, token: Option<String>, session: Option<String>, version: String },
+    Stdio { child: Child, stdin: Option<ChildStdin>, lines: mpsc::Receiver<String>, stop: Arc<AtomicBool> },
+}
+
+const MCP_VERSION: &str = "2025-06-18";
+const STDIO_TIMEOUT: Duration = Duration::from_secs(290);
+
+fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": MCP_VERSION,
+        "capabilities": {},
+        "clientInfo": { "name": "ofch", "version": env!("CARGO_PKG_VERSION") }
+    })
+}
+
+fn string_map(cfg: &Value, key: &str) -> Vec<(String, String)> {
+    let Some(map) = cfg.get(key).and_then(|v| v.as_object()) else { return Vec::new() };
+    map.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()
+}
+
+/// The answer to request `id` from a stream of server-sent events. The server may send other messages first and may
+/// keep the stream open afterwards.
+fn read_sse_answer(stream: impl BufRead, id: u64) -> Result<Value, String> {
+    let mut data = String::new();
+    for line in stream.lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if let Some(part) = line.strip_prefix("data:") {
+            if !data.is_empty() {
+                data.push('\n');
+            }
+            data.push_str(part.strip_prefix(' ').unwrap_or(part));
+        } else if line.is_empty() {
+            match serde_json::from_str::<Value>(&data) {
+                Ok(msg) if msg["id"] == json!(id) => return Ok(msg),
+                _ => data.clear(),
+            }
+        }
+    }
+    match serde_json::from_str::<Value>(&data) {
+        Ok(msg) if msg["id"] == json!(id) => Ok(msg),
+        _ => Err("The MCP server closed the connection without an answer.".into()),
+    }
+}
+
+impl Connection {
+    fn open(cfg: &Value, launch: &Launch) -> Result<Self, String> {
+        let mut conn = if let Some(url) = cfg.get("url").and_then(|v| v.as_str()) {
+            let headers = string_map(cfg, "headers");
+            let own_login = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
+            Connection::Http {
+                client: Client::builder().timeout(Duration::from_secs(120)).build().map_err(|e| e.to_string())?,
+                url: url.to_string(),
+                headers,
+                token: if own_login { None } else { mcp_auth::token(url) },
+                session: None,
+                version: MCP_VERSION.to_string(),
+            }
+        } else {
+            let cmd = cfg.get("command").and_then(|v| v.as_str()).ok_or("MCP server missing `command` or `url`")?;
+            let args = cfg.get("args").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let mut words = launch.wrap.iter().map(String::as_str).chain([cmd]).chain(args.iter().filter_map(|a| a.as_str()));
+            let mut command = Command::new(words.next().unwrap_or(cmd));
+            command.args(words);
+            if let Some(path) = &launch.path {
+                command.env("PATH", path);
+            }
+            if !launch.wrap.is_empty() && std::env::var_os("NPM_CONFIG_USERCONFIG").is_none() {
+                command.env("NPM_CONFIG_USERCONFIG", "/dev/null"); // npx stops when it cannot read ~/.npmrc
+            }
+            // Its own group, so that `npx` and the server it starts end together
+            #[cfg(unix)]
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+            let mut child = command
+                .envs(string_map(cfg, "env"))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Failed spawning MCP server `{cmd}`: {e}"))?;
+            let stdin = child.stdin.take();
+            let reader = BufReader::new(child.stdout.take().ok_or("No stdout")?);
+            let (tx, lines) = mpsc::channel();
+            std::thread::spawn(move || reader.lines().map_while(Result::ok).try_for_each(|line| tx.send(line)));
+            Connection::Stdio { child, stdin, lines, stop: launch.stop.clone() }
+        };
+        let hello = conn.request(1, "initialize", initialize_params())?;
+        if let (Connection::Http { version, .. }, Some(v)) = (&mut conn, hello["protocolVersion"].as_str()) {
+            *version = v.to_string();
+        }
+        conn.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), None)?;
+        Ok(conn)
+    }
+
+    fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value, String> {
+        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let answer = self.send(&msg, Some(id))?;
+        match answer.get("error") {
+            Some(err) => Err(format!("MCP error: {}", err["message"].as_str().map_or_else(|| err.to_string(), String::from))),
+            None => Ok(answer.get("result").cloned().unwrap_or(Value::Null)),
+        }
+    }
+
+    /// Send a message. With an `id`, wait for the answer to it.
+    fn send(&mut self, msg: &Value, id: Option<u64>) -> Result<Value, String> {
+        match self {
+            Connection::Http { client, url, headers, token, session, version } => {
+                let post = |token: &Option<String>| {
+                    let mut req = client.post(url.as_str()).header("Accept", "application/json, text/event-stream");
+                    if msg["method"] != json!("initialize") {
+                        req = req.header("MCP-Protocol-Version", version.as_str());
+                    }
+                    if let Some(s) = &*session {
+                        req = req.header("Mcp-Session-Id", s.as_str());
+                    }
+                    for (k, v) in headers.iter() {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    if let Some(t) = token {
+                        req = req.bearer_auth(t);
+                    }
+                    req.json(msg).send().map_err(|e| e.to_string())
+                };
+                let mut resp = post(token)?;
+                if resp.status().as_u16() == 401 {
+                    // The token can end early, for example after a password change
+                    if let Some(new) = token.as_deref().and_then(|old| mcp_auth::renew(url, old).ok()) {
+                        *token = Some(new);
+                        resp = post(token)?;
+                    }
+                }
+                let status = resp.status();
+                if status.as_u16() == 401 {
+                    return Err(login_hint(url));
+                }
+                if !status.is_success() {
+                    let text: String = resp.text().unwrap_or_default().chars().take(400).collect();
+                    return Err(format!("HTTP {status}: {text}"));
+                }
+                if let Some(s) = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()) {
+                    *session = Some(s.to_string());
+                }
+                let Some(id) = id else { return Ok(Value::Null) };
+                let is_stream = resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|t| t.starts_with("text/event-stream"));
+                if is_stream {
+                    read_sse_answer(BufReader::new(resp), id)
+                } else {
+                    resp.json().map_err(|_| "This address did not answer like an MCP server.".to_string())
+                }
+            }
+            Connection::Stdio { stdin, lines, stop, .. } => {
+                const STOPPED: &str = "The MCP server stopped without an answer. Run its command by hand to see why.";
+                let pipe = stdin.as_mut().ok_or(STOPPED)?;
+                writeln!(pipe, "{msg}").and_then(|_| pipe.flush()).map_err(|_| STOPPED.to_string())?;
+                let Some(id) = id else { return Ok(Value::Null) };
+                let deadline = Instant::now() + STDIO_TIMEOUT;
+                loop {
+                    match lines.recv_timeout(Duration::from_millis(100)) {
+                        // Servers also send log messages and notifications
+                        Ok(line) => match serde_json::from_str::<Value>(line.trim()) {
+                            Ok(v) if v["id"] == json!(id) && v.get("method").is_none() => return Ok(v),
+                            _ => {}
+                        },
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return Err(STOPPED.into()),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                    if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                        return Err("The MCP server did not answer in time.".into());
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if let Connection::Stdio { child, stdin, .. } = self {
+            drop(stdin.take()); // most servers end by themselves now
+            #[cfg(unix)]
+            let _ = Command::new("/bin/kill").args(["-9", "--", &format!("-{}", child.id())]).stderr(Stdio::null()).status();
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// All tools of a server. Long lists come in pages.
+pub fn tools(cfg: &Value, launch: &Launch) -> Result<Vec<Value>, String> {
+    let mut conn = Connection::open(cfg, launch)?;
+    let mut tools = Vec::new();
+    let mut params = json!({});
+    for page in 0..20 {
+        let res = conn.request(2 + page, "tools/list", params)?;
+        tools.extend(res["tools"].as_array().cloned().unwrap_or_default());
+        match res["nextCursor"].as_str() {
+            Some(next) => params = json!({ "cursor": next }),
+            None => break,
+        }
+    }
+    Ok(tools)
+}
+
+/// The same, remembered for a few minutes. Every call needs to know what kind of tool it is about to run.
+pub fn known_tools(cfg: &Value, launch: &Launch) -> Result<Vec<Value>, String> {
+    static KNOWN: Mutex<Option<HashMap<String, (Instant, Vec<Value>)>>> = Mutex::new(None);
+    let key = cfg.to_string();
+    let lock = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, list)) = lock().as_ref().and_then(|m| m.get(&key)) {
+        if at.elapsed() < Duration::from_secs(300) {
+            return Ok(list.clone());
+        }
+    }
+    let list = tools(cfg, launch)?;
+    lock().get_or_insert_with(HashMap::new).insert(key, (Instant::now(), list.clone()));
+    Ok(list)
+}
+
+pub fn call(cfg: &Value, tool: &str, args: &Value, launch: &Launch) -> Result<Value, String> {
+    Connection::open(cfg, launch)?.request(2, "tools/call", json!({ "name": tool, "arguments": args }))
+}
+
+/// Whether a tool can create, change or delete something. Servers mark the tools that only read. Without a mark we
+/// assume the worst, because a name such as `get_and_clear` proves nothing.
+pub fn changes_something(tool: &Value) -> bool {
+    tool["annotations"]["readOnlyHint"] != json!(true)
+}
+
+/// Up to this many tools are listed with a description, more only by name.
+const MAX_DESCRIBED_TOOLS: usize = 40;
+const MAX_NAMED_TOOLS: usize = 500;
+
+/// The tool list as text. `queries` are tool names, which shows their parameters, or words to search for.
+/// What is printed here is paid for as tokens, so parameters only appear for the tools that were asked for.
+pub fn describe_tools(server: &str, tools: &[Value], queries: &[String], max_desc: usize) -> String {
+    let field = |t: &Value, k: &str| t[k].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
+    let exact: Vec<&Value> = queries.iter().filter_map(|q| tools.iter().find(|t| t["name"].as_str() == Some(q))).collect();
+    if !exact.is_empty() && exact.len() == queries.len() {
+        let show = |t: &&Value| {
+            let schema = t.get("inputSchema").cloned().unwrap_or_else(|| json!({}));
+            format!("{}: {}\nParameters (JSON schema): {schema}", field(t, "name"), field(t, "description"))
+        };
+        return exact.iter().map(show).collect::<Vec<_>>().join("\n\n");
+    }
+    let words: Vec<String> = queries.iter().map(|q| q.to_lowercase()).collect();
+    let matches = |t: &&Value| {
+        let text = format!("{}\n{}", field(t, "name"), field(t, "description")).to_lowercase();
+        words.is_empty() || words.iter().any(|w| text.contains(w))
+    };
+    let hits: Vec<&Value> = tools.iter().filter(matches).collect();
+    if hits.is_empty() {
+        return format!("No tool in `{server}` matches. It has {} tools.", tools.len());
+    }
+    let mut out: Vec<String> = Vec::new();
+    if hits.len() > MAX_DESCRIBED_TOOLS {
+        out.push(format!("{} tools, names only:", hits.len()));
+        out.push(hits.iter().take(MAX_NAMED_TOOLS).map(|t| field(t, "name")).collect::<Vec<_>>().join(", "));
+        if hits.len() > MAX_NAMED_TOOLS {
+            out.push(format!("... and {} more.", hits.len() - MAX_NAMED_TOOLS));
+        }
+        out.push(format!("Descriptions: ofch mcp tools {server} <word>"));
+    } else {
+        out.extend(hits.iter().map(|t| format!("{}: {}", field(t, "name"), field(t, "description").chars().take(max_desc).collect::<String>())));
+    }
+    out.push(format!("Parameters: ofch mcp tools {server} <tool> [<tool> ...]"));
+    out.join("\n")
+}
+
+/// The answer of a tool, and whether it is an error. Text parts stay as they are: JSON around them would only cost
+/// tokens.
+pub fn result_text(res: &Value) -> (String, bool) {
+    let parts = res["content"].as_array().cloned().unwrap_or_default();
+    let text = if parts.is_empty() || parts.iter().any(|p| p["type"] != json!("text")) {
+        serde_json::to_string(res).unwrap_or_default()
+    } else {
+        parts.iter().map(|p| p["text"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n")
+    };
+    (text, res["isError"] == json!(true))
+}
+
+fn login_hint(url: &str) -> String {
+    let name = load_servers().into_iter().find(|(_, cfg)| cfg["url"].as_str() == Some(url)).map_or("<name>".into(), |(n, _)| n);
+    format!("This server needs a login. Only the user can do that: with `ofch mcp login {name}` in a terminal, or in the Mac app under Settings > MCP servers.")
+}
+
+/// How a browser login talks to the user.
+pub struct LoginUi<'a> {
+    pub open: &'a dyn Fn(&str),
+    /// Also accept the address of the last page from the terminal
+    pub paste: bool,
+    pub cancel: &'a AtomicBool,
+}
+
+/// Log in to a server if it asks for it. Returns false if it does not. `ui` is `None` where nobody can log in.
+pub fn login(cfg: &Value, ui: Option<&LoginUi>) -> Result<bool, String> {
+    let url = cfg["url"].as_str().ok_or("Only servers with a web address have a login. For others, add an \"env\" block in the config.")?;
+    if string_map(cfg, "headers").iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")) {
+        return Err("This server has its own \"Authorization\" header in the config. Remove it to use a browser login.".into());
+    }
+    let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize_params() });
+    let client = Client::builder().timeout(Duration::from_secs(30)).build().map_err(|e| e.to_string())?;
+    let mut req = client.post(url).header("Accept", "application/json, text/event-stream");
+    for (k, v) in string_map(cfg, "headers") {
+        req = req.header(k, v);
+    }
+    let resp = req.json(&hello).send().map_err(|e| e.to_string())?;
+    let Some(challenge) = mcp_auth::wants_login(&resp) else { return Ok(false) };
+    let ui = ui.ok_or_else(|| login_hint(url))?;
+    mcp_auth::login(url, &challenge, &cfg["oauth"], ui)?;
+    Ok(true)
+}
+
+/// Remove a server, and its login if no other server uses the same address.
+pub fn remove_server(name: &str) -> Result<bool, String> {
+    let mut servers = load_servers();
+    let Some(cfg) = servers.remove(name) else { return Ok(false) };
+    save_servers(&servers)?;
+    if let Some(url) = cfg["url"].as_str().filter(|u| !servers.values().any(|s| s["url"].as_str() == Some(u))) {
+        let _ = mcp_auth::logout(url);
+    }
+    Ok(true)
+}
+
+// ── Long answers ─────────────────────────────────────────────────────────────
+
+/// Longer answers go to a file. In the chat they would be paid for again on every later step.
+const MAX_ANSWER_CHARS: usize = 4_000;
+const PREVIEW_CHARS: usize = 1_500;
+
+pub(crate) fn is_long(text: &str) -> bool {
+    text.chars().count() > MAX_ANSWER_CHARS
+}
+
+/// Puts a long answer into a file in `dir` and returns the text for the agent. `None` if the answer is short enough
+/// or cannot be saved.
+pub fn shorten_answer(text: &str, dir: &Path) -> Option<String> {
+    if !is_long(text) {
+        return None;
+    }
+    let chars = text.chars().count();
+    let parsed = serde_json::from_str::<Value>(text).ok();
+    let ext = if parsed.is_some() { "json" } else { "txt" };
+    let path = dir.join(format!("ofch-mcp-{:016x}.{ext}", rand::random::<u64>()));
+    let mut open = fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    open.open(&path).and_then(|mut f| f.write_all(text.as_bytes())).ok()?;
+    let preview: String = text.chars().take(PREVIEW_CHARS).collect();
+    Some(format!(
+        "[Long answer: {} lines, {chars} characters{}. All of it is in {}. Filter that file with a script and print only what you need. It starts with:]\n{preview}\n...",
+        text.lines().count(),
+        parsed.as_ref().map_or_else(|| text_kind(text).to_string(), shape),
+        path.display()
+    ))
+}
+
+/// Says when an answer is not JSON, because a filter that expects JSON costs a step and fails.
+fn text_kind(text: &str) -> &'static str {
+    let is_field = |l: &str| {
+        let l = l.trim_start().trim_start_matches("- ");
+        let key = l.split(':').next().unwrap_or("");
+        l == "-" || (key.len() < l.len() && !key.is_empty() && key.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c)))
+    };
+    let lines = text.lines().filter(|l| !l.trim().is_empty());
+    let (all, fields) = lines.fold((0, 0), |(a, f), l| (a + 1, f + is_field(l) as usize));
+    if fields * 10 >= all * 7 {
+        ", YAML and not JSON. Python cannot parse YAML without an extra package, so go through the lines with awk or plain Python"
+    } else {
+        ", plain text and not JSON"
+    }
+}
+
+/// What is in a JSON answer, so that the first filter works.
+fn shape(v: &Value) -> String {
+    match v {
+        Value::Array(a) => format!(", a JSON list of {}", a.len()),
+        Value::Object(o) => {
+            let keys: Vec<String> = o
+                .iter()
+                .take(12)
+                .map(|(k, v)| v.as_array().map_or_else(|| k.clone(), |a| format!("{k} (list of {})", a.len())))
+                .collect();
+            format!(", JSON with: {}", keys.join(", "))
+        }
+        _ => String::new(),
+    }
+}
+
+/// Answers can hold private data, so they do not stay in the temp folder.
+pub fn remove_old_answers(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = || entry.metadata().and_then(|m| m.modified()).ok()?.elapsed().ok();
+        if entry.file_name().to_string_lossy().starts_with("ofch-mcp-") && old().is_some_and(|age| age > Duration::from_secs(24 * 3600)) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_answer_in_an_event_stream() {
+        let stream = "event: message\ndata: {\"method\":\"notifications/progress\"}\n\n: ping\n\ndata: {\"id\":2,\ndata: \"result\":{\"a\":1}}\n\ndata: {\"id\":3}\n\n";
+        assert_eq!(read_sse_answer(stream.as_bytes(), 2).unwrap()["result"]["a"], 1);
+        assert_eq!(read_sse_answer("data: {\"id\":7}".as_bytes(), 7).unwrap()["id"], 7);
+        assert!(read_sse_answer("data: {\"id\":1}\n\n".as_bytes(), 2).is_err());
+    }
+
+    #[test]
+    fn long_tool_lists_show_every_name_and_parameters_only_on_request() {
+        let mut tools = vec![json!({ "name": "ticket", "description": "Get a\n ticket", "inputSchema": { "required": ["id"] } })];
+        tools.extend((0..144).map(|i| json!({ "name": format!("t{i}"), "description": "x".repeat(500) })));
+        let ask = |q: &[&str]| describe_tools("s", &tools, &q.iter().map(|s| s.to_string()).collect::<Vec<_>>(), 80);
+        let all = ask(&[]);
+        assert!(all.contains("145 tools") && all.contains("ticket, t0, ") && all.contains("t143\n") && all.len() < 1_500, "{all}");
+        assert!(ask(&["ticket"]).contains(r#"{"required":["id"]}"#));
+        assert_eq!(ask(&["ticket", "t5"]).matches("Parameters (JSON").count(), 2);
+        assert_eq!(ask(&["get a"]).lines().count(), 2);
+        assert!(ask(&["zzz"]).contains("145 tools"));
+        let few = describe_tools("s", &tools[..3], &[], 80);
+        assert!(few.contains("ticket: Get a ticket\n") && !few.contains("required"));
+    }
+
+    #[test]
+    fn only_a_clear_mark_makes_a_tool_harmless() {
+        assert!(!changes_something(&json!({ "annotations": { "readOnlyHint": true } })));
+        for t in [json!({}), json!({ "annotations": { "readOnlyHint": false } }), json!({ "annotations": { "readOnlyHint": "true" } }), json!({ "name": "get_x" })] {
+            assert!(changes_something(&t), "{t}");
+        }
+    }
+
+    #[test]
+    fn says_what_kind_of_text_an_answer_is() {
+        assert!(text_kind("page:\n offset: 0\nissues:\n -\n  id: a-1\n  title: x: y\n  labels: []").contains("YAML"));
+        for t in ["# Title\n\nSome words: more words\nand a line", "a,b,c\n1,2,3", ""] {
+            assert!(!text_kind(t).contains("YAML") || t.is_empty(), "{t}");
+        }
+    }
+
+    #[test]
+    fn long_answers_go_to_a_private_file() {
+        let dir = std::env::temp_dir();
+        assert!(shorten_answer(&"x".repeat(4_000), &dir).is_none());
+        let list: Vec<Value> = (0..400).map(|i| json!({ "id": i, "title": "ä" })).collect();
+        let text = serde_json::to_string_pretty(&json!({ "issues": list, "next": null })).unwrap();
+        let short = shorten_answer(&text, &dir).unwrap();
+        assert!(short.contains("issues (list of 400), next") && short.len() < 2_200, "{short}");
+        let path = short.split("All of it is in ").nth(1).unwrap().split(". Filter").next().unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), text);
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(path).unwrap().permissions()) & 0o777, 0o600);
+        fs::remove_file(path).unwrap();
+    }
+}

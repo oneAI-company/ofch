@@ -518,6 +518,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/remote/toggle", post(h_remote_toggle))
         .route("/api/remote/devices", get(h_remote_devices))
         .route("/api/remote/devices/:jti/revoke", post(h_remote_revoke_device))
+        .route("/api/mcp/servers", get(crate::mcp::h_list).post(crate::mcp::h_add))
+        .route("/api/mcp/servers/:name", delete(crate::mcp::h_remove))
+        .route("/api/mcp/servers/:name/connect", post(crate::mcp::h_connect))
+        .route("/api/mcp/servers/:name/logout", post(crate::mcp::h_logout))
+        .route("/api/mcp/login/cancel", post(crate::mcp::h_cancel_login))
         .route("/api/events", get(h_sse_events))
         .layer(middleware::from_fn_with_state(state.clone(), ipc_auth_middleware))
         .layer(cors)
@@ -1811,7 +1816,7 @@ async fn run_gate_check_once(state: Arc<AppState>, mut timer: ThreadTimer) -> Op
     let (rc, out_str, _) = tokio::task::spawn_blocking(move || {
         let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let empty_env: HashMap<String, String> = HashMap::new();
-        exec_bash_scrubbed(&gate_cmd, &ws_path, &home_dir, &logs_dir, &data_dir, &[], &empty_env, 15, trust_mode, &abort, &|_| {})
+        exec_bash_scrubbed(&gate_cmd, &ws_path, &home_dir, &logs_dir, &data_dir, &[], &empty_env, 15, trust_mode, None, &abort, &|_| {})
     })
     .await
     .ok()?;
@@ -2209,9 +2214,17 @@ async fn h_clear_steps(State(state): State<Arc<AppState>>, AxPath(thread_id): Ax
     Json(json!({ "ok": true })).into_response()
 }
 
+#[derive(Deserialize)]
+struct ApproveQuery {
+    /// Also allow this MCP tool for the rest of the chat
+    #[serde(default)]
+    always: bool,
+}
+
 async fn h_approve_host_command(
     State(state): State<Arc<AppState>>,
     AxPath((thread_id, approval_id)): AxPath<(String, String)>,
+    Query(query): Query<ApproveQuery>,
 ) -> Response {
     let Some(t) = state.store.get_thread(&thread_id) else {
         return err_resp(StatusCode::NOT_FOUND, "Thread not found");
@@ -2245,15 +2258,25 @@ async fn h_approve_host_command(
     extra_env.insert("ONEAI_THREAD_ID".into(), thread_id.clone());
 
     let cmd_clone = command.clone();
+    let is_mcp = approval["kind"] == "mcp";
+    let sess_dir = sess.clone();
     let (rc, out_str, truncated) = tokio::task::spawn_blocking(move || {
+        if is_mcp {
+            let (rc, out) = crate::mcp::run_approved(&approval, query.always, &sess_dir, &data_dir);
+            return (rc, out, false);
+        }
         exec_bash_host_approved(&cmd_clone, &ws_dir, &logs_dir, &data_dir, &extra_env, 120)
     })
     .await
     .unwrap_or((1, "[host approval task panic]".into(), false));
 
-    let resume_prompt = format!(
+    let resume_prompt = if is_mcp {
+        format!("[User approved one-shot MCP call. It has already run, do not repeat it]\nCall: `{command}`\nExit code: {rc}\nAnswer:\n{out_str}\n\nContinue with the user's request.")
+    } else {
+        format!(
         "[User approved one-shot host command execution]\nCommand: `{command}`\nExit code: {rc}\nOutput:\n{out_str}\n\nContinue with the user's request based on this live host output."
-    );
+        )
+    };
     spawn_background_run(state.clone(), thread_id.clone(), resume_prompt);
     state.broadcast(json!({ "type": "thread_updated", "thread_id": thread_id }));
 

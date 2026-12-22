@@ -115,7 +115,9 @@ ofch "fix the race condition in src/worker.rs and add a regression test"
 - `.claude/rules/*.md`. Rules with `paths:` are read when the agent works on those files
 - `.agents/skills/` and `.claude/skills/`
 
-**MCP servers:** `ofch mcp add <name> <url or command>` adds one. The agent only sees the names until it needs a server, so tool lists don't add to the cost of every turn. If the server needs a login, your browser opens. `ofch mcp login <name>` and `ofch mcp logout <name>` do it by hand. Logins are saved in `~/.config/ofch/mcp-auth.json` and renewed for you.
+**MCP servers:** `ofch mcp add <name> <url or command>` adds one. The agent only sees the names until it needs a server, so tool lists don't add to the cost of every turn. If the server needs a login, your browser opens. `ofch mcp login <name>` and `ofch mcp logout <name>` do it by hand. Logins are saved in `~/.config/ofch/mcp-auth.json` and renewed for you. The Mac app uses the same servers and logins, under **Settings > MCP servers**.
+
+Before a tool creates, changes or deletes something, you are asked. Tools that the server marks as read-only run without a question. `ofch exec` can't ask, so it refuses changes. To allow one there, add `"allow": ["CreateIssue"]` to the server in `~/.config/ofch/mcp.json`. Trust mode turns the questions off.
 
 ---
 
@@ -280,8 +282,8 @@ cd apps/desktop && pnpm install && pnpm tauri dev
 - **Zero Prompt Retention:** Prompts, code diffs, and task titles are never logged or stored in cloud telemetry.
 - **Zero-Secret Agent Shells:** Provider API keys stay in your encrypted BYOK vault (`ofch.oneai.company`) and are never injected into local agent subprocess environments.
 - **Isolated Worktrees & Sandboxing:** Every desktop thread runs in its own Git worktree with macOS Seatbelt path guardrails.
-- **CLI sandbox on macOS:** Commands cannot read files with keys and passwords, such as `~/.ssh`, `~/.aws`, `~/.npmrc` or the settings of other AI tools. If a command needs one, the CLI asks you first. `--trust` or `/trust` turns the sandbox off. Commands can still read other files and environment variables, and use the network. The agent uses your MCP servers itself, so it can also read the settings and logins of those servers.
-- **CLI on Linux:** There is no sandbox. In a terminal, the CLI asks before every command until you turn that off with `/confirm`. `ofch exec` and piped runs don't ask.
+- **CLI sandbox on macOS:** Commands cannot read files with keys and passwords, such as `~/.ssh`, `~/.aws`, `~/.npmrc` or the settings of other AI tools. If a command needs one, the CLI asks you first. `--trust` or `/trust` turns the sandbox off. Commands can still read other files and environment variables, and use the network. `ofch` calls your MCP servers for the agent, from outside the sandbox. The agent cannot read their settings and logins, or add a server.
+- **CLI on Linux:** There is no sandbox. In a terminal, the CLI asks before every command until you turn that off with `/confirm`. `ofch exec` and piped runs don't ask. A command could also read your MCP logins there.
 
 ---
 

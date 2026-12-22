@@ -994,7 +994,9 @@ impl DeskStore {
         }
         let _ = atomic_write_json(&self.state_path, &st);
         let _ = fs::remove_dir_all(self.sessions_dir.join(thread_id));
-        let _ = fs::remove_file(self.data_dir.join("approvals").join(format!("{thread_id}.json")));
+        for name in [format!("{thread_id}.json"), format!("{thread_id}.allowed.json")] {
+            let _ = fs::remove_file(self.data_dir.join("approvals").join(name));
+        }
     }
 
     pub fn list_timers(&self, thread_id: Option<&str>) -> Vec<crate::timers::ThreadTimer> {

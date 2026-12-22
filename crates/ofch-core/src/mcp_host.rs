@@ -1,0 +1,198 @@
+//! The door between the agent's shell and the MCP servers.
+//!
+//! The agent runs `ofch mcp ...` in a sandbox that cannot read our MCP settings and logins. That command only passes
+//! the request on to the `ofch` or the Mac app that started it. There, outside the sandbox, a request that changes
+//! something first needs a yes from the user. So the agent can neither skip the question nor take a login with it.
+
+use crate::mcp::{self, Launch};
+use crate::sandbox::redact_secrets;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+
+const ADDRESS_VAR: &str = "OFCH_MCP_HOST";
+const TOKEN_VAR: &str = "OFCH_MCP_TOKEN";
+const MAX_REQUEST: u64 = 8 * 1024 * 1024;
+
+/// A request that creates, changes or deletes something.
+#[derive(Clone, Debug)]
+pub struct Change {
+    pub server: String,
+    pub tool: String,
+    pub args: Value,
+}
+
+impl Change {
+    /// The command as the agent could have typed it.
+    pub fn command(&self) -> String {
+        format!("ofch mcp call {} {} {}", self.server, self.tool, self.args)
+    }
+}
+
+/// `Err` holds what the agent is told instead of an answer.
+pub type Ask = dyn Fn(&Change) -> Result<(), String> + Send + Sync;
+
+/// Long answers of the command that runs right now.
+#[derive(Default)]
+pub struct LongAnswers(Mutex<Vec<String>>);
+
+impl LongAnswers {
+    fn add(&self, text: &str) {
+        if mcp::is_long(text) {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).push(text.to_string());
+        }
+    }
+
+    /// Moves the answers that a command printed as they are into files in `dir`. If the command filtered an answer,
+    /// its output stays, and so does everything else it printed.
+    pub fn move_to_files(&self, mut output: String, dir: &Path) -> String {
+        for answer in std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner())) {
+            if output.contains(answer.trim_end()) {
+                if let Some(short) = mcp::shorten_answer(&redact_secrets(&answer), dir) {
+                    output = output.replacen(answer.trim_end(), &short, 1);
+                }
+            }
+        }
+        output
+    }
+}
+
+pub struct McpHost {
+    address: String,
+    token: String,
+    closed: Arc<AtomicBool>,
+    answers: Arc<LongAnswers>,
+}
+
+impl McpHost {
+    pub fn start(launch: Launch, ask: Arc<Ask>) -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let host = Self {
+            address: listener.local_addr()?.to_string(),
+            token: hex::encode(rand::random::<[u8; 24]>()),
+            closed: Arc::default(),
+            answers: Arc::default(),
+        };
+        let (token, closed, answers) = (host.token.clone(), host.closed.clone(), host.answers.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if closed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(stream) = stream else { continue };
+                let (token, ask, answers) = (token.clone(), ask.clone(), answers.clone());
+                let launch = Launch { stop: Arc::default(), ..launch.clone() };
+                std::thread::spawn(move || serve(stream, &token, launch, &ask, &answers));
+            }
+        });
+        Ok(host)
+    }
+
+    /// For the environment of the agent's commands.
+    pub fn vars(&self) -> [(&'static str, String); 2] {
+        [(ADDRESS_VAR, self.address.clone()), (TOKEN_VAR, self.token.clone())]
+    }
+
+    pub fn long_answers(&self) -> Arc<LongAnswers> {
+        self.answers.clone()
+    }
+}
+
+impl Drop for McpHost {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(&self.address); // wakes the thread that waits for the next request
+    }
+}
+
+fn serve(mut stream: TcpStream, token: &str, launch: Launch, ask: &Arc<Ask>, answers: &Arc<LongAnswers>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut line = String::new();
+    if BufReader::new((&stream).take(MAX_REQUEST)).read_line(&mut line).is_err() {
+        return;
+    }
+    let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+    if request["token"].as_str() != Some(token) {
+        return;
+    }
+    let args: Vec<String> = request["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+    let stop = launch.stop.clone();
+    let (tx, done) = mpsc::channel();
+    let (ask, answers) = (ask.clone(), answers.clone());
+    std::thread::spawn(move || {
+        let _ = tx.send(answer(&args, &launch, &*ask, &answers));
+    });
+    // If the command was stopped, nobody waits for the answer, and a change must not happen any more
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
+    let (code, text) = loop {
+        match done.recv_timeout(Duration::from_millis(100)) {
+            Ok(answer) => break answer,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break (1, "The request failed.".to_string()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if matches!(stream.peek(&mut [0]), Ok(0)) {
+            stop.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let _ = writeln!(stream, "{}", json!({ "code": code, "text": text }));
+}
+
+fn answer(args: &[String], launch: &Launch, ask: &Ask, answers: &LongAnswers) -> (i32, String) {
+    let word = |i: usize| args.get(i).map(String::as_str);
+    let servers = mcp::load_servers();
+    let find = |name: &str| {
+        let known = || servers.keys().cloned().collect::<Vec<_>>().join(", ");
+        servers.get(name).ok_or_else(|| format!("Unknown MCP server `{name}`. Known: {}", known()))
+    };
+    let result = match (word(0).unwrap_or("list"), word(1), word(2)) {
+        ("list", ..) if servers.is_empty() => Ok("No MCP servers.".to_string()),
+        ("list", ..) => Ok(servers.keys().cloned().collect::<Vec<_>>().join("\n")),
+        ("tools", Some(name), _) => {
+            find(name).and_then(|cfg| mcp::known_tools(cfg, launch)).map(|t| mcp::describe_tools(name, &t, &args[2..], 200))
+        }
+        ("call", Some(name), Some(tool)) => find(name).and_then(|cfg| {
+            let input: Value = serde_json::from_str(word(3).unwrap_or("{}")).map_err(|e| format!("The parameters are not valid JSON: {e}"))?;
+            let tools = mcp::known_tools(cfg, launch)?;
+            let known = tools.iter().find(|t| t["name"].as_str() == Some(tool));
+            let known = known.ok_or_else(|| format!("`{name}` has no tool `{tool}`. See: ofch mcp tools {name}"))?;
+            if mcp::changes_something(known) && !always_allowed(cfg, tool) {
+                ask(&Change { server: name.into(), tool: tool.into(), args: input.clone() })?;
+            }
+            if launch.stop.load(Ordering::Relaxed) {
+                return Err("The command was stopped.".into());
+            }
+            let (text, failed) = mcp::result_text(&mcp::call(cfg, tool, &input, launch)?);
+            answers.add(&text);
+            if failed { Err(text) } else { Ok(text) }
+        }),
+        _ => Err("The agent can only use `ofch mcp list`, `tools` and `call`. The user has to do the rest: in a terminal, or in the Mac app under Settings > MCP servers.".into()),
+    };
+    result.map_or_else(|e| (1, e), |text| (0, text))
+}
+
+/// `"allow": ["CreateIssue"]` or `["*"]` in `mcp.json`, for scripts that nobody watches.
+fn always_allowed(cfg: &Value, tool: &str) -> bool {
+    cfg["allow"].as_array().is_some_and(|list| list.iter().any(|t| t == tool || t == "*"))
+}
+
+/// Runs `ofch mcp <args>` for the agent. `None` if no harness started this command, or if it is gone.
+pub fn pass_on(args: &[String]) -> Option<i32> {
+    let mut stream = TcpStream::connect(std::env::var(ADDRESS_VAR).ok()?).ok()?;
+    writeln!(stream, "{}", json!({ "token": std::env::var(TOKEN_VAR).ok()?, "args": args })).ok()?;
+    let mut raw = String::new();
+    let _ = stream.read_to_string(&mut raw);
+    let Ok(reply) = serde_json::from_str::<Value>(&raw) else {
+        eprintln!("The harness did not answer.");
+        return Some(1);
+    };
+    let (code, text) = (reply["code"].as_i64().unwrap_or(1) as i32, reply["text"].as_str().unwrap_or(""));
+    // No `println!`: it panics when the reader has seen enough, as in `| head`
+    let _ = if code == 0 { writeln!(std::io::stdout(), "{text}") } else { writeln!(std::io::stderr(), "{text}") };
+    Some(code)
+}
