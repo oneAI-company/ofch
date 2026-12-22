@@ -1557,17 +1557,8 @@ fn spawn_background_run(state: Arc<AppState>, thread_id: String, initial_prompt:
             };
             let settings = state.store.get_settings(false);
             let daily_cap = settings.get("daily_cost_cap_usd").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            if daily_cap > 0.0 && state.store.today_spend_usd() >= daily_cap {
-                t["status"] = Value::String("cost_cap".into());
-                state.store.save_thread(t);
-                state.active_runs.lock().unwrap().remove(&thread_id);
-                state.broadcast(json!({
-                    "type": "error",
-                    "thread_id": thread_id,
-                    "error": format!("Daily spend cap reached (${daily_cap:.2})"),
-                }));
-                break;
-            }
+            // Over the daily cap the message is only saved, so that Continue can take it up later
+            let over_cap = daily_cap > 0.0 && state.store.today_spend_usd() >= daily_cap;
 
             if t.get("title").and_then(|v| v.as_str()) == Some("New thread") {
                 let line = cur_prompt.trim().lines().next().unwrap_or("Thread").trim();
@@ -1621,7 +1612,7 @@ fn spawn_background_run(state: Arc<AppState>, thread_id: String, initial_prompt:
             let sess_dir = state.store.session_dir_for(&thread_id);
             let btok = state.browser_token_for(&thread_id);
             let ttok = state.timer_token_for(&thread_id);
-            let res = run_thin_turn_loop(
+            let mut res = run_thin_turn_loop(
                 &state.cloud,
                 &cur_prompt,
                 &ws_path,
@@ -1636,10 +1627,18 @@ fn spawn_background_run(state: Arc<AppState>, thread_id: String, initial_prompt:
                 &btok,
                 &ttok,
                 max_cost,
-                40,
+                if over_cap { 0 } else { 40 },
                 on_ev,
             )
             .await;
+            if over_cap {
+                res["status"] = json!("daily_cap");
+                state.broadcast(json!({
+                    "type": "error",
+                    "thread_id": thread_id,
+                    "error": format!("Daily spend cap reached (${daily_cap:.2})"),
+                }));
+            }
             record_run_spend(&state.store, &recorded, res.get("cost_usd").and_then(|v| v.as_f64()).unwrap_or(0.0));
 
             if let Some(mut latest) = state.store.get_thread(&thread_id) {
@@ -3554,6 +3553,70 @@ mod tests {
         send(&state, "four", "steer").await;
         assert_eq!(when_idle(&state).await["status"], "error_500");
         assert!(transcript(&state).contains("four"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_a_run_that_stops_early_says_so_and_holds_the_queue() {
+        let (url, seen) = mock_cloud(|_, p| {
+            let out = match p["prompt"].as_str().unwrap() {
+                "endless" => model_says("", &[("update_steps", json!({ "steps": [] }))]),
+                "silent" => model_says("", &[]),
+                _ => model_says("Done.", &[]),
+            };
+            (if out["tool_calls"] == json!([]) { 200 } else { 0 }, 200, out)
+        })
+        .await;
+        let (state, tmp) = app_with_thread(&url);
+        let mut events = state.sse_tx.subscribe();
+        for (prompt, status, steps) in [("endless", "step_limit", 40), ("silent", "empty_reply", 1)] {
+            seen.lock().unwrap().clear();
+            send(&state, prompt, "send").await;
+            when_asked(&seen, 1).await;
+            send(&state, "later", "queue").await;
+            let thread = when_idle(&state).await;
+            assert_eq!((&thread["status"], &thread["queued_prompts"]), (&json!(status), &json!(["later"])));
+            assert_eq!(prompts(&seen), vec![prompt; steps]);
+            // The next message gets an answer, and then the queue goes on
+            send(&state, "go on", "send").await;
+            assert_eq!(when_idle(&state).await["status"], "done");
+            assert_eq!(prompts(&seen)[steps..], ["go on", "later"]);
+        }
+        let mut said = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            said.extend(ev["error"].as_str().map(String::from));
+        }
+        assert_eq!(said, ["Stopped after 40 steps. Continue to go on.", "The model sent an empty answer."]);
+        // Providers refuse an empty message in the history
+        let saved: Vec<Value> = serde_json::from_str(&transcript(&state)).unwrap();
+        assert!(saved.iter().all(|e| e["parts"].as_array().is_some_and(|p| !p.is_empty())));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_daily_cap_keeps_the_message_for_later() {
+        let (url, seen) = mock_cloud(|_, _| (0, 200, model_says("Done.", &[]))).await;
+        let (state, tmp) = app_with_thread(&url);
+        let cap = |usd: f64| state.store.update_settings(json!({ "daily_cost_cap_usd": usd }).as_object().unwrap());
+        cap(0.5);
+        state.store.record_spend(0.5);
+
+        send(&state, "fix the login", "send").await;
+        assert_eq!(when_idle(&state).await["status"], "daily_cap");
+        // The same when a timer takes the waiting messages along
+        let timer = json!({ "duration_secs": 600, "prompt": "look again" });
+        h_create_timer(State(state.clone()), AxPath("thr-1".into()), Json(serde_json::from_value(timer).unwrap())).await;
+        send(&state, "and the logout", "queue").await;
+        let id = state.store.list_armed_timers(Some("thr-1"))[0].id.clone();
+        h_wake_timer(State(state.clone()), AxPath(("thr-1".into(), id))).await;
+        when_idle(&state).await;
+        assert_eq!(prompts(&seen).len(), 0);
+
+        cap(5.0);
+        send(&state, "Continue", "send").await;
+        assert_eq!(when_idle(&state).await["status"], "done");
+        let asked = seen.lock().unwrap()[0]["contents"].to_string();
+        assert!(asked.contains("fix the login") && asked.contains("and the logout"), "{asked}");
         let _ = fs::remove_dir_all(&tmp);
     }
 

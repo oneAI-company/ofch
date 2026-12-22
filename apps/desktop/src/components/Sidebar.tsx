@@ -433,7 +433,7 @@ export function Sidebar({
                                 ? "is-running"
                                 : t.status === "waiting"
                                   ? "is-waiting"
-                                  : t.status.startsWith("error")
+                                  : t.status.startsWith("error") || ["step_limit", "empty_reply", "daily_cap"].includes(t.status)
                                     ? "is-error"
                                     : "is-quiet";
                             const nextTimer = (t.timers || [])[0];

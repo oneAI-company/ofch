@@ -28,6 +28,16 @@ interface StreamProps {
   onCancelTimer: (timerId: string) => void;
 }
 
+/** Why a run ended without an answer. The other statuses need no explanation */
+const STOP_NOTES: Record<string, string> = {
+  interrupted: "Run interrupted. The previous step stopped before finishing.",
+  aborted: "Run stopped by user.",
+  cost_cap: "Run paused: per-run cost cap reached.",
+  daily_cap: "Run paused: daily spend cap reached. You can change it in Settings.",
+  step_limit: "Run paused: it reached the limit of steps for one run.",
+  empty_reply: "Run stopped: the model sent an empty answer.",
+};
+
 const STARTERS = [
   {
     title: "Explore & map this workspace",
@@ -127,6 +137,15 @@ export function Stream({
     }, 500);
     return () => window.clearInterval(id);
   }, [thread.status, liveActivity?.startedAt]);
+
+  let stopNote = STOP_NOTES[thread.status] || "";
+  if (thread.status === "error_401") {
+    stopNote = signedIn
+      ? "Run stopped because you were not signed in."
+      : "Sign in to One AI Company to run agents in this workspace.";
+  } else if (thread.status.startsWith("error")) {
+    stopNote = `Run ended with ${thread.status}.`;
+  }
 
   const history: HistoryItem[] = thread.history || [];
 
@@ -453,33 +472,20 @@ export function Stream({
           ))}
         </div>
       )}
-      {thread.status !== "running" &&
-        (thread.status === "interrupted" ||
-          thread.status === "aborted" ||
-          thread.status === "cost_cap" ||
-          thread.status.startsWith("error")) && (
-          <div className="status-notice">
-            <span className="status-notice-text">
-              {thread.status === "interrupted" && "Run interrupted. The previous step stopped before finishing."}
-              {thread.status === "aborted" && "Run stopped by user."}
-              {thread.status === "cost_cap" && "Run paused: per-run cost cap reached."}
-              {thread.status === "error_401" &&
-                (signedIn
-                  ? "Run stopped because you were not signed in."
-                  : "Sign in to One AI Company to run agents in this workspace.")}
-              {thread.status.startsWith("error") && thread.status !== "error_401" && `Run ended with ${thread.status}.`}
-            </span>
-            {thread.status === "error_401" && !signedIn ? (
-              <button type="button" className="send-btn" style={{ height: 30, padding: "0 14px", fontSize: 12.5, whiteSpace: "nowrap" }} onClick={onSignIn}>
-                Sign in →
-              </button>
-            ) : (
-              <button type="button" className="ghost-btn" onClick={onContinue}>
-                Continue
-              </button>
-            )}
-          </div>
-        )}
+      {thread.status !== "running" && stopNote && (
+        <div className="status-notice">
+          <span className="status-notice-text">{stopNote}</span>
+          {thread.status === "error_401" && !signedIn ? (
+            <button type="button" className="send-btn" style={{ height: 30, padding: "0 14px", fontSize: 12.5, whiteSpace: "nowrap" }} onClick={onSignIn}>
+              Sign in →
+            </button>
+          ) : (
+            <button type="button" className="ghost-btn" onClick={onContinue}>
+              Continue
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

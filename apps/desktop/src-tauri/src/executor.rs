@@ -1763,7 +1763,8 @@ pub async fn run_thin_turn_loop(
     let mut total_out: u64 = 0;
     let mut run_cost: f64 = 0.0;
     let mut local_turns: usize = 0;
-    let mut status = "done".to_string();
+    // Every other end of the loop sets its own status
+    let mut status = "step_limit".to_string();
     let mut final_text = String::new();
     let mut turn1_tokens: u64 = 0;
     let mut skills_loaded: BTreeSet<String> = BTreeSet::new();
@@ -2021,6 +2022,18 @@ pub async fn run_thin_turn_loop(
 
         // When all calls were blocked, the model has to hear it and goes on
         if tool_calls.is_empty() && function_calls(&model_content).is_empty() {
+            if resp_text.trim().is_empty() {
+                // An empty message must not get into the history, because providers refuse it
+                status = "empty_reply".into();
+                final_text = "The model sent an empty answer.".into();
+                turn_record["transcript_len"] = json!(contents.len());
+                ui_history.push(turn_record.clone());
+                let _ = atomic_write_json(&history_path, &Value::Array(ui_history.clone()));
+                emit(json!({ "type": "turn_end", "turn_record": turn_record, "_prev_cost": prev_cost }));
+                emit(json!({ "type": "error", "turn": turn_num, "error": final_text }));
+                break;
+            }
+            status = "done".into();
             contents.push(model_content);
             turn_record["transcript_len"] = json!(contents.len());
             write_transcript_atomic(&transcript_path, &contents);
@@ -2292,6 +2305,11 @@ pub async fn run_thin_turn_loop(
             emit(json!({ "type": "cost_cap", "turn": turn_num, "cost_usd": run_cost }));
             break;
         }
+    }
+
+    if status == "step_limit" && max_turns > 0 {
+        final_text = format!("Stopped after {max_turns} steps. Continue to go on.");
+        emit(json!({ "type": "error", "turn": prior_turns + local_turns, "error": final_text }));
     }
 
     let cache_pct = if total_in > 0 {
