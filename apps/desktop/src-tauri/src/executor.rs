@@ -801,6 +801,14 @@ pub fn exec_bash_scrubbed(
         if let Ok(user) = std::env::var("USER") {
             cmd.env("USER", user);
         }
+    } else {
+        // These look for the installed versions below HOME, which is a folder of the session here
+        for (var, dir) in [("RUSTUP_HOME", ".rustup"), ("VOLTA_HOME", ".volta")] {
+            let dir = real_home.join(dir);
+            if dir.is_dir() {
+                cmd.env(var, dir);
+            }
+        }
     }
 
     for (k, v) in extra_env {
@@ -2390,6 +2398,22 @@ mod tests {
         assert!(out.contains("OK_HOST"));
         assert!(!out.contains(concat!("sk-ant-", "api03")));
         assert!(out.contains("[REDACTED_SECRET]"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_version_managers_use_the_users_own_tools() {
+        let tmp = std::env::temp_dir().join(format!("oneai-vm-{}", random_hex(4)));
+        fs::create_dir_all(&tmp).unwrap();
+        let (_, out, _) = exec_bash_scrubbed(
+            "echo \"$RUSTUP_HOME|$VOLTA_HOME\"", &tmp, &tmp.join("home"), &tmp.join("logs"), &tmp.join("data"), &[], &HashMap::new(), 10,
+            false, None, &Arc::default(), &|_| {},
+        );
+        let own = |dir: &str| match get_real_home_dir().join(dir) {
+            d if d.is_dir() => d.display().to_string(),
+            _ => String::new(),
+        };
+        assert_eq!(out.trim(), format!("{}|{}", own(".rustup"), own(".volta")));
         let _ = fs::remove_dir_all(&tmp);
     }
 
