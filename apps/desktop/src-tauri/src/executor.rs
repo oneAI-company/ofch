@@ -1444,7 +1444,7 @@ fn auto_complete_final_steps(steps: &mut [Value]) -> bool {
     changed
 }
 
-fn format_extra_folders_lines(writable_folders: &[Value], readonly_folders: &[PathBuf]) -> Vec<String> {
+fn format_extra_folders_lines(writable_folders: &[Value], readonly_folders: &[PathBuf], wrap: &[String]) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     if !writable_folders.is_empty() {
         lines.push(
@@ -1473,7 +1473,7 @@ fn format_extra_folders_lines(writable_folders: &[Value], readonly_folders: &[Pa
             if mode == "worktree" {
                 meta.push("isolated worktree".to_string());
             }
-            if let Some(note) = format_git_freshness_note(Path::new(ws_str)) {
+            if let Some(note) = format_git_freshness_note(Path::new(ws_str), wrap) {
                 meta.push(note);
             }
             if meta.is_empty() {
@@ -1490,7 +1490,7 @@ fn format_extra_folders_lines(writable_folders: &[Value], readonly_folders: &[Pa
         );
         for ro in readonly_folders {
             let mut line = format!("- {}", ro.display());
-            if let Some(ro_note) = format_git_freshness_note(ro) {
+            if let Some(ro_note) = format_git_freshness_note(ro, wrap) {
                 line.push_str(&format!(" ({ro_note})"));
             }
             lines.push(line);
@@ -1503,12 +1503,13 @@ pub fn build_turn1_workspace_context(
     ws: &Path,
     writable_folders: &[Value],
     readonly_folders: &[PathBuf],
+    wrap: &[String],
 ) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
-    if let Some(note) = format_git_freshness_note(ws) {
+    if let Some(note) = format_git_freshness_note(ws, wrap) {
         lines.push(note);
     }
-    lines.extend(format_extra_folders_lines(writable_folders, readonly_folders));
+    lines.extend(format_extra_folders_lines(writable_folders, readonly_folders, wrap));
     if lines.is_empty() {
         None
     } else {
@@ -1617,7 +1618,8 @@ pub async fn run_thin_turn_loop(
         Value::Array(a) => normalize_contents(a),
         _ => Vec::new(),
     };
-    let git_freshness = get_git_freshness(&ws);
+    let wrap = sandbox_wrap(data_dir, readonly_folders, control.trust_mode());
+    let git_freshness = get_git_freshness(&ws, &wrap);
     let project_rules = ofch_core::rules::discover_project_rules(&ws);
     let ro_paths_str: Vec<String> = readonly_folders
         .iter()
@@ -1649,11 +1651,11 @@ pub async fn run_thin_turn_loop(
 
     let mut prompt_sections: Vec<String> = Vec::new();
     if contents.is_empty() {
-        if let Some(ctx) = build_turn1_workspace_context(&ws, writable_folders, readonly_folders) {
+        if let Some(ctx) = build_turn1_workspace_context(&ws, writable_folders, readonly_folders, &wrap) {
             prompt_sections.push(ctx);
         }
     } else if cur_folders_sig != prev_folders_sig {
-        let extra_lines = format_extra_folders_lines(writable_folders, readonly_folders);
+        let extra_lines = format_extra_folders_lines(writable_folders, readonly_folders, &wrap);
         if extra_lines.is_empty() {
             prompt_sections.push(format!(
                 "[Workspace folders updated]\nAll additional attached folders were detached; only the primary workspace {} is active.",

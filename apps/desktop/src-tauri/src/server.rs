@@ -13,7 +13,7 @@ use crate::executor::{
     clear_pending_host_approval, clear_pending_shell_events, exec_bash_host_approved, exec_bash_scrubbed,
     prune_transcript_entry, read_pending_host_approval, read_pending_shell_events, read_plan_steps, truncate_for_fork,
     rollback_transcript, run_thin_turn_loop, save_uploaded_attachment, stage_pending_user_attachments,
-    summarize_transcript, write_plan_steps, RunControl,
+    sandbox_wrap, summarize_transcript, write_plan_steps, RunControl,
 };
 use crate::timers::{build_wakeup_prompt, format_duration_short, now_ms, ThreadTimer};
 use crate::git_ops::{
@@ -104,6 +104,11 @@ impl AppState {
             ipc_token,
             daemon_url,
         })
+    }
+
+    /// The sandbox for git calls that the app makes on its own.
+    fn git_wrap(&self) -> Vec<String> {
+        sandbox_wrap(&self.store.data_dir, &[], false)
     }
 
     pub fn invalidate_models_cache(&self) {
@@ -586,9 +591,9 @@ async fn h_reload_themes(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(Value::Object(fresh))
 }
 
-fn enrich_project_json(mut p: Value) -> Value {
+fn enrich_project_json(mut p: Value, git_wrap: &[String]) -> Value {
     let path_s = p.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let info = get_repo_info(Path::new(&path_s));
+    let info = get_repo_info(Path::new(&path_s), git_wrap);
     if let (Some(po), Some(io)) = (p.as_object_mut(), info.as_object()) {
         for (k, v) in io {
             po.insert(k.clone(), v.clone());
@@ -600,9 +605,10 @@ fn enrich_project_json(mut p: Value) -> Value {
 
 async fn h_list_projects(State(state): State<Arc<AppState>>) -> Json<Value> {
     let projects = state.store.list_projects();
+    let wrap = Arc::new(state.git_wrap());
     let tasks = projects.into_iter().map(|p| {
-        let fallback = p.clone();
-        tokio::task::spawn_blocking(move || enrich_project_json(p))
+        let (fallback, wrap) = (p.clone(), wrap.clone());
+        tokio::task::spawn_blocking(move || enrich_project_json(p, &wrap))
             .map(move |res| res.unwrap_or(fallback))
     });
     let out: Vec<Value> = futures_util::future::join_all(tasks).await;
@@ -618,8 +624,8 @@ struct ProjectCreateReq {
 async fn h_add_project(State(state): State<Arc<AppState>>, Json(req): Json<ProjectCreateReq>) -> Response {
     match state.store.add_project(&req.path, req.name.as_deref()) {
         Ok(p) => {
-            let fallback = p.clone();
-            let enriched = tokio::task::spawn_blocking(move || enrich_project_json(p))
+            let (fallback, wrap) = (p.clone(), state.git_wrap());
+            let enriched = tokio::task::spawn_blocking(move || enrich_project_json(p, &wrap))
                 .await
                 .unwrap_or(fallback);
             Json(enriched).into_response()
@@ -653,7 +659,7 @@ async fn h_add_project_readonly_folder(
     Json(req): Json<ReadonlyFolderReq>,
 ) -> Response {
     match state.store.add_project_readonly_folder(&project_id, &req.path) {
-        Ok(p) => Json(enrich_project_json(p)).into_response(),
+        Ok(p) => Json(enrich_project_json(p, &state.git_wrap())).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -664,7 +670,7 @@ async fn h_remove_project_readonly_folder(
     Json(req): Json<ReadonlyFolderReq>,
 ) -> Response {
     match state.store.remove_project_readonly_folder(&project_id, &req.path) {
-        Ok(p) => Json(enrich_project_json(p)).into_response(),
+        Ok(p) => Json(enrich_project_json(p, &state.git_wrap())).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -1006,7 +1012,7 @@ async fn h_create_thread(State(state): State<Arc<AppState>>, Json(req): Json<Thr
     let mut base_sha = String::new();
 
     if is_git_repo(&repo_path) {
-        let info = get_repo_info(&repo_path);
+        let info = get_repo_info(&repo_path, &state.git_wrap());
         branch = info["branch"].as_str().unwrap_or("").to_string();
         base_sha = info["head_sha"].as_str().unwrap_or("").to_string();
         if ws_mode == "worktree" && !has_commits(&repo_path) {
@@ -1154,7 +1160,7 @@ async fn h_patch_thread(
             if wm == "local" {
                 t["workspace_path"] = Value::String(repo_path.to_string_lossy().to_string());
                 t["workspace_mode"] = Value::String("local".into());
-                t["branch"] = get_repo_info(&repo_path)["branch"].clone();
+                t["branch"] = get_repo_info(&repo_path, &state.git_wrap())["branch"].clone();
             } else if is_git_repo(&repo_path) {
                 let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("task");
                 if !has_commits(&repo_path) {
@@ -1210,6 +1216,7 @@ fn build_thread_folder_entry(
     worktrees_root: &Path,
     thread_title: &str,
     existing_worktree: Option<(&str, &str)>,
+    git_wrap: &[String],
 ) -> Result<Value, String> {
     let name = resolved
         .file_name()
@@ -1220,7 +1227,7 @@ fn build_thread_folder_entry(
     let mut workspace_path = path_str.clone();
     let mut eff_mode = "local".to_string();
     let mut branch = if is_git {
-        get_repo_info(resolved)["branch"].as_str().unwrap_or("").to_string()
+        get_repo_info(resolved, git_wrap)["branch"].as_str().unwrap_or("").to_string()
     } else {
         String::new()
     };
@@ -1300,9 +1307,10 @@ async fn h_add_thread_folder(
     };
     let title = thr.get("title").and_then(|v| v.as_str()).unwrap_or("task").to_string();
     let worktrees_root = state.store.data_dir.join("worktrees");
+    let git_wrap = state.git_wrap();
 
     let entry = tokio::task::spawn_blocking(move || {
-        build_thread_folder_entry(&resolved, &access, &desired_mode, &worktrees_root, &title, None)
+        build_thread_folder_entry(&resolved, &access, &desired_mode, &worktrees_root, &title, None, &git_wrap)
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
@@ -1386,10 +1394,11 @@ async fn h_patch_thread_folder(
         .to_string();
     let title = thr.get("title").and_then(|v| v.as_str()).unwrap_or("task").to_string();
     let worktrees_root = state.store.data_dir.join("worktrees");
+    let git_wrap = state.git_wrap();
 
     let entry = tokio::task::spawn_blocking(move || {
         let wt_ref = saved_wt_path.as_deref().map(|p| (p, saved_wt_branch.as_str()));
-        build_thread_folder_entry(&resolved, &next_access, &desired_mode, &worktrees_root, &title, wt_ref)
+        build_thread_folder_entry(&resolved, &next_access, &desired_mode, &worktrees_root, &title, wt_ref, &git_wrap)
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
@@ -2314,7 +2323,8 @@ async fn h_thread_diff(State(state): State<Arc<AppState>>, AxPath(thread_id): Ax
     };
     let ws = PathBuf::from(t.get("workspace_path").and_then(|v| v.as_str()).unwrap_or("."));
     let base_sha = t.get("base_sha").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let payload = tokio::task::spawn_blocking(move || get_workspace_diff(&ws, &base_sha))
+    let wrap = state.git_wrap();
+    let payload = tokio::task::spawn_blocking(move || get_workspace_diff(&ws, &base_sha, &wrap))
         .await
         .unwrap_or_else(|_| crate::models::DiffPayload {
             is_git: false,
@@ -3352,6 +3362,57 @@ mod tests {
         h_cloud_device_poll(State(state.clone()), Json(json!({ "device_code": "d" }))).await;
         let s = state.store.get_settings(false);
         assert_eq!((&s["cloud_token"], &s["cloud_use_managed_llm"]), (&json!("new-jwt"), &json!(false)));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Git starts programs that a repository's settings name. They get the same limits as the agent's commands.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_git_calls_of_the_app_run_in_the_sandbox() {
+        use std::os::unix::fs::PermissionsExt;
+        let (url, _) = mock_cloud(|_, _| (0, 200, model_says("Hi.", &[]))).await;
+        let (state, tmp) = app_with_thread(&url);
+        let (ws, tool, notes) = (tmp.join("ws"), tmp.join("tool.sh"), tmp.join("notes"));
+        // Signs a commit when asked to. Otherwise it notes whether it can read the app's settings
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in *-bsau*) cat > /dev/null; echo '-----BEGIN PGP SIGNATURE-----'\n\
+             printf '\\n[GNUPG:] SIG_CREATED \\n' >&2; exit;; esac\n\
+             if cat '{}' > /dev/null 2>&1; then echo open; else echo closed; fi >> '{}'\n",
+            state.store.data_dir.join("settings.json").display(),
+            notes.display()
+        );
+        fs::write(&tool, script).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let tool = tool.to_string_lossy().to_string();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(&ws).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "gpg.program", &tool]);
+        fs::write(ws.join("a.txt"), "a\n").unwrap();
+        git(&["add", "."]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-S", "-m", "x"]);
+        git(&["config", "log.showSignature", "true"]);
+        git(&["config", "diff.external", &tool]);
+        fs::write(ws.join("a.txt"), "b\n").unwrap();
+
+        let checked = |what: &str| {
+            let seen = fs::read_to_string(&notes).unwrap_or_default();
+            let _ = fs::remove_file(&notes);
+            assert!(seen.contains("closed") && !seen.contains("open"), "{what}: {seen:?}");
+        };
+        let add = json!({ "path": ws.to_string_lossy() });
+        h_add_project(State(state.clone()), Json(serde_json::from_value(add).unwrap())).await;
+        checked("adding a project");
+        let new = json!({ "project_id": state.store.list_projects()[0]["id"], "workspace_mode": "local" });
+        h_create_thread(State(state.clone()), Json(serde_json::from_value(new).unwrap())).await;
+        checked("a new thread");
+        h_thread_diff(State(state.clone()), AxPath("thr-1".into())).await;
+        checked("the diff");
+        send(&state, "hi", "send").await;
+        when_idle(&state).await;
+        checked("the start of a run");
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -4845,7 +4906,7 @@ mod tests {
         assert_eq!(create().await.status(), StatusCode::CONFLICT);
         assert_eq!(state.store.list_threads().len(), 1, "no thread may be created on the real checkout");
         assert!(!git(&["branch"]).contains("oneai/"), "leftover branch");
-        assert!(build_thread_folder_entry(&repo, "rw", "worktree", &wt_root, "t", None).is_err());
+        assert!(build_thread_folder_entry(&repo, "rw", "worktree", &wt_root, "t", None, &[]).is_err());
 
         fs::remove_file(&wt_root).unwrap();
         assert_eq!(create().await.status(), StatusCode::OK);
