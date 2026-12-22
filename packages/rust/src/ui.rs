@@ -220,15 +220,15 @@ const HALFTONE_ONE: [&str; 6] = [
 
 pub fn halftone_cell(level: usize, digit: usize, theme: &Theme, enabled: bool) -> String {
     if level == 0 {
-        return "  ".to_string();
+        return "   ".to_string();
     }
     if !enabled {
-        return if level >= 5 { format!("{digit} ") } else { "· ".to_string() };
+        return if level >= 5 { format!(" {digit} ") } else { " · ".to_string() };
     }
     let bucket = ((level + 1) / 2).clamp(1, 5);
     let (r, g, b) = theme.halftone[bucket - 1];
     let fg = if bucket >= 4 { &theme.light_fg } else { &theme.dark_fg };
-    format!("\x1b[48;2;{r};{g};{b}m\x1b[{fg}m{digit} \x1b[0m")
+    format!("\x1b[48;2;{r};{g};{b}m\x1b[{fg}m {digit} \x1b[0m")
 }
 
 pub fn render_halftone_emblem(seed: usize, theme: &Theme, enabled: bool) -> Vec<String> {
@@ -241,7 +241,7 @@ pub fn render_halftone_emblem(seed: usize, theme: &Theme, enabled: bool) -> Vec<
                 .map(|(c, b)| {
                     let lvl = (b - b'0') as usize;
                     if lvl == 0 {
-                        "  ".to_string()
+                        "   ".to_string()
                     } else {
                         let digit = (lvl + r * 3 + c * 7 + seed) % 10;
                         halftone_cell(lvl, digit, theme, enabled)
