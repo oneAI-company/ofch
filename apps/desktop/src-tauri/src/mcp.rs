@@ -95,7 +95,7 @@ pub fn start_host(
 }
 
 /// Runs a change that the user has just allowed. Returns the exit code and the text for the agent.
-pub fn run_approved(approval: &Value, always: bool, session_dir: &Path, data_dir: &Path) -> (i32, String) {
+pub fn run_approved(approval: &Value, always: bool, session_dir: &Path, data_dir: &Path, stop: &Arc<AtomicBool>) -> (i32, String) {
     let field = |k: &str| approval[k].as_str().unwrap_or_default();
     let (server, tool) = (field("server"), field("tool"));
     if always {
@@ -103,7 +103,7 @@ pub fn run_approved(approval: &Value, always: bool, session_dir: &Path, data_dir
     }
     let servers = mcp::load_servers();
     let Some(cfg) = servers.get(server) else { return (1, format!("The MCP server `{server}` is gone.")) };
-    match mcp::call(cfg, tool, &approval["args"], &launch(data_dir, &[], false)) {
+    match mcp::call(cfg, tool, &approval["args"], &Launch { stop: stop.clone(), ..launch(data_dir, &[], false) }) {
         Ok(res) => {
             let (text, failed) = mcp::result_text(&res);
             let text = redact_secrets(&text);

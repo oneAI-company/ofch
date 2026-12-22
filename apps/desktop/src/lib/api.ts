@@ -174,8 +174,9 @@ export const api = {
   wakeTimer: (id: string, timerId: string) =>
     req<{ ok: boolean; woken: boolean }>(`/api/threads/${id}/timers/${encodeURIComponent(timerId)}/wake`, { method: "POST" }),
   clearSteps: (id: string) => req<{ ok: boolean }>(`/api/threads/${id}/steps`, { method: "DELETE" }),
+  /** `running` means that the command takes longer. The agent gets its result later */
   approveHostCommand: (id: string, approvalId: string, always = false) =>
-    req<{ ok: boolean; exit_code: number; output: string; command: string; resumed: boolean }>(
+    req<{ ok: boolean; running?: boolean; exit_code?: number; output?: string; command: string; resumed?: boolean }>(
       `/api/threads/${id}/approvals/${encodeURIComponent(approvalId)}/approve${always ? "?always=true" : ""}`,
       { method: "POST" },
     ),

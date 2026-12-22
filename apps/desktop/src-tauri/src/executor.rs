@@ -31,6 +31,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DEFAULT_OUTPUT_MAX_CHARS: usize = 12_000;
+/// Deploys and migrations can take long, and Stop can end them.
+pub const HOST_COMMAND_MAX_SECS: u64 = 3600;
 const MAX_UPLOAD_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_UPLOAD_FILE_BYTES: usize = 50 * 1024 * 1024;
 
@@ -45,6 +47,7 @@ struct RunControlInner {
     active_effort: String,
     steer_queue: Vec<String>,
     after_stop: Vec<String>,
+    approved: Vec<String>,
 }
 
 impl RunControl {
@@ -57,6 +60,7 @@ impl RunControl {
                 active_effort: effort,
                 steer_queue: Vec::new(),
                 after_stop: Vec::new(),
+                approved: Vec::new(),
             }),
         }
     }
@@ -104,6 +108,19 @@ impl RunControl {
 
     pub fn pop_after_stop(&self) -> Vec<String> {
         std::mem::take(&mut self.inner.lock().unwrap().after_stop)
+    }
+
+    /// A command that the user approved while this run was active, and that runs next to it.
+    pub fn approved_started(&self, command: String) {
+        self.inner.lock().unwrap().approved.push(command);
+    }
+
+    pub fn approved_ended(&self) {
+        self.inner.lock().unwrap().approved.pop();
+    }
+
+    pub fn approved_command(&self) -> Option<String> {
+        self.inner.lock().unwrap().approved.last().cloned()
     }
 }
 
@@ -1271,6 +1288,8 @@ pub fn format_pending_shell_context(events: &[Value]) -> Option<String> {
 /// Execute ONE explicitly human-approved command on the host with real user credentials
 /// (bypassing macOS Seatbelt for this single command only), while STILL enforcing timeout,
 /// process-group cleanup, 12K truncation, and real-time outbound secret redaction.
+/// A deploy must not be cut off in the middle, so after Stop or the timeout it first gets time to clean up.
+#[allow(clippy::too_many_arguments)]
 pub fn exec_bash_host_approved(
     command: &str,
     workspace_dir: &Path,
@@ -1278,11 +1297,12 @@ pub fn exec_bash_host_approved(
     data_dir: &Path,
     extra_env: &HashMap<String, String>,
     timeout_seconds: u64,
+    abort_flag: &AtomicBool,
 ) -> (i32, String, bool) {
     if command.trim().is_empty() {
         return (2, "[error: empty bash command]".into(), false);
     }
-    let timeout = timeout_seconds.clamp(10, 300);
+    let timeout = timeout_seconds.clamp(10, HOST_COMMAND_MAX_SECS);
     let _ = fs::create_dir_all(logs_dir);
     let real_home = get_real_home_dir();
     let bin_dir = ensure_cli_trampolines(data_dir);
@@ -1339,33 +1359,37 @@ pub fn exec_bash_host_approved(
     ];
 
     let start = Instant::now();
-    let mut timed_out = false;
-    let mut rc = 0i32;
+    let mut exit = None;
+    let mut ending: Option<Instant> = None;
+    let mut stopped = false;
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                rc = status.code().unwrap_or(1);
-                break;
-            }
-            Ok(None) => {
-                if start.elapsed() >= Duration::from_secs(timeout) {
-                    timed_out = true;
-                    #[cfg(unix)]
-                    unsafe {
-                        libc::killpg(pid, libc::SIGKILL);
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(60));
-            }
-            Err(_) => {
-                rc = 1;
-                break;
-            }
+        if exit.is_none() {
+            exit = match child.try_wait() {
+                Ok(status) => status.map(|s| s.code().unwrap_or(1)),
+                Err(_) => Some(1),
+            };
         }
+        match ending {
+            None if exit.is_some() => break,
+            None => {
+                stopped = abort_flag.load(Ordering::Relaxed);
+                if stopped || start.elapsed() >= Duration::from_secs(timeout) {
+                    unsafe { libc::killpg(pid, libc::SIGTERM) };
+                    ending = Some(Instant::now());
+                }
+            }
+            // Bash ends at once, but what it started may still be cleaning up
+            Some(_) if exit.is_some() && unsafe { libc::killpg(pid, 0) } != 0 => break,
+            Some(since) if since.elapsed() >= Duration::from_secs(10) => {
+                unsafe { libc::killpg(pid, libc::SIGKILL) };
+                let _ = child.wait();
+                break;
+            }
+            Some(_) => {}
+        }
+        std::thread::sleep(Duration::from_millis(60));
     }
+    let mut rc = exit.unwrap_or(1);
 
     let pipes_closed = finish_pipe_readers(&readers, &detached);
 
@@ -1373,7 +1397,10 @@ pub fn exec_bash_host_approved(
     if !pipes_closed {
         raw.push_str(BACKGROUND_PROCESS_NOTE);
     }
-    if timed_out {
+    if stopped {
+        rc = 130;
+        raw.push_str("\n[stopped by user]");
+    } else if ending.is_some() {
         rc = 124;
         raw.push_str(&format!("\n[timed out after {timeout}s]"));
     }
@@ -2440,6 +2467,7 @@ mod tests {
             &tmp,
             &HashMap::new(),
             15,
+            &AtomicBool::new(false),
         );
         assert_eq!(rc, 0);
         assert!(out.contains("OK_HOST"));
@@ -2489,9 +2517,31 @@ mod tests {
         assert!(out.contains("started") && out.contains("background process"), "{out}");
 
         let t = Instant::now();
-        let (rc, out, _) = exec_bash_host_approved(cmd, &tmp, &tmp.join("logs"), &tmp.join("data"), &env, 10);
+        let (rc, out, _) = exec_bash_host_approved(cmd, &tmp, &tmp.join("logs"), &tmp.join("data"), &env, 10, &abort);
         assert!(t.elapsed() < Duration::from_secs(8), "blocked for {:?}", t.elapsed());
         assert!(rc == 0 && out.contains("started"), "{out}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_an_approved_command_that_ignores_stop_is_killed_after_ten_seconds() {
+        let tmp = std::env::temp_dir().join(format!("oneai-kill-{}", random_hex(4)));
+        fs::create_dir_all(&tmp).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let press = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            press.store(true, Ordering::Relaxed);
+        });
+        // Bash itself ends at once, but the loop that it started does not listen
+        let cmd = "echo $$ > pid; (trap '' TERM; while :; do sleep 1; done) & wait";
+        let t = Instant::now();
+        let (rc, out, _) = exec_bash_host_approved(cmd, &tmp, &tmp.join("logs"), &tmp.join("data"), &HashMap::new(), 600, &stop);
+        assert!((10..15).contains(&t.elapsed().as_secs()), "{:?}", t.elapsed());
+        assert!(rc == 130 && out.contains("[stopped by user]"), "{out}");
+        std::thread::sleep(Duration::from_millis(500));
+        let group = fs::read_to_string(tmp.join("pid")).unwrap().trim().parse().unwrap();
+        assert_ne!(unsafe { libc::killpg(group, 0) }, 0, "nothing of it may be left");
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -2515,7 +2565,7 @@ mod tests {
     fn test_host_approved_path_prefers_real_tools_over_data_dir() {
         let data = std::env::temp_dir().join(format!("oneai-path-{}", random_hex(4)));
         fs::create_dir_all(data.join("bin")).unwrap();
-        let (_, out, _) = exec_bash_host_approved("echo \"$PATH\"", &data, &data.join("logs"), &data, &HashMap::new(), 10);
+        let (_, out, _) = exec_bash_host_approved("echo \"$PATH\"", &data, &data.join("logs"), &data, &HashMap::new(), 10, &AtomicBool::new(false));
         let bin = data.join("bin").to_string_lossy().to_string();
         // The user's own profile may print warnings, and may add folders of its own after ours
         let path: Vec<&str> = out.lines().find(|l| l.contains(&bin)).unwrap_or_default().split(':').collect();

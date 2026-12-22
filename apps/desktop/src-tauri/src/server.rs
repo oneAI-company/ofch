@@ -13,7 +13,7 @@ use crate::executor::{
     clear_pending_host_approval, clear_pending_shell_events, exec_bash_host_approved, exec_bash_scrubbed,
     prune_transcript_entry, read_pending_host_approval, read_pending_shell_events, read_plan_steps, truncate_for_fork,
     rollback_transcript, run_thin_turn_loop, save_uploaded_attachment, stage_pending_user_attachments,
-    sandbox_wrap, summarize_transcript, write_plan_steps, RunControl,
+    sandbox_wrap, summarize_transcript, write_plan_steps, RunControl, HOST_COMMAND_MAX_SECS,
 };
 use crate::timers::{build_wakeup_prompt, format_duration_short, now_ms, ThreadTimer};
 use crate::git_ops::{
@@ -1553,9 +1553,15 @@ fn claim_or_queue_run(state: &AppState, thread_id: &str, prompt: &str) -> Option
 
 /// Returns true when a run was started, false when the prompt was queued behind the active run.
 fn spawn_background_run(state: Arc<AppState>, thread_id: String, initial_prompt: String) -> bool {
-    let Some(mut ctrl) = claim_or_queue_run(&state, &thread_id, &initial_prompt) else {
+    let Some(ctrl) = claim_or_queue_run(&state, &thread_id, &initial_prompt) else {
         return false;
     };
+    spawn_claimed_run(state, thread_id, initial_prompt, ctrl);
+    true
+}
+
+/// The caller has claimed the thread with `ctrl`.
+fn spawn_claimed_run(state: Arc<AppState>, thread_id: String, initial_prompt: String, mut ctrl: Arc<RunControl>) {
     tokio::spawn(async move {
         let mut cur_prompt = initial_prompt;
         loop {
@@ -1676,6 +1682,14 @@ fn spawn_background_run(state: Arc<AppState>, thread_id: String, initial_prompt:
                 state.store.save_thread(latest);
             }
 
+            // An approved command can outlast the run. The thread stays busy until then, so that Stop can end it
+            if let Some(command) = ctrl.approved_command() {
+                show_approved_command(&state, &thread_id, &command);
+                while ctrl.approved_command().is_some() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+
             let done_ok = res.get("status").and_then(|v| v.as_str()) == Some("done");
             let has_armed_timer = !state.store.list_armed_timers(Some(&thread_id)).is_empty();
             let next_ctrl = new_run_control(&state, &thread_id);
@@ -1710,7 +1724,19 @@ fn spawn_background_run(state: Arc<AppState>, thread_id: String, initial_prompt:
             }
         }
     });
-    true
+}
+
+/// Shows an approved command in the chat while it runs.
+fn show_approved_command(state: &AppState, thread_id: &str, command: &str) {
+    let turn = state.store.get_thread(thread_id).map_or(json!(0), |t| t["turns"].clone());
+    state.broadcast(json!({
+        "type": "tool_start",
+        "thread_id": thread_id,
+        "turn": turn,
+        "tool": "bash",
+        "command": command.chars().take(400).collect::<String>(),
+        "summary": "Running the approved command",
+    }));
 }
 
 /// Record the part of this run's running total that is not in the daily ledger yet.
@@ -2258,7 +2284,7 @@ async fn h_approve_host_command(
     AxPath((thread_id, approval_id)): AxPath<(String, String)>,
     Query(query): Query<ApproveQuery>,
 ) -> Response {
-    let Some(t) = state.store.get_thread(&thread_id) else {
+    let Some(mut t) = state.store.get_thread(&thread_id) else {
         return err_resp(StatusCode::NOT_FOUND, "Thread not found");
     };
     let sess = state.store.session_dir_for(&thread_id);
@@ -2278,7 +2304,6 @@ async fn h_approve_host_command(
     if !clear_pending_host_approval(&sess) {
         return err_resp(StatusCode::CONFLICT, "Approval ID mismatch or already consumed");
     }
-    state.broadcast(json!({ "type": "thread_updated", "thread_id": thread_id }));
 
     let ws_dir = PathBuf::from(t.get("workspace_path").and_then(|v| v.as_str()).unwrap_or("."));
     let logs_dir = sess.join("logs");
@@ -2289,38 +2314,78 @@ async fn h_approve_host_command(
     extra_env.insert("ONEAI_DAEMON_URL".into(), state.daemon_url.clone());
     extra_env.insert("ONEAI_THREAD_ID".into(), thread_id.clone());
 
-    let cmd_clone = command.clone();
-    let is_mcp = approval["kind"] == "mcp";
-    let sess_dir = sess.clone();
-    let (rc, out_str, truncated) = tokio::task::spawn_blocking(move || {
-        if is_mcp {
-            let (rc, out) = crate::mcp::run_approved(&approval, query.always, &sess_dir, &data_dir);
-            return (rc, out, false);
+    // The thread is busy while the command runs, so that Stop can end it
+    let new_ctrl = new_run_control(&state, &thread_id);
+    let (ctrl, claimed) = {
+        let mut active = state.active_runs.lock().unwrap();
+        match active.get(&thread_id) {
+            Some(running) => {
+                running.approved_started(command.clone());
+                (running.clone(), false)
+            }
+            None => {
+                active.insert(thread_id.clone(), new_ctrl.clone());
+                (new_ctrl, true)
+            }
         }
-        exec_bash_host_approved(&cmd_clone, &ws_dir, &logs_dir, &data_dir, &extra_env, 120)
-    })
-    .await
-    .unwrap_or((1, "[host approval task panic]".into(), false));
-
-    let resume_prompt = if is_mcp {
-        format!("[User approved one-shot MCP call. It has already run, do not repeat it]\nCall: `{command}`\nExit code: {rc}\nAnswer:\n{out_str}\n\nContinue with the user's request.")
-    } else {
-        format!(
-        "[User approved one-shot host command execution]\nCommand: `{command}`\nExit code: {rc}\nOutput:\n{out_str}\n\nContinue with the user's request based on this live host output."
-        )
     };
-    spawn_background_run(state.clone(), thread_id.clone(), resume_prompt);
+    if claimed {
+        t["status"] = json!("running");
+        state.store.save_thread(t);
+    }
     state.broadcast(json!({ "type": "thread_updated", "thread_id": thread_id }));
+    show_approved_command(&state, &thread_id, &command);
 
-    Json(json!({
-        "ok": rc == 0,
-        "exit_code": rc,
-        "output": out_str,
-        "truncated": truncated,
-        "command": command,
-        "resumed": true,
-    }))
-    .into_response()
+    // Its own task, because the agent needs the result even when nobody waits for this answer any more
+    let cmd_clone = command.clone();
+    let mut task = tokio::spawn(async move {
+        let is_mcp = approval["kind"] == "mcp";
+        let (cmd, stop) = (cmd_clone.clone(), ctrl.abort_flag.clone());
+        let (rc, out_str, truncated) = tokio::task::spawn_blocking(move || {
+            if is_mcp {
+                let (rc, out) = crate::mcp::run_approved(&approval, query.always, &sess, &data_dir, &stop);
+                return (rc, out, false);
+            }
+            exec_bash_host_approved(&cmd, &ws_dir, &logs_dir, &data_dir, &extra_env, HOST_COMMAND_MAX_SECS, &stop)
+        })
+        .await
+        .unwrap_or((1, "[host approval task panic]".into(), false));
+
+        let resume_prompt = if is_mcp {
+            format!("[User approved one-shot MCP call. It has already run, do not repeat it]\nCall: `{cmd_clone}`\nExit code: {rc}\nAnswer:\n{out_str}\n\nContinue with the user's request.")
+        } else {
+            format!("[User approved one-shot host command execution]\nCommand: `{cmd_clone}`\nExit code: {rc}\nOutput:\n{out_str}\n\nContinue with the user's request based on this live host output.")
+        };
+        if claimed {
+            // After Stop this only saves the result, and the model is not asked
+            spawn_claimed_run(state, thread_id, resume_prompt, ctrl);
+        } else {
+            if ctrl.abort_flag.load(Ordering::Relaxed) {
+                state.followups.lock().unwrap().entry(thread_id).or_default().push_back(resume_prompt);
+            } else {
+                spawn_background_run(state, thread_id, resume_prompt);
+            }
+            ctrl.approved_ended();
+        }
+        (rc, out_str, truncated)
+    });
+
+    // The window does not wait up to an hour for this answer
+    match tokio::time::timeout(Duration::from_secs(30), &mut task).await {
+        Ok(res) => {
+            let (rc, out_str, truncated) = res.unwrap_or((1, "[host approval task panic]".into(), false));
+            Json(json!({
+                "ok": rc == 0,
+                "exit_code": rc,
+                "output": out_str,
+                "truncated": truncated,
+                "command": command,
+                "resumed": true,
+            }))
+            .into_response()
+        }
+        Err(_) => Json(json!({ "ok": true, "running": true, "command": command })).into_response(),
+    }
 }
 
 async fn h_deny_host_command(
@@ -3625,6 +3690,55 @@ mod tests {
         assert_eq!(when_idle(&state).await["status"], "done");
         let asked = seen.lock().unwrap()[0]["contents"].to_string();
         assert!(asked.contains("fix the login") && asked.contains("and the logout"), "{asked}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_stop_ends_an_approved_command() {
+        let (url, seen) = mock_cloud(|_, _| (300, 200, model_says("Done.", &[]))).await;
+        let (state, tmp) = app_with_thread(&url);
+        let ws = tmp.join("ws");
+        let approve = |command: &str| {
+            let approval = json!({ "id": "apr-1", "command": command });
+            crate::executor::write_pending_host_approval(&state.store.session_dir_for("thr-1"), &approval);
+            let path = AxPath(("thr-1".to_string(), "apr-1".to_string()));
+            tokio::spawn(h_approve_host_command(State(state.clone()), path, Query(ApproveQuery { always: false })))
+        };
+        let busy = || state.active_runs.lock().unwrap().contains_key("thr-1");
+        let started = || async {
+            while !ws.join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            fs::remove_file(ws.join("started")).unwrap();
+        };
+        let long = "trap 'echo cleaned up; exit 0' TERM; touch started; while :; do sleep 0.1; done";
+
+        // The thread is busy, so the Stop button is there. The command may clean up, and the model is not asked
+        approve(long);
+        started().await;
+        assert!(busy());
+        let _ = h_abort_thread(State(state.clone()), AxPath("thr-1".into())).await;
+        assert_eq!(when_idle(&state).await["status"], "aborted");
+        assert!(transcript(&state).contains("cleaned up") && prompts(&seen).is_empty());
+
+        // Approved while the model still writes: the thread stays busy after that run, and then gets the result
+        send(&state, "one", "send").await;
+        when_asked(&seen, 1).await;
+        approve("touch started; sleep 1; echo RESULT");
+        started().await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert!(busy());
+        assert_eq!(when_idle(&state).await["status"], "done");
+        assert!(prompts(&seen).len() == 2 && prompts(&seen)[1].contains("RESULT"), "{:?}", prompts(&seen));
+
+        // The same, but Stop is pressed: the result waits in the queue
+        send(&state, "two", "send").await;
+        when_asked(&seen, 3).await;
+        approve(long);
+        started().await;
+        let _ = h_abort_thread(State(state.clone()), AxPath("thr-1".into())).await;
+        let queued = when_idle(&state).await["queued_prompts"].to_string();
+        assert!(queued.contains("cleaned up") && prompts(&seen).len() == 3, "{queued}");
         let _ = fs::remove_dir_all(&tmp);
     }
 

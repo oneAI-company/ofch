@@ -991,7 +991,13 @@ export default function App() {
     setApprovingId(apr.id);
     try {
       const res = await api.approveHostCommand(threadId, apr.id, always);
-      notify(res.ok ? `${apr.tool} done: agent continuing` : `${apr.tool} failed: agent continuing`);
+      notify(
+        res.running
+          ? `${apr.tool} is still running`
+          : res.ok
+            ? `${apr.tool} done: agent continuing`
+            : `${apr.tool} failed: agent continuing`,
+      );
       await refreshActiveDetails(threadId);
     } catch (err) {
       notify(err instanceof Error ? err.message : "Approval failed");
@@ -1653,12 +1659,19 @@ export default function App() {
               const res = await api.approveHostCommand(tid, apr.id);
               void api.listThreads().then(setThreads).catch(() => {});
               void refreshActiveDetails(tid);
-              notify(res.ok ? "Host command approved & executed" : `Host command exited ${res.exit_code}`);
+              notify(
+                res.running
+                  ? "Host command is still running"
+                  : res.ok
+                    ? "Host command approved & executed"
+                    : `Host command exited ${res.exit_code}`,
+              );
               return {
                 ok: res.ok,
                 _displayLabel: "host command approved",
                 _displayDetail: apr.command.slice(0, 110),
                 executed: true,
+                still_running: res.running,
                 exit_code: res.exit_code,
                 output: (res.output || "").slice(-600),
                 resumed: res.resumed,
@@ -2441,9 +2454,11 @@ export default function App() {
                                 await toggleTrustMode(true);
                                 const res = await api.approveHostCommand(activeThread.id, apr.id);
                                 notify(
-                                  res.ok
-                                    ? "Trust Mode enabled & command ran: continuing"
-                                    : `Trust Mode enabled (command exited ${res.exit_code}): continuing`,
+                                  res.running
+                                    ? "Trust Mode enabled: command still running, Stop ends it"
+                                    : res.ok
+                                      ? "Trust Mode enabled & command ran: continuing"
+                                      : `Trust Mode enabled (command exited ${res.exit_code}): continuing`,
                                 );
                                 await refreshActiveDetails(activeThread.id);
                               } catch (err) {
@@ -2470,9 +2485,11 @@ export default function App() {
                               try {
                                 const res = await api.approveHostCommand(activeThread.id, apr.id);
                                 notify(
-                                  res.ok
-                                    ? "Ran once on host: agent continuing"
-                                    : `Host command exited ${res.exit_code}: agent continuing`,
+                                  res.running
+                                    ? "Still running on host: Stop ends it"
+                                    : res.ok
+                                      ? "Ran once on host: agent continuing"
+                                      : `Host command exited ${res.exit_code}: agent continuing`,
                                 );
                                 await refreshActiveDetails(activeThread.id);
                               } catch (err) {
