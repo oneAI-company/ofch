@@ -623,17 +623,32 @@ function listCliSessions(limit = 15) {
     const items = [];
     for (const f of files) {
       try {
-        const parsed = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
-        if (parsed && parsed.id) items.push(parsed);
+        const file = path.join(dir, f);
+        const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+        // The native client writes `updated_at` in another format, so the time of the file decides
+        if (parsed && parsed.id) items.push({ parsed, time: fs.statSync(file).mtimeMs });
       } catch {
         // skip corrupt
       }
     }
-    items.sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
-    return items.slice(0, limit);
+    items.sort((a, b) => b.time - a.time);
+    return items.slice(0, limit).map((item) => item.parsed);
   } catch {
     return [];
   }
+}
+
+/** The newest session of this folder, for `-c`. The folder counts, not how it was written. */
+function lastSessionIn(cwd) {
+  const real = (dir) => {
+    try {
+      return fs.realpathSync(dir);
+    } catch {
+      return dir;
+    }
+  };
+  const here = real(cwd);
+  return listCliSessions(Infinity).find((rec) => path.isAbsolute(String(rec.cwd || "")) && real(rec.cwd) === here) || null;
 }
 
 function getGitInfo(cwd) {
@@ -1049,6 +1064,38 @@ async function readPipedStdin() {
   return Buffer.concat(chunks).toString("utf8").trim();
 }
 
+/** Saves piped text that is too long for the prompt. Only the user can read the file, and it is gone after a day. */
+function savePipedText(text) {
+  const dir = os.tmpdir();
+  for (const name of fs.readdirSync(dir).filter((f) => f.startsWith("ofch-stdin-"))) {
+    try {
+      const file = path.join(dir, name);
+      if (Date.now() - fs.statSync(file).mtimeMs > 24 * 3600 * 1000) fs.unlinkSync(file);
+    } catch {
+      // Another run removed it.
+    }
+  }
+  const file = path.join(dir, `ofch-stdin-${crypto.randomBytes(8).toString("hex")}.txt`);
+  fs.writeFileSync(file, text, { mode: 0o600, flag: "wx" });
+  return file;
+}
+
+/** Puts piped text below the prompt. What is too long for that goes to a file that the agent can read. */
+function addPiped(prompt, piped) {
+  const short = truncateMiddle(piped, MAX_OUTPUT_CHARS);
+  const out = prompt ? `${prompt}\n\n<stdin>\n${short}\n</stdin>` : short;
+  if (piped.length <= MAX_OUTPUT_CHARS) return out;
+  const size = `${piped.length} characters`;
+  try {
+    const file = savePipedText(piped);
+    console.error(`The piped text has ${size}. The agent gets the start and the end, and can read the rest in ${file}`);
+    return `${out}\n\nThe piped text is shortened here. All ${size} are in the file ${file}`;
+  } catch (err) {
+    console.error(`The piped text has ${size}. The agent only gets the start and the end, because it could not be saved: ${err.message}`);
+    return out;
+  }
+}
+
 async function cmdLogin({ noBrowser = false } = {}) {
   const base = apiBaseUrl();
   const initSpin = startSpinner(`Connecting to ${dim(base, USE_ERR_COLOR)}…`, process.stderr);
@@ -1296,8 +1343,8 @@ async function runTurnLoop(prompt, opts, state) {
   const cwd = path.resolve(opts.workspace || process.cwd());
   const model = opts.model || DEFAULT_MODEL;
   const effort = opts.effort || "auto";
-  const maxTurns = Number(opts.maxTurns) || DEFAULT_MAX_TURNS;
-  const maxCost = opts.maxCost ? Number(opts.maxCost) : null;
+  const maxTurns = opts.maxTurns || DEFAULT_MAX_TURNS;
+  const maxCost = opts.maxCost ?? null;
   const byokHeaders = resolveByokHeaders(model, sess.org);
 
   if (!state.id) {
@@ -2324,7 +2371,7 @@ ${badge1()}  ${bold("OFCH")} ${dim(`v${VERSION} · One Fucking Cheap Harness`)} 
 
 ${bold("Usage")}
   ${accent("ofch")}                               Start interactive session
-  ${accent("ofch -c | --continue")}               Resume most recent session
+  ${accent("ofch -c | --continue")}               Resume the last session in this folder
   ${accent("ofch --resume")}                      Pick a previous session to resume
   ${accent("ofch login")}                         Sign in to One AI Cloud (opens browser)
   ${accent("ofch logout")}                        Clear local session credentials
@@ -2337,7 +2384,7 @@ ${bold("Options")}
   ${dim("-m, --model <id>")}                   Model ID ${dim(`(default: ${DEFAULT_MODEL})`)}
   ${dim("-e, --effort <level>")}               auto | low | medium | high | xhigh ${dim("(default: auto)")}
   ${dim("-w, --workspace <dir>")}              Workspace directory ${dim("(default: cwd)")}
-  ${dim("-c, --continue")}                     Continue most recent saved session
+  ${dim("-c, --continue")}                     Continue the last session in this folder
   ${dim("--resume")}                           Choose a saved session interactively
   ${dim("--json")}                             Emit newline-delimited JSON events
   ${dim("--theme <name>")}                     Halftone theme: pine | ice | amber | wine
@@ -2354,13 +2401,59 @@ ${bold("Environment")}
 `);
 }
 
+/** Reads the flags into `opts` and returns the prompt. Everything after `--` belongs to the prompt. */
+function readFlags(args, opts) {
+  const prompt = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") {
+      prompt.push(...args.slice(i + 1));
+      break;
+    }
+    const end = arg.startsWith("-") && arg.includes("=") ? arg.indexOf("=") : arg.length;
+    const name = arg.slice(0, end);
+    // A prompt can start with a dash too, for example a list. A flag has no spaces in its name.
+    if (name === "-" || !name.startsWith("-") || /\s/.test(name)) {
+      prompt.push(arg);
+      continue;
+    }
+    const value = () => {
+      const given = end < arg.length ? arg.slice(end + 1) : args[i + 1]?.startsWith("--") ? "" : args[++i];
+      if (!given) throw new Error(`${name} needs a value.`);
+      return given;
+    };
+    if (name === "-m" || name === "--model") opts.model = value();
+    else if (name === "-e" || name === "--effort") opts.effort = value();
+    else if (name === "-w" || name === "--workspace") opts.workspace = value();
+    else if (name === "--theme") {
+      const t = value().toLowerCase();
+      if (THEMES[t]) activeThemeName = t;
+    } else if (name === "--max-turns") {
+      const v = value();
+      opts.maxTurns = /^\d+$/.test(v) ? Number(v) : 0;
+      if (!opts.maxTurns) throw new Error(`--max-turns needs a whole number like 20, not "${v}".`);
+    } else if (name === "--max-cost") {
+      const v = value();
+      opts.maxCost = Number(v);
+      if (!Number.isFinite(opts.maxCost) || opts.maxCost < 0) throw new Error(`--max-cost needs a number like 0.50, not "${v}".`);
+    } else if (arg === "-c" || arg === "--continue") opts.continueSession = true;
+    else if (arg === "--resume") opts.resumeSession = true;
+    else if (arg === "--json") opts.json = true;
+    else if (arg === "--no-browser") opts.noBrowser = true;
+    else throw new Error(`Unknown option ${arg}. If it belongs to the prompt, put -- in front of the prompt.`);
+  }
+  return prompt.join(" ").trim();
+}
+
 async function main() {
   const args = process.argv.slice(2);
-  if (args.includes("-h") || args.includes("--help")) {
+  // What follows `--` is the prompt
+  const flags = args.includes("--") ? args.slice(0, args.indexOf("--")) : args;
+  if (flags.includes("-h") || flags.includes("--help")) {
     printHelp();
     return;
   }
-  if (args.includes("-v") || args.includes("--version")) {
+  if (flags.includes("-v") || flags.includes("--version")) {
     console.log(`ofch ${VERSION}`);
     return;
   }
@@ -2390,43 +2483,26 @@ async function main() {
     return;
   }
 
-  const opts = {};
-  const promptParts = [];
-  let startIdx = 0;
-  if (args[0] === "exec") {
-    opts.exec = true;
-    startIdx = 1;
-  }
-  for (let i = startIdx; i < args.length; i++) {
-    const a = args[i];
-    if ((a === "-m" || a === "--model") && args[i + 1]) opts.model = args[++i];
-    else if ((a === "-e" || a === "--effort") && args[i + 1]) opts.effort = args[++i];
-    else if ((a === "-w" || a === "--workspace") && args[i + 1]) opts.workspace = args[++i];
-    else if (a === "--theme" && args[i + 1]) {
-      const t = args[++i].toLowerCase();
-      if (THEMES[t]) activeThemeName = t;
-    } else if (a === "--max-turns" && args[i + 1]) opts.maxTurns = args[++i];
-    else if (a === "--max-cost" && args[i + 1]) opts.maxCost = args[++i];
-    else if (a === "-c" || a === "--continue") opts.continueSession = true;
-    else if (a === "--resume") opts.resumeSession = true;
-    else if (a === "--json") opts.json = true;
-    else if (a === "--no-browser") opts.noBrowser = true;
-    else promptParts.push(a);
+  const opts = { exec: args[0] === "exec" };
+  const wrongUse = (problem) => {
+    console.error(`${problem} Nothing was run.`);
+    process.exitCode = 2;
+  };
+  let prompt;
+  try {
+    prompt = readFlags(args.slice(opts.exec ? 1 : 0), opts);
+  } catch (err) {
+    return wrongUse(err.message);
   }
 
   const pipedInput = await readPipedStdin();
-  let prompt = promptParts.join(" ").trim();
-  if (pipedInput) {
-    prompt = prompt
-      ? `${prompt}\n\n<stdin>\n${truncateMiddle(pipedInput, MAX_OUTPUT_CHARS)}\n</stdin>`
-      : truncateMiddle(pipedInput, MAX_OUTPUT_CHARS);
-  }
+  if (pipedInput) prompt = addPiped(prompt, pipedInput);
 
-  const cwd = path.resolve(opts.workspace || process.cwd());
   let resumedRecord = null;
   if (opts.continueSession) {
-    const all = listCliSessions(20);
-    resumedRecord = all.find((r) => r.cwd === cwd) || all[0] || null;
+    resumedRecord = lastSessionIn(path.resolve(opts.workspace || process.cwd()));
+    if (!resumedRecord && prompt) return wrongUse("No saved session in this folder, so there is nothing to continue.");
+    if (!resumedRecord) console.error("No saved session in this folder yet. This is a new one.");
   } else if (opts.resumeSession && IS_TTY) {
     const saved = listCliSessions(9);
     if (saved.length > 0) {
