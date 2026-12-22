@@ -21,3 +21,5 @@ __pycache__/
 *.tgz
 .env
 .env.*
+packages/npm/vendor/
+packages/python/src/ofch/vendor/

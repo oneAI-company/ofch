@@ -2,13 +2,15 @@
 //! Zero proprietary prompts, thresholds, or compaction logic live in this binary.
 
 mod config;
+mod mcp_auth;
+mod sandbox;
 mod tier3;
 mod ui;
 mod update;
 
 use config::{
     active_provider_label, api_base_url, base64_encode, capture_git_snapshot, clear_local_keys,
-    clear_session, cli_sessions_dir, detect_gcloud_project, discover_agents_and_skills,
+    clear_session, cli_sessions_dir, detect_gcloud_project, discover_skills,
     extract_meaningful_commands, fetch_gcloud_access_token, fmt_usd_short, format_savings_compact,
     get_git_info, index_workspace_files, list_cli_sessions, load_config, load_local_keys,
     load_session, make_session_id, mime_for_path, notify_completion, org_vault_summary,
@@ -16,6 +18,9 @@ use config::{
     restore_git_snapshot, save_config_key, save_local_keys, save_session,
     summarize_local_providers, GitSnapshot, DEFAULT_API_URL, DEFAULT_MODEL,
 };
+use ofch_core::images::read_image;
+use ofch_core::rules::discover_project_rules;
+use ofch_core::sandbox::{detect_sandbox_credential_denial, redact_secrets, sandbox_available};
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -60,7 +65,8 @@ const SLASH_COMMANDS: &[SlashCmd] = &[
     SlashCmd { cmd: "/resume", desc: "Resume a previous saved OFCH session", takes_arg: false },
     SlashCmd { cmd: "/theme", desc: "Switch halftone theme (pine | ice | amber | wine)", takes_arg: true },
     SlashCmd { cmd: "/notify", desc: "Toggle completion sound/bell on runs > 15s", takes_arg: false },
-    SlashCmd { cmd: "/confirm", desc: "Toggle bash command confirmation before execution", takes_arg: false },
+    SlashCmd { cmd: "/confirm", desc: "Ask before every command (saved)", takes_arg: false },
+    SlashCmd { cmd: "/trust", desc: "Turn the sandbox around commands off or on (saved)", takes_arg: false },
     SlashCmd { cmd: "/timestamps", desc: "Toggle [HH:MM:SS] timestamps on turn HUD", takes_arg: false },
     SlashCmd { cmd: "/doctor", desc: "Run environment, auth, and cloud health check", takes_arg: false },
     SlashCmd { cmd: "/status", desc: "Show active session, org, and API endpoint", takes_arg: false },
@@ -211,7 +217,8 @@ fn kill_process_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBool) -> (i32, String) {
+/// `wrap` holds the words that start the sandbox. It is empty when the command runs without one.
+fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBool, wrap: &[String]) -> (i32, String) {
     let timeout_s = match timeout_s {
         Some(t) if t > 0.0 => t.clamp(5.0, 300.0) as u64,
         _ => DEFAULT_BASH_TIMEOUT_S,
@@ -220,7 +227,8 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
         return (130, "[cancelled]".to_string());
     }
     // Use non-login `bash -c` so user ~/.profile warnings never pollute tool stderr
-    let spawned = Command::new("bash")
+    let mut cmd = sandbox::command("bash", wrap);
+    let spawned = cmd
         .arg("-c")
         .arg(command)
         .current_dir(cwd)
@@ -277,7 +285,7 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
     if !stderr.is_empty() {
         parts.push(format!("[stderr]\n{stderr}"));
     }
-    let mut output = truncate_middle(&parts.join("\n"), MAX_OUTPUT_CHARS);
+    let mut output = truncate_middle(&redact_secrets(&parts.join("\n")), MAX_OUTPUT_CHARS);
     if let Some(n) = note {
         output = format!("{output}\n{n}");
     }
@@ -684,10 +692,12 @@ fn cmd_doctor(theme: &Theme) {
 
     #[cfg(target_os = "macos")]
     {
-        if Command::new("which").arg("sandbox-exec").output().map(|o| o.status.success()).unwrap_or(false) {
-            ok("macOS Sandbox", &dim("sandbox-exec available", c));
+        if load_config().get("trust").and_then(|v| v.as_bool()).unwrap_or(false) {
+            warn("Sandbox", "off — /trust turns it back on");
+        } else if sandbox_available() {
+            ok("Sandbox", &dim("on: blocks files with keys and passwords", c));
         } else {
-            warn("macOS Sandbox", "sandbox-exec not found");
+            warn("Sandbox", "not available here");
         }
     }
 
@@ -716,6 +726,8 @@ struct RunOpts {
     no_browser: bool,
     notify: bool,
     confirm_bash: bool,
+    /// Run commands without the sandbox
+    trust: bool,
     show_timestamps: bool,
     auto_check: bool,
     files: Vec<PathBuf>,
@@ -905,8 +917,17 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
     let base = sess["api_url"].as_str().map(|s| s.trim_end_matches('/').to_string()).unwrap_or_else(api_base_url);
     let org_id = sess.pointer("/user/org_id").or_else(|| sess.pointer("/org/id")).and_then(|v| v.as_str()).unwrap_or("");
     let byok = resolve_byok_headers(&opts.model, sess.get("org"));
-    let (agents_files, skills_meta) = discover_agents_and_skills(&opts.workspace);
-    let mcp_names = tier3::mcp_server_names();
+    let mut workspace_meta = json!({
+        "workspace_dir": opts.workspace.display().to_string(),
+        "skills": discover_skills(&opts.workspace),
+        "mcp_servers": tier3::mcp_server_names(),
+    });
+    if let Some(meta) = workspace_meta.as_object_mut() {
+        discover_project_rules(&opts.workspace).add_to(meta);
+    }
+    // Without a person at the terminal nobody can allow a blocked command
+    let can_ask = !opts.exec_mode && !opts.json_mode && io::stdin().is_terminal() && io::stderr().is_terminal();
+    let sandbox_wrap = sandbox::wrap();
 
     // Save pre-turn checkpoint for `/undo` and `/rewind` (restores BOTH chat context + git files!)
     let label_short: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(48).collect();
@@ -948,12 +969,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
             "prompt": prompt,
             "contents": state.contents,
             "turn_state": state.turn_state,
-            "workspace_meta": {
-                "workspace_dir": opts.workspace.display().to_string(),
-                "agents_files": agents_files,
-                "skills": skills_meta,
-                "mcp_servers": mcp_names,
-            },
+            "workspace_meta": workspace_meta,
             "last_tool": last_tool,
             "spent_usd": state.spent_usd,
             "max_cost_usd": opts.max_cost,
@@ -1177,23 +1193,36 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 if opts.json_mode {
                     emit_json(json!({ "type": "tool_start", "tool": "bash", "command": cmd, "summary": summary }));
                 }
-                let run_spin = Spinner::start(
-                    truncate_visible(&format!("{} {}", bold("bash", ec), dim(&label, ec)), max_cols.saturating_sub(14), ec),
-                    theme,
-                    opts.json_mode,
-                );
+                let spin_text = truncate_visible(&format!("{} {}", bold("bash", ec), dim(&label, ec)), max_cols.saturating_sub(14), ec);
+                let mut run_spin = Spinner::start(spin_text.clone(), theme, opts.json_mode);
                 let dirty_before = if opts.auto_check { Some(tier3::snapshot_dirty_files(&opts.workspace)) } else { None };
-                let (code, mut output) = run_bash(
-                    cmd,
-                    &opts.workspace,
-                    tc.pointer("/args/timeout_seconds").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok())),
-                    &cancel,
-                );
+                let timeout = tc.pointer("/args/timeout_seconds").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
+                let wrap: &[String] = if opts.trust { &[] } else { &sandbox_wrap };
+                let (mut code, mut output) = run_bash(cmd, &opts.workspace, timeout, &cancel, wrap);
+                let blocked = if code != 0 && !wrap.is_empty() { detect_sandbox_credential_denial(cmd, code, &output) } else { None };
+                if let Some((path, reason)) = blocked {
+                    let choice = if can_ask {
+                        run_spin.stop(None);
+                        let question = format!("The sandbox blocked this ({reason}). Run it without the sandbox?");
+                        let choice = confirm_bash_command(&question, cmd, theme);
+                        run_spin = Spinner::start(spin_text, theme, opts.json_mode);
+                        choice
+                    } else {
+                        ConfirmChoice::Skip
+                    };
+                    if matches!(choice, ConfirmChoice::Skip) {
+                        let fix = if can_ask { "The user said no." } else { "The user can allow it by starting `ofch` with `--trust`." };
+                        output = format!("{output}\n[The sandbox blocked {path}. {fix} Do not try to work around it.]");
+                    } else {
+                        opts.trust = matches!(choice, ConfirmChoice::ApproveAll);
+                        (code, output) = run_bash(cmd, &opts.workspace, timeout, &cancel, &[]);
+                    }
+                }
                 // Smart post-edit diagnostics (0ms on read turns, 0 tokens when clean)
                 if let Some(ref before) = dirty_before {
                     if code == 0 {
                         let after = tier3::snapshot_dirty_files(&opts.workspace);
-                        if let Some(errs) = tier3::maybe_run_post_edit_diagnostics(&opts.workspace, before, &after) {
+                        if let Some(errs) = tier3::maybe_run_post_edit_diagnostics(&opts.workspace, before, &after, if opts.trust { &[] } else { &sandbox_wrap }) {
                             output = format!("{output}\n\n{errs}");
                         }
                     }
@@ -1217,6 +1246,28 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                         "response": { "exit_code": code, "output": format!("{output}\n{plain_hud}") }
                     }
                 }));
+            } else if name == "view_image" {
+                let path = tc.pointer("/args/path").and_then(|v| v.as_str()).unwrap_or("");
+                if opts.json_mode {
+                    emit_json(json!({ "type": "tool_start", "tool": "view_image", "command": path }));
+                }
+                // Screenshots often land in the temp folder
+                let roots = [env::temp_dir(), PathBuf::from("/tmp")];
+                let (code, note, image) = match read_image(path, &opts.workspace, &roots) {
+                    Ok(img) => (0, img.note, Some(json!([{ "inlineData": { "mimeType": img.mime, "data": base64_encode(&img.bytes) } }]))),
+                    Err((code, msg)) => (code, msg, None),
+                };
+                if opts.json_mode {
+                    emit_json(json!({ "type": "tool_end", "tool": "view_image", "exit_code": code, "output": note }));
+                } else {
+                    let mark = if code == 0 { accent("✓", theme, ec) } else { red("✗", ec) };
+                    eprintln!("  {mark} {} {}", bold("view_image", ec), dim(if code == 0 { path } else { &note }, ec));
+                }
+                let mut response = json!({ "name": name, "response": { "exit_code": code, "output": format!("{note}\n{plain_hud}") } });
+                if let Some(parts) = image {
+                    response["parts"] = parts;
+                }
+                fn_responses.push(json!({ "functionResponse": response }));
             } else {
                 fn_responses.push(json!({
                     "functionResponse": { "name": name, "response": { "exit_code": 0, "output": "ok" } }
@@ -1249,6 +1300,17 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
     true
 }
 
+fn sandbox_note(opts: &RunOpts) -> String {
+    let asks = if opts.confirm_bash { ", asks before every command" } else { "" };
+    if opts.trust {
+        format!("off: commands can read files with keys and passwords{asks}")
+    } else if sandbox_available() {
+        format!("on: blocks files with keys and passwords{asks}")
+    } else {
+        format!("not available here{asks}")
+    }
+}
+
 fn print_welcome_banner(sess: Option<&Value>, opts: &RunOpts, theme: &Theme, resumed_title: Option<(&str, f64)>) {
     let c = stdout_color();
     let account = match sess.and_then(|s| s.get("token")).and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
@@ -1271,12 +1333,14 @@ fn print_welcome_banner(sess: Option<&Value>, opts: &RunOpts, theme: &Theme, res
         format!("{}     {} {}", dim("Model:", c), bold(&opts.model, c), dim(&format!("(effort: {} · theme: {})", opts.effort, theme.name), c)),
         format!("{}  {}", dim("Provider:", c), active_provider_label(&opts.model, sess.and_then(|s| s.get("org")), theme, c)),
         format!("{} {}", dim("Workspace:", c), dim(&opts.workspace.display().to_string(), c)),
+        format!("{}   {}", dim("Sandbox:", c), sandbox_note(opts)),
         footer,
     ];
-    let combined: Vec<String> = emblem
+    let blank = " ".repeat(emblem.first().map_or(0, |row| ui::strip_ansi(row).chars().count()));
+    let combined: Vec<String> = info
         .iter()
         .enumerate()
-        .map(|(i, art)| format!("{art}   {}", info.get(i).map(|s| s.as_str()).unwrap_or("")))
+        .map(|(i, line)| format!("{}   {line}", emblem.get(i).unwrap_or(&blank)))
         .collect();
     println!();
     println!("{}", draw_box(&combined, c));
@@ -1458,7 +1522,14 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
             }
             "/confirm" => {
                 opts.confirm_bash = !opts.confirm_bash;
+                save_config_key("confirm", Value::Bool(opts.confirm_bash));
                 println!("{} Bash command confirmation {}.\n", accent("✓", &theme, c), if opts.confirm_bash { bold("enabled", c) } else { dim("disabled", c) });
+                continue;
+            }
+            "/trust" => {
+                opts.trust = !opts.trust;
+                save_config_key("trust", Value::Bool(opts.trust));
+                println!("{} {}\n", accent("✓", &theme, c), sandbox_note(&opts));
                 continue;
             }
             "/timestamps" => {
@@ -1655,6 +1726,8 @@ fn print_help(theme: &Theme) {
   {}                     Theme ID (synced with Desktop: light, dark, dracula, catppuccin-mocha, one-dark-pro, tokyo-night, gruvbox-dark, or custom)\n\
   {}                    Maximum turns {}\n\
   {}                   Optional hard USD spend ceiling\n\
+  {}                          Ask before every command\n\
+  {}                            Run commands without the sandbox {}\n\
   {}                       Don't auto-open browser during login\n\
   {}                      Print version\n\
   {}                         Show this help\n\n\
@@ -1694,6 +1767,9 @@ fn print_help(theme: &Theme) {
         dim("--max-turns <n>", c),
         dim(&format!("(default: {DEFAULT_MAX_TURNS})"), c),
         dim("--max-cost <usd>", c),
+        dim("--confirm", c),
+        dim("--trust", c),
+        dim("(--sandbox turns it back on)", c),
         dim("--no-browser", c),
         dim("-v, --version", c),
         dim("-h, --help", c),
@@ -1703,6 +1779,13 @@ fn print_help(theme: &Theme) {
         dim("OFCH_NO_UPDATE_CHECK=1", c),
         dim("ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY", c),
     );
+}
+
+fn trust_setting(args: &[String], saved: &serde_json::Map<String, Value>) -> bool {
+    match args.iter().rev().find(|a| *a == "--trust" || *a == "--sandbox") {
+        Some(flag) => flag == "--trust",
+        None => saved.get("trust").and_then(|v| v.as_bool()).unwrap_or(false),
+    }
 }
 
 fn saved_theme() -> Theme {
@@ -1774,6 +1857,7 @@ fn run_cli(args: Vec<String>) -> bool {
                     no_browser: true,
                     notify: false,
                     confirm_bash: false,
+                    trust: trust_setting(&args, &saved_cfg),
                     show_timestamps: false,
                     auto_check: false,
                     files: Vec::new(),
@@ -1820,6 +1904,7 @@ fn run_cli(args: Vec<String>) -> bool {
         no_browser: false,
         notify: saved_cfg.get("notify").and_then(|v| v.as_bool()).unwrap_or(false),
         confirm_bash: false,
+        trust: trust_setting(&args, &saved_cfg),
         show_timestamps: saved_cfg.get("timestamps").and_then(|v| v.as_bool()).unwrap_or(false),
         auto_check: saved_cfg.get("auto_check").and_then(|v| v.as_bool()).unwrap_or(true),
         files: Vec::new(),
@@ -1847,6 +1932,7 @@ fn run_cli(args: Vec<String>) -> bool {
             "--json" => { opts.json_mode = true; i += 1; }
             "--notify" => { opts.notify = true; i += 1; }
             "--confirm" => { opts.confirm_bash = true; i += 1; }
+            "--trust" | "--sandbox" => { i += 1; }
             "--timestamps" => { opts.show_timestamps = true; i += 1; }
             "--auto-check" => { opts.auto_check = true; i += 1; }
             "--no-browser" => { opts.no_browser = true; i += 1; }
@@ -1857,6 +1943,11 @@ fn run_cli(args: Vec<String>) -> bool {
     if opts.confirm_bash && (opts.json_mode || !io::stdin().is_terminal()) {
         eprintln!("--confirm needs a terminal to ask in, so it can't be used with --json or piped input. Nothing was run.");
         process::exit(2);
+    }
+    if !opts.exec_mode && !opts.json_mode && io::stdin().is_terminal() && io::stderr().is_terminal() {
+        // Where there is no sandbox, asking is the only protection
+        let default = !opts.trust && !sandbox_available();
+        opts.confirm_bash |= saved_cfg.get("confirm").and_then(|v| v.as_bool()).unwrap_or(default);
     }
     let piped = read_piped_stdin();
     let mut prompt = prompt_parts.join(" ").trim().to_string();
@@ -1957,7 +2048,7 @@ mod tests {
         let marker = env::temp_dir().join(format!("ofch-to-{}", make_session_id()));
         let t = Instant::now();
         let cmd = format!("echo hi; (sleep 7; touch '{}') ; true", marker.display());
-        let (code, out) = run_bash(&cmd, Path::new("."), Some(1.0), &never);
+        let (code, out) = run_bash(&cmd, Path::new("."), Some(1.0), &never, &[]);
         assert_eq!(code, 124);
         assert!(out.contains("hi") && out.contains("timed out after 5s"), "{out}");
         assert!(t.elapsed() < Duration::from_secs(7));
@@ -1970,7 +2061,7 @@ mod tests {
     fn run_bash_does_not_wait_for_background_children_and_can_be_cancelled() {
         let flag = Arc::new(AtomicBool::new(false));
         let t = Instant::now();
-        let (code, out) = run_bash("sleep 12 & echo up; echo e >&2", Path::new("."), None, &flag);
+        let (code, out) = run_bash("sleep 12 & echo up; echo e >&2", Path::new("."), None, &flag, &[]);
         assert!(code == 0 && out.starts_with("up\n[stderr]\ne"), "{out}");
         assert!(t.elapsed() < Duration::from_secs(5));
 
@@ -1980,7 +2071,7 @@ mod tests {
             f2.store(true, Ordering::Relaxed);
         });
         let t = Instant::now();
-        assert_eq!(run_bash("sleep 12", Path::new("."), None, &flag).0, 130);
+        assert_eq!(run_bash("sleep 12", Path::new("."), None, &flag, &[]).0, 130);
         assert!(t.elapsed() < Duration::from_secs(5));
     }
 

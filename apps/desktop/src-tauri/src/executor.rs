@@ -14,6 +14,8 @@ use crate::skills::discover_skills;
 use crate::store::{atomic_write_bytes, atomic_write_json, get_real_home_dir, random_hex, safe_read_json, utc_now_iso};
 use crate::transport::CloudClient;
 use base64::Engine;
+use ofch_core::images::{read_image, sniff_image_mime, MAX_IMAGE_BYTES};
+use ofch_core::sandbox::{detect_sandbox_credential_denial, sandboxed_argv, SANDBOX_EXEC};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
@@ -26,7 +28,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DEFAULT_OUTPUT_MAX_CHARS: usize = 12_000;
-const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_UPLOAD_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_UPLOAD_FILE_BYTES: usize = 50 * 1024 * 1024;
 
@@ -213,22 +214,6 @@ fn write_transcript_atomic(path: &Path, contents: &[Value]) -> Vec<u8> {
     bytes.push(b'\n');
     let _ = atomic_write_bytes(path, &bytes);
     bytes
-}
-
-fn sniff_image_mime(raw: &[u8]) -> Option<&'static str> {
-    if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Some("image/png");
-    }
-    if raw.starts_with(&[0xff, 0xd8, 0xff]) {
-        return Some("image/jpeg");
-    }
-    if raw.starts_with(b"GIF87a") || raw.starts_with(b"GIF89a") {
-        return Some("image/gif");
-    }
-    if raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP" {
-        return Some("image/webp");
-    }
-    None
 }
 
 fn ext_for_image_mime(mime: &str) -> &'static str {
@@ -636,50 +621,15 @@ pub fn read_image_sandboxed(
     session_dir: &Path,
     extra_allowed_folders: &[PathBuf],
 ) -> (i32, String, Option<String>, Option<String>) {
-    let raw_path = path_str.trim();
-    if raw_path.is_empty() {
-        return (2, "[error: empty image path]".into(), None, None);
+    let mut roots = vec![session_dir.to_path_buf()];
+    roots.extend_from_slice(extra_allowed_folders);
+    match read_image(path_str, workspace_dir, &roots) {
+        Ok(img) => {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&img.bytes);
+            (0, img.note, Some(img.mime.to_string()), Some(b64))
+        }
+        Err((rc, msg)) => (rc, msg, None, None),
     }
-    let ws_root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
-    let sess_root = fs::canonicalize(session_dir).unwrap_or_else(|_| session_dir.to_path_buf());
-    let extra_roots: Vec<PathBuf> = extra_allowed_folders
-        .iter()
-        .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.clone()))
-        .collect();
-    let p = Path::new(raw_path);
-    let candidate = if p.is_absolute() { p.to_path_buf() } else { ws_root.join(p) };
-    let resolved = match fs::canonicalize(&candidate) {
-        Ok(r) => r,
-        Err(e) => return (2, format!("[error: cannot read image '{raw_path}': {e}]"), None, None),
-    };
-    let in_allowed = resolved.starts_with(&ws_root)
-        || resolved.starts_with(&sess_root)
-        || extra_roots.iter().any(|r| resolved.starts_with(r));
-    if !in_allowed {
-        return (2, format!("[error: path '{raw_path}' escapes workspace/session sandbox]"), None, None);
-    }
-    let Ok(meta) = fs::symlink_metadata(&resolved) else {
-        return (2, format!("[error: cannot stat '{raw_path}']"), None, None);
-    };
-    if !meta.is_file() {
-        return (2, format!("[error: '{raw_path}' is not a regular file]"), None, None);
-    }
-    if meta.len() as usize > MAX_IMAGE_BYTES {
-        return (3, format!("[error: image exceeds {MAX_IMAGE_BYTES} bytes]"), None, None);
-    }
-    let Ok(raw) = fs::read(&resolved) else {
-        return (2, format!("[error: failed reading '{raw_path}']"), None, None);
-    };
-    let Some(mime) = sniff_image_mime(&raw) else {
-        return (4, format!("[error: unsupported image format for '{raw_path}']"), None, None);
-    };
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
-    (
-        0,
-        format!("Image {raw_path} ({mime}, {} bytes)", raw.len()),
-        Some(mime.to_string()),
-        Some(b64),
-    )
 }
 
 fn ensure_cli_trampolines(data_dir: &Path) -> PathBuf {
@@ -740,6 +690,17 @@ const BACKGROUND_PROCESS_NOTE: &str =
     "\n[a background process is still running; its further output is not captured, redirect it to a file in $SESSION_LOGS]";
 
 #[allow(clippy::too_many_arguments)]
+fn sandbox_wrap(data_dir: &Path, readonly_folders: &[PathBuf], trust_mode: bool) -> Vec<String> {
+    if !cfg!(target_os = "macos") || !Path::new(SANDBOX_EXEC).is_file() {
+        return Vec::new();
+    }
+    sandboxed_argv(&if trust_mode {
+        build_trust_seatbelt_profile(data_dir, readonly_folders)
+    } else {
+        build_seatbelt_profile(&get_real_home_dir(), data_dir, readonly_folders)
+    })
+}
+
 pub fn exec_bash_scrubbed(
     command: &str,
     workspace_dir: &Path,
@@ -771,14 +732,10 @@ pub fn exec_bash_scrubbed(
     let real_home = get_real_home_dir();
     let effective_home = if trust_mode { real_home.as_path() } else { home_dir };
 
-    let mut cmd = if cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file() {
-        let profile = if trust_mode {
-            build_trust_seatbelt_profile(data_dir, readonly_folders)
-        } else {
-            build_seatbelt_profile(&real_home, data_dir, readonly_folders)
-        };
-        let mut c = Command::new("/usr/bin/sandbox-exec");
-        c.args(["-p", &profile, "/bin/bash", "-l", &script_path.to_string_lossy()]);
+    let wrap = sandbox_wrap(data_dir, readonly_folders, trust_mode);
+    let mut cmd = if let Some((first, rest)) = wrap.split_first() {
+        let mut c = Command::new(first);
+        c.args(rest).args(["/bin/bash", "-l", &script_path.to_string_lossy()]);
         c
     } else {
         let mut c = Command::new("/bin/bash");
@@ -1251,82 +1208,6 @@ pub fn format_pending_shell_context(events: &[Value]) -> Option<String> {
     ))
 }
 
-/// Detect when a sandboxed bash command failed because macOS Seatbelt blocked access
-/// to host developer credentials (`~/.config/gcloud`, `~/.config/gh`, `~/.aws`, `~/.ssh`, etc.).
-/// Returns `(blocked_path, human_reason)` when a one-shot host approval card should be offered.
-pub fn detect_sandbox_credential_denial(cmd: &str, rc: i32, output: &str) -> Option<(String, String)> {
-    let lower_out = output.to_lowercase();
-    let lower_cmd = cmd.to_lowercase();
-    let has_op_denied = lower_out.contains("operation not permitted")
-        || lower_out.contains("permission denied")
-        || lower_out.contains("eacces")
-        || lower_out.contains("eperm");
-    let has_missing_auth = rc != 0
-        && (lower_out.contains("do not currently have an active account")
-            || lower_out.contains("no credentialed accounts")
-            || lower_out.contains("could not automatically determine credentials")
-            || lower_out.contains("default credentials were not found")
-            || lower_out.contains("application default credentials")
-            || lower_out.contains("reauthentication failed")
-            || lower_out.contains("not logged into any github hosts")
-            || lower_out.contains("unable to locate credentials")
-            || lower_out.contains("could not load credentials"));
-
-    if !has_op_denied && !has_missing_auth {
-        return None;
-    }
-
-    let checks: &[(&[&str], &str, &str)] = &[
-        (
-            &["gcloud", ".config/gcloud", "application_default_credentials", "secretmanager", "google.auth"],
-            "~/.config/gcloud",
-            "Requires host Google Cloud credentials (~/.config/gcloud)",
-        ),
-        (
-            &["gh ", "gh\t", ".config/gh"],
-            "~/.config/gh",
-            "Requires host GitHub CLI credentials (~/.config/gh)",
-        ),
-        (
-            &["aws ", "aws\t", ".aws"],
-            "~/.aws",
-            "Requires host AWS credentials (~/.aws)",
-        ),
-        (
-            &["kubectl", ".kube"],
-            "~/.kube",
-            "Requires host Kubernetes credentials (~/.kube)",
-        ),
-        (
-            &["ssh ", "scp ", "git push", "git fetch", "git pull", ".ssh"],
-            "~/.ssh",
-            "Requires host SSH keys (~/.ssh)",
-        ),
-        (
-            &["security ", "keychains"],
-            "~/Library/Keychains",
-            "Requires macOS Keychain access",
-        ),
-        (
-            &["gpg ", ".gnupg"],
-            "~/.gnupg",
-            "Requires host GPG keys (~/.gnupg)",
-        ),
-        (
-            &["docker ", ".docker/config.json"],
-            "~/.docker/config.json",
-            "Requires host Docker registry credentials",
-        ),
-    ];
-
-    for (needles, path, reason) in checks {
-        if needles.iter().any(|n| lower_cmd.contains(n) || lower_out.contains(n)) {
-            return Some(((*path).to_string(), (*reason).to_string()));
-        }
-    }
-    None
-}
-
 /// Execute ONE explicitly human-approved command on the host with real user credentials
 /// (bypassing macOS Seatbelt for this single command only), while STILL enforcing timeout,
 /// process-group cleanup, 12K truncation, and real-time outbound secret redaction.
@@ -1690,6 +1571,7 @@ pub async fn run_thin_turn_loop(
         _ => Vec::new(),
     };
     let git_freshness = get_git_freshness(&ws);
+    let project_rules = ofch_core::rules::discover_project_rules(&ws);
     let ro_paths_str: Vec<String> = readonly_folders
         .iter()
         .map(|p| p.to_string_lossy().to_string())
@@ -1923,7 +1805,7 @@ pub async fn run_thin_turn_loop(
         let org_id = settings.get("cloud_org_id").and_then(|v| v.as_str()).unwrap_or("");
         let use_org_managed = settings.get("cloud_use_managed_llm").and_then(|v| v.as_bool()).unwrap_or(true);
 
-        let step_payload = json!({
+        let mut step_payload = json!({
             "org_id": org_id,
             "model": model_id,
             "requested_effort": req_effort,
@@ -1949,6 +1831,10 @@ pub async fn run_thin_turn_loop(
             "task_title": task_title,
             "use_org_managed": use_org_managed,
         });
+
+        if let Some(meta) = step_payload["workspace_meta"].as_object_mut() {
+            project_rules.add_to(meta);
+        }
 
         let step_res = match cloud.agent_step(settings, &step_payload, &model_id).await {
             Ok(v) => v,
@@ -2185,7 +2071,12 @@ pub async fn run_thin_turn_loop(
                         });
                         if rc == 0 && !timed_out {
                             let dirty_after = ofch_core::diag::snapshot_dirty_files(&ws_c);
-                            if let Some(errs) = ofch_core::diag::maybe_run_post_edit_diagnostics(&ws_c, &dirty_before, &dirty_after) {
+                            if let Some(errs) = ofch_core::diag::maybe_run_post_edit_diagnostics(
+                                &ws_c,
+                                &dirty_before,
+                                &dirty_after,
+                                &sandbox_wrap(&data_c, &ro_c, trust_now),
+                            ) {
                                 out_s = format!("{out_s}\n\n{errs}");
                             }
                         }

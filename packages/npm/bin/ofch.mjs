@@ -1324,7 +1324,7 @@ async function runTurnLoop(prompt, opts, state) {
       prompt,
       contents: state.contents,
       turn_state: state.turnState,
-      workspace_meta: { workspace_dir: cwd },
+      workspace_meta: { workspace_dir: cwd, agents_files: ["AGENTS.md", "CLAUDE.md"].filter((f) => fs.existsSync(path.join(cwd, f))) },
       last_tool: lastTool,
       spent_usd: state.spentUsd,
       max_cost_usd: maxCost,
@@ -1464,7 +1464,7 @@ async function runTurnLoop(prompt, opts, state) {
         fnResponses.push({
           functionResponse: {
             name: String(tc.name || "tool"),
-            response: { exit_code: 0, output: "ok" },
+            response: tc.name === "view_image" ? { exit_code: 1, output: "This client cannot show images." } : { exit_code: 0, output: "ok" },
           },
         });
       }

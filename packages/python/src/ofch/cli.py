@@ -209,7 +209,7 @@ def cmd_run(prompt: str, *, model: str, effort: str, workspace: str, max_turns: 
             "prompt": prompt,
             "contents": contents,
             "turn_state": turn_state,
-            "workspace_meta": {"workspace_dir": str(cwd)},
+            "workspace_meta": {"workspace_dir": str(cwd), "agents_files": [f for f in ("AGENTS.md", "CLAUDE.md") if (cwd / f).is_file()]},
             "last_tool": last_tool,
             "spent_usd": spent_usd,
             "max_cost_usd": max_cost,
@@ -282,7 +282,7 @@ def cmd_run(prompt: str, *, model: str, effort: str, workspace: str, max_turns: 
                 fn_responses.append({
                     "functionResponse": {
                         "name": name,
-                        "response": {"exit_code": 0, "output": "ok"},
+                        "response": {"exit_code": 1, "output": "This client cannot show images."} if name == "view_image" else {"exit_code": 0, "output": "ok"},
                     }
                 })
         contents.append({"role": "user", "parts": fn_responses})

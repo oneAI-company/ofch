@@ -25,10 +25,11 @@
   "author": "One AI Company <hello@oneai.company>",
   "type": "module",
   "bin": {
-    "ofch": "bin/ofch.mjs"
+    "ofch": "bin/launch.mjs"
   },
   "files": [
     "bin/",
+    "vendor/",
     "README.md",
     "LICENSE"
   ],
