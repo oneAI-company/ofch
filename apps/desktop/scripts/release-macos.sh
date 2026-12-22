@@ -21,13 +21,16 @@ for v in APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID TAURI_SIGN
   [ -n "${!v:-}" ] || unset "$v"
 done
 
+# On CI, Tauri skips the Finder step that gives the installer window its artwork and layout
+export TAURI_BUNDLER_DMG_IGNORE_CI=true
+
 echo "==> 1/5 Building frontend + stripped LTO native macOS bundle..."
 if [ -n "$SIGNING_IDENTITY" ]; then
   echo "    Signing Identity: $SIGNING_IDENTITY"
   APPLE_SIGNING_IDENTITY="$SIGNING_IDENTITY" pnpm tauri build --bundles app,dmg
 else
   echo "    Warning: No Developer ID Application identity found; building unsigned bundle."
-  pnpm tauri build --bundles app
+  pnpm tauri build --bundles app,dmg
 fi
 
 # The crate is a Cargo workspace member, so bundles land in the workspace target directory

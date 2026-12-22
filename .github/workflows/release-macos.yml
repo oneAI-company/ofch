@@ -71,6 +71,14 @@ jobs:
             bash scripts/release-macos.sh
           fi
 
+      - name: Keep the unsigned test build for a look
+        if: env.SIGNED != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-dmg
+          path: target/release/bundle/dmg/*.dmg
+          retention-days: 3
+
       - name: Add the app to the draft release
         if: env.SIGNED == 'true'
         env:
