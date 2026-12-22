@@ -153,6 +153,10 @@ export interface Project {
 
 export interface CloudStatus {
   signed_in: boolean;
+  /** Signed in before, but the session has ended */
+  session_expired?: boolean;
+  /** The cloud did not answer, so `org` lacks the providers */
+  org_lookup_failed?: boolean;
   cloud_url: string;
   admin_url: string;
   use_managed_llm: boolean;

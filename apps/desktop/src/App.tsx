@@ -142,6 +142,7 @@ export default function App() {
   const [cloudStatus, setCloudStatus] = useState<CloudStatus | null>(null);
   const [cloudLoaded, setCloudLoaded] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const wasSignedInRef = useRef(false);
   const [cloudAgents, setCloudAgents] = useState<AutopilotAgent[]>([]);
   const openSignInScreen = () => {
     setSettingsOpen(false);
@@ -268,10 +269,18 @@ export default function App() {
     setActiveThread(null);
   }, []);
 
+  const loadCloudStatus = useCallback(async () => {
+    const cs = await api.cloudStatus();
+    // A session that ends while the app is open must not cover the chat. The bar above the composer says so
+    if (cs.session_expired && wasSignedInRef.current) setOnboardingDismissed(true);
+    wasSignedInRef.current = cs.signed_in;
+    setCloudStatus(cs);
+    return cs;
+  }, []);
+
   const refreshCloud = useCallback(async () => {
     try {
-      const cs = await api.cloudStatus();
-      setCloudStatus(cs);
+      const cs = await loadCloudStatus();
       if (cs.signed_in) {
         const [res, liveModels] = await Promise.all([
           api.autopilotAgents().catch(() => ({ agents: [] as AutopilotAgent[] })),
@@ -288,7 +297,7 @@ export default function App() {
     } finally {
       setCloudLoaded(true);
     }
-  }, []);
+  }, [loadCloudStatus]);
 
   const selectCloudAgent = useCallback(
     async (slug: string) => {
@@ -422,10 +431,14 @@ export default function App() {
                 : prev,
             );
           }
-          api.cloudStatus().then(setCloudStatus).catch(() => {});
-        } else if (data.type === "error" && data.thread_id === activeIdRef.current) {
-          notify(String(data.error || "Run error"));
-          setLiveActivity(null);
+          loadCloudStatus().catch(() => {});
+        } else if (data.type === "error") {
+          if (data.thread_id === activeIdRef.current) {
+            notify(String(data.error || "Run error"));
+            setLiveActivity(null);
+          }
+          // The session may have ended
+          loadCloudStatus().catch(() => {});
         } else if (data.type === "artifacts_changed" && data.thread_id === activeIdRef.current) {
           api
             .listArtifacts(data.thread_id)
@@ -474,7 +487,7 @@ export default function App() {
           if (data.thread_id === activeIdRef.current) {
             setLiveActivity(null);
           }
-          api.cloudStatus().then(setCloudStatus).catch(() => {});
+          loadCloudStatus().catch(() => {});
         }
 
         // Proactive Voice Director reporting when ANY background agent finishes or errors
@@ -546,7 +559,7 @@ export default function App() {
       cancelled = true;
       es?.close();
     };
-  }, [refreshActiveDetails, refreshCloud, notify]);
+  }, [refreshActiveDetails, refreshCloud, loadCloudStatus, notify]);
 
   const handleRunInTerminal = useCallback(
     async (command: string) => {
@@ -2276,7 +2289,8 @@ export default function App() {
                           notify(err instanceof Error ? err.message : "Failed to continue run");
                         }
                       }}
-                      onSignIn={() => setOnboardingDismissed(false)}
+                      signedIn={Boolean(cloudStatus?.signed_in)}
+                      onSignIn={openSignInScreen}
                       onRunCommand={handleRunInTerminal}
                       onCopyCode={() => notify("Copied to clipboard")}
                       onOpenArtifact={(name) => {
@@ -2597,7 +2611,8 @@ export default function App() {
                     {!cloudStatus?.signed_in && (
                       <div className="signed-out-bar">
                         <span>
-                          <strong>Preview mode</strong> · Sign in to One AI Company to run agents in this workspace.
+                          <strong>{cloudStatus?.session_expired ? "Sign-in expired" : "Preview mode"}</strong> · Sign in
+                          to One AI Company to run agents in this workspace.
                         </span>
                         <button
                           type="button"

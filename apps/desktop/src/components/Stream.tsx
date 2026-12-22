@@ -18,7 +18,8 @@ interface StreamProps {
   liveActivity: LiveActivity | null;
   onAbort: () => void;
   onContinue: () => void;
-  onSignIn?: () => void;
+  signedIn: boolean;
+  onSignIn: () => void;
   onRunCommand: (command: string) => void;
   onCopyCode: () => void;
   onOpenArtifact: (name: string) => void;
@@ -71,6 +72,7 @@ export function Stream({
   liveActivity,
   onAbort,
   onContinue,
+  signedIn,
   onSignIn,
   onRunCommand,
   onCopyCode,
@@ -461,10 +463,13 @@ export function Stream({
               {thread.status === "interrupted" && "Run interrupted. The previous step stopped before finishing."}
               {thread.status === "aborted" && "Run stopped by user."}
               {thread.status === "cost_cap" && "Run paused: per-run cost cap reached."}
-              {thread.status === "error_401" && "Sign in to One AI Company to run agents in this workspace."}
+              {thread.status === "error_401" &&
+                (signedIn
+                  ? "Run stopped because you were not signed in."
+                  : "Sign in to One AI Company to run agents in this workspace.")}
               {thread.status.startsWith("error") && thread.status !== "error_401" && `Run ended with ${thread.status}.`}
             </span>
-            {thread.status === "error_401" && onSignIn ? (
+            {thread.status === "error_401" && !signedIn ? (
               <button type="button" className="send-btn" style={{ height: 30, padding: "0 14px", fontSize: 12.5, whiteSpace: "nowrap" }} onClick={onSignIn}>
                 Sign in →
               </button>

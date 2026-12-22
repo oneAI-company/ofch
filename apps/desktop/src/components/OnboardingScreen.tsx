@@ -285,7 +285,11 @@ export function OnboardingScreen({
 
               {authPhase === "idle" ? (
                 <div className="onboarding-action-bar">
-                  {authError && <div className="onboarding-error">{authError}</div>}
+                  {(authError || cloudStatus?.session_expired) && (
+                    <div className="onboarding-error">
+                      {authError || "Your sign-in has expired. Sign in again to go on. Your threads and settings are still here."}
+                    </div>
+                  )}
                   <div className="onboarding-action-row">
                     <button type="button" className="send-btn onboarding-primary-btn" disabled={startingAuth} onClick={startBrowserSignIn}>
                       {startingAuth ? "Opening browser…" : "Continue in browser →"}

@@ -51,7 +51,8 @@ export function computeOnboardingState(
     };
   }
 
-  const ready = (usingOrgVault && hasOrgVaultKey) || (!usingOrgVault && hasLocalKey);
+  // Without an answer from the cloud nobody knows if the vault has a key, so do not ask for one
+  const ready = usingOrgVault ? hasOrgVaultKey || Boolean(cloudStatus?.org_lookup_failed) : hasLocalKey;
   return {
     signedIn,
     hasOrgVaultKey,

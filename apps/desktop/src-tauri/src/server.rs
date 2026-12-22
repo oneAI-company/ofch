@@ -2864,12 +2864,13 @@ async fn h_voice_ws(
 async fn h_cloud_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     let s = state.store.get_settings(false);
     let cloud_url = CloudClient::resolve_base_url(&s);
-    let signed_in = !s.get("cloud_token").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty();
-    let org_detail = if signed_in {
-        state.cloud.fetch_org(&s).await.ok().flatten()
-    } else {
-        None
+    let has_token = !s.get("cloud_token").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty();
+    // 401 means that the session has ended. Any other error says nothing about the session
+    let (org_detail, session_expired, org_lookup_failed) = match state.cloud.fetch_org(&s).await {
+        Ok(org) => (org, false, false),
+        Err(e) => (None, e.status == 401, e.status != 401),
     };
+    let signed_in = has_token && !session_expired;
     let user = if signed_in {
         json!({
             "email": s.get("cloud_user_email").and_then(|v| v.as_str()).unwrap_or(""),
@@ -2891,6 +2892,8 @@ async fn h_cloud_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     });
     Json(json!({
         "signed_in": signed_in,
+        "session_expired": session_expired,
+        "org_lookup_failed": org_lookup_failed,
         "cloud_url": cloud_url,
         "admin_url": format!("{cloud_url}/admin"),
         "use_managed_llm": s.get("cloud_use_managed_llm").and_then(|v| v.as_bool()).unwrap_or(true),
@@ -2958,7 +2961,10 @@ async fn h_cloud_device_poll(
             p.insert("cloud_user_role".into(), u.get("role").cloned().unwrap_or_else(|| Value::String("member".into())));
             p.insert("cloud_org_id".into(), org.get("id").or_else(|| u.get("org_id")).cloned().unwrap_or_else(|| Value::String(String::new())));
             p.insert("cloud_org_name".into(), org.get("name").cloned().unwrap_or_else(|| Value::String(String::new())));
-            p.insert("cloud_use_managed_llm".into(), json!(true));
+            // Signing in again after a session has ended keeps the user's choice
+            if s.get("cloud_token").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() {
+                p.insert("cloud_use_managed_llm".into(), json!(true));
+            }
             state.store.update_settings(&p);
             state.invalidate_models_cache();
             let fresh = state.store.get_settings(false);
@@ -3308,6 +3314,44 @@ mod tests {
         let blocked = ("bash".to_string(), 126, "[Not run: blocked by a safety policy. Too dangerous]".to_string());
         assert_eq!(answers(1), [blocked.clone(), ("update_steps".into(), 0, "ok".into()), ("bash".into(), 0, "LISTED".into())]);
         assert_eq!(answers(2), [blocked]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_ended_session_counts_as_signed_out_but_an_outage_does_not() {
+        let answer = Arc::new(Mutex::new(401u16));
+        let code = answer.clone();
+        let app = Router::new()
+            .route(
+                "/api/v1/orgs/:org",
+                get(move || {
+                    let code = StatusCode::from_u16(*code.lock().unwrap()).unwrap();
+                    async move { (code, Json(json!({ "id": "org-1", "detail": "no" }))) }
+                }),
+            )
+            .route(
+                "/api/v1/auth/device/poll",
+                post(|| async { Json(json!({ "status": "approved", "token": "new-jwt", "org": { "id": "org-1" } })) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (state, tmp) = app_with_thread(&url);
+        let own_key = json!({ "cloud_use_managed_llm": false }).as_object().cloned().unwrap();
+        state.store.update_settings(&own_key);
+
+        let mut seen = Vec::new();
+        for http in [401, 503, 200] {
+            *answer.lock().unwrap() = http;
+            let Json(st) = h_cloud_status(State(state.clone())).await;
+            seen.push((http, st["signed_in"] == true, st["session_expired"] == true, st["org_lookup_failed"] == true));
+        }
+        assert_eq!(seen, [(401, false, true, false), (503, true, false, true), (200, true, false, false)]);
+
+        // Signing in again keeps the choice to use an own key
+        h_cloud_device_poll(State(state.clone()), Json(json!({ "device_code": "d" }))).await;
+        let s = state.store.get_settings(false);
+        assert_eq!((&s["cloud_token"], &s["cloud_use_managed_llm"]), (&json!("new-jwt"), &json!(false)));
         let _ = fs::remove_dir_all(&tmp);
     }
 
