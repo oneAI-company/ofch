@@ -14,6 +14,11 @@ pub fn wrap() -> Vec<String> {
     sandboxed_argv(&build_cli_seatbelt_profile(&home, &data_dir, &[session_path(), keys_path()], &[config_path()]))
 }
 
+/// The same for programs that we start by ourselves, unless the user turned the sandbox off.
+pub fn own_wrap(trust: bool) -> Vec<String> {
+    if trust { Vec::new() } else { wrap() }
+}
+
 /// The PATH with the folder of `exe` in front, unless `ofch` already leads there.
 fn path_for(exe: &Path, path: &OsStr) -> Option<OsString> {
     let exe = exe.canonicalize().ok()?;

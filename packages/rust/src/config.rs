@@ -2,9 +2,10 @@
 //! CLI session persistence, git helpers, and verified savings math.
 
 use crate::ui::{accent, amber, bold, cyan, dim, green, red, Theme};
+use ofch_core::diag::git_command;
 use rand::RngCore;
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -57,6 +58,17 @@ fn write_private_json(path: &Path, val: &Value) -> Result<(), String> {
         let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o600));
     }
     Ok(())
+}
+
+/// Saves piped text that is too long for the prompt. Only the user can read the file, and it is gone after a day.
+pub fn save_piped_text(text: &str) -> std::io::Result<PathBuf> {
+    let path = env::temp_dir().join(format!("ofch-stdin-{:016x}.txt", rand::random::<u64>()));
+    let mut open = fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    std::io::Write::write_all(&mut open.open(&path)?, text.as_bytes())?;
+    Ok(path)
 }
 
 pub fn session_path() -> PathBuf { config_dir().join("session.json") }
@@ -496,42 +508,48 @@ pub fn persist_cli_session(
     let _ = write_private_json(&cli_sessions_dir().join(format!("{id}.json")), &rec);
 }
 
-pub fn list_cli_sessions(limit: usize) -> Vec<Value> {
-    let dir = cli_sessions_dir();
-    let Ok(entries) = fs::read_dir(dir) else { return Vec::new(); };
-    let mut items = Vec::new();
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
-        if let Ok(raw) = fs::read_to_string(&p) {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if val.get("id").is_some() {
-                    items.push((mtime, val));
-                }
-            }
-        }
-    }
-    items.sort_by(|a, b| b.0.cmp(&a.0));
-    items.into_iter().take(limit).map(|(_, v)| v).collect()
+/// All saved sessions, newest first. A file is only read when the caller gets that far.
+fn saved_sessions() -> impl Iterator<Item = Value> {
+    let mut files: Vec<(SystemTime, PathBuf)> = fs::read_dir(cli_sessions_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .map(|e| (e.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), e.path()))
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files
+        .into_iter()
+        .filter_map(|(_, path)| serde_json::from_str::<Value>(&fs::read_to_string(path).ok()?).ok())
+        .filter(|s| s.get("id").is_some())
 }
 
-// --- Git helpers ---
-pub fn get_git_info(cwd: &Path) -> Option<(String, bool)> {
-    let br = Command::new("git").args(["rev-parse", "--abbrev-ref", "HEAD"]).current_dir(cwd).output().ok()?;
+pub fn list_cli_sessions(limit: usize) -> Vec<Value> {
+    saved_sessions().take(limit).collect()
+}
+
+/// The newest session that ran in this folder.
+pub fn last_session_in(folder: &Path) -> Option<Value> {
+    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let folder = real(folder);
+    // Older versions saved a relative `-w` as it was typed. That can be any folder.
+    saved_sessions().find(|s| s["cwd"].as_str().map(Path::new).is_some_and(|cwd| cwd.is_absolute() && real(cwd) == folder))
+}
+
+// --- Git helpers. `wrap` starts the sandbox, see `git_command` ---
+pub fn get_git_info(cwd: &Path, wrap: &[String]) -> Option<(String, bool)> {
+    let br = git_command(cwd, wrap).args(["rev-parse", "--abbrev-ref", "HEAD"]).output().ok()?;
     if !br.status.success() {
         return None;
     }
     let branch = String::from_utf8_lossy(&br.stdout).trim().to_string();
-    let st = Command::new("git").args(["status", "--porcelain"]).current_dir(cwd).output().ok()?;
+    let st = git_command(cwd, wrap).args(["status", "--porcelain"]).output().ok()?;
     let dirty = st.status.success() && !String::from_utf8_lossy(&st.stdout).trim().is_empty();
     Some((branch, dirty))
 }
 
-pub fn print_git_diff(cwd: &Path, c: bool) {
-    let Ok(diff) = Command::new("git").arg("diff").current_dir(cwd).output() else {
+pub fn print_git_diff(cwd: &Path, wrap: &[String], c: bool) {
+    let Ok(diff) = git_command(cwd, wrap).arg("diff").output() else {
         println!("{}", dim("  Not a git repository (or git unavailable).\n", c));
         return;
     };
@@ -545,7 +563,7 @@ pub fn print_git_diff(cwd: &Path, c: bool) {
         println!("{}", dim("  Working tree clean — no unstaged diffs.\n", c));
         return;
     }
-    if let Ok(stat) = Command::new("git").args(["diff", "--stat"]).current_dir(cwd).output() {
+    if let Ok(stat) = git_command(cwd, wrap).args(["diff", "--stat"]).output() {
         let s = String::from_utf8_lossy(&stat.stdout);
         if !s.trim().is_empty() {
             println!("\n{}\n", dim(s.trim(), c));
@@ -567,30 +585,25 @@ pub fn print_git_diff(cwd: &Path, c: bool) {
 
 // --- Git Checkpoints for `/undo` and `/rewind` ---
 /// Snapshot of the workspace as a git tree, written without touching the user's index or files.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GitSnapshot {
     tree: String,
     /// False when there were too many untracked files to hash on every turn.
     has_untracked: bool,
 }
 
-/// What `/undo` did: files put back, and files left alone because they changed after the turn.
-#[derive(Default, Debug)]
-pub struct RestoreReport {
-    pub restored: usize,
-    pub skipped: Vec<String>,
-    pub untracked_skipped: bool,
-}
-
 const MAX_SNAPSHOT_UNTRACKED_FILES: usize = 2_000;
 const MAX_SNAPSHOT_UNTRACKED_BYTES: u64 = 50 * 1024 * 1024;
 
-fn git_bytes(cwd: &Path, index: Option<&Path>, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut cmd = Command::new("git");
-    cmd.args(args).current_dir(cwd);
+fn git_bytes(cwd: &Path, wrap: &[String], index: Option<&Path>, args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut cmd = git_command(cwd, wrap);
+    cmd.args(args);
     if let Some(ix) = index {
         cmd.env("GIT_INDEX_FILE", ix);
     }
+    // Ctrl+C stops the agent's command. What it changed until then has to be recorded all the same.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let out = cmd.output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
@@ -598,8 +611,8 @@ fn git_bytes(cwd: &Path, index: Option<&Path>, args: &[&str]) -> Result<Vec<u8>,
     Ok(out.stdout)
 }
 
-fn git_line(cwd: &Path, index: Option<&Path>, args: &[&str]) -> Result<String, String> {
-    git_bytes(cwd, index, args).map(|o| String::from_utf8_lossy(&o).trim().to_string())
+fn git_line(cwd: &Path, wrap: &[String], index: Option<&Path>, args: &[&str]) -> Result<String, String> {
+    git_bytes(cwd, wrap, index, args).map(|o| String::from_utf8_lossy(&o).trim().to_string())
 }
 
 /// Private index file that is removed when dropped.
@@ -617,104 +630,195 @@ impl Drop for TempIndex {
     }
 }
 
-fn untracked_is_small(cwd: &Path) -> bool {
-    let Ok(list) = git_bytes(cwd, None, &["ls-files", "-o", "--exclude-standard", "-z"]) else {
-        return false;
-    };
-    let mut bytes = 0u64;
-    for (n, name) in list.split(|b| *b == 0).filter(|n| !n.is_empty()).enumerate() {
-        if n >= MAX_SNAPSHOT_UNTRACKED_FILES {
-            return false;
-        }
-        let path = cwd.join(String::from_utf8_lossy(name).as_ref());
-        bytes += fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
-        if bytes > MAX_SNAPSHOT_UNTRACKED_BYTES {
-            return false;
-        }
+/// Takes snapshots of tracked and (non-ignored) untracked files under `cwd`. It keeps an index of its own, so that a
+/// snapshot is quick when nothing changed since the last one.
+pub struct Snapshots {
+    cwd: PathBuf,
+    index: TempIndex,
+    last: Option<GitSnapshot>,
+    failed: bool,
+}
+
+impl Snapshots {
+    pub fn new(cwd: &Path) -> Self {
+        Self { cwd: cwd.to_path_buf(), index: TempIndex::new(), last: None, failed: false }
     }
-    true
+
+    /// `None` when there is no git repository or git fails. Then the later ones fail too.
+    pub fn take(&mut self, wrap: &[String]) -> Option<GitSnapshot> {
+        if !self.failed {
+            self.last = self.update(wrap);
+            self.failed = self.last.is_none();
+        }
+        self.last.clone()
+    }
+
+    fn update(&self, wrap: &[String]) -> Option<GitSnapshot> {
+        let git = |args: &[&str]| git_line(&self.cwd, wrap, Some(&self.index.0), args).ok();
+        match &self.last {
+            Some(last) if git(&["add", "-n", if last.has_untracked { "-A" } else { "-u" }, "--", "."])?.is_empty() => return Some(last.clone()),
+            Some(_) => {}
+            // Start from the real index so unchanged tracked files are not hashed again
+            None => {
+                let real_index = git_line(&self.cwd, wrap, None, &["rev-parse", "--git-path", "index"]).ok()?;
+                let _ = fs::copy(self.cwd.join(real_index), &self.index.0);
+            }
+        }
+        let has_untracked = self.last.as_ref().is_none_or(|l| l.has_untracked) && self.untracked_is_small(wrap);
+        git(&["add", if has_untracked { "-A" } else { "-u" }, "--", "."])?;
+        Some(GitSnapshot { tree: git(&["write-tree"])?, has_untracked })
+    }
+
+    fn untracked_is_small(&self, wrap: &[String]) -> bool {
+        let Ok(list) = git_bytes(&self.cwd, wrap, Some(&self.index.0), &["ls-files", "-o", "--exclude-standard", "-z"]) else {
+            return false;
+        };
+        let mut bytes = 0u64;
+        for (n, name) in list.split(|b| *b == 0).filter(|n| !n.is_empty()).enumerate() {
+            if n >= MAX_SNAPSHOT_UNTRACKED_FILES {
+                return false;
+            }
+            let path = self.cwd.join(String::from_utf8_lossy(name).as_ref());
+            bytes += fs::symlink_metadata(path).map(|m| m.len()).unwrap_or(0);
+            if bytes > MAX_SNAPSHOT_UNTRACKED_BYTES {
+                return false;
+            }
+        }
+        true
+    }
 }
 
-/// Record tracked and (non-ignored) untracked files under `cwd` as a git tree.
-pub fn capture_git_snapshot(cwd: &Path) -> Option<GitSnapshot> {
-    let real_index = git_line(cwd, None, &["rev-parse", "--git-path", "index"]).ok()?;
-    let index = TempIndex::new();
-    // Start from the real index so unchanged tracked files are not hashed again
-    let _ = fs::copy(cwd.join(real_index), &index.0);
-    let has_untracked = untracked_is_small(cwd);
-    let mode = if has_untracked { "-A" } else { "-u" };
-    git_bytes(cwd, Some(&index.0), &["add", mode, "--", "."]).ok()?;
-    let tree = git_line(cwd, Some(&index.0), &["write-tree"]).ok()?;
-    Some(GitSnapshot { tree, has_untracked })
+/// How one file differs between two snapshots. `old` and `new` are its mode and content.
+struct FileChange {
+    path: String,
+    old: String,
+    new: String,
 }
 
-/// `(status, path)` for every file that differs between two trees; submodules are left out.
-fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<(char, String)>, String> {
-    let raw = git_bytes(root, None, &["diff-tree", "-r", "-z", "--no-renames", from, to])?;
+/// Mode and content of a file that does not exist
+fn is_missing(version: &str) -> bool {
+    version.starts_with("000000")
+}
+
+/// Every file under `cwd` that differs between two snapshots; submodules are left out. Paths start at the top of the
+/// repository.
+fn changed_files(cwd: &Path, wrap: &[String], from: &GitSnapshot, to: &GitSnapshot) -> Result<Vec<FileChange>, String> {
+    if from.tree == to.tree {
+        return Ok(Vec::new());
+    }
+    let raw = git_bytes(cwd, wrap, None, &["diff-tree", "-r", "-z", "--no-renames", &from.tree, &to.tree, "--", "."])?;
     let text = String::from_utf8(raw).map_err(|_| "file name is not valid UTF-8".to_string())?;
     let mut fields = text.split('\0');
     let mut out = Vec::new();
     while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
-        // ":<old mode> <new mode> <old sha> <new sha> <status>"
-        if meta.contains("160000") {
-            continue;
-        }
-        if let Some(status) = meta.chars().last() {
-            out.push((status, path.to_string()));
+        // ":<old mode> <new mode> <old content> <new content> <status>"
+        let meta: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        let [old_mode, new_mode, old, new, _] = meta[..] else { continue };
+        if old_mode != "160000" && new_mode != "160000" {
+            out.push(FileChange { path: path.to_string(), old: format!("{old_mode} {old}"), new: format!("{new_mode} {new}") });
         }
     }
     Ok(out)
 }
 
-/// Undo exactly what changed between `before` and `after` (one agent turn). A file that changed
-/// again after the turn holds the user's own work, so it is reported and left untouched.
-pub fn restore_git_snapshot(cwd: &Path, before: &GitSnapshot, after: &GitSnapshot) -> Result<RestoreReport, String> {
-    let root = PathBuf::from(git_line(cwd, None, &["rev-parse", "--show-toplevel"])?);
-    let real_cwd = fs::canonicalize(cwd).map_err(|e| e.to_string())?; // comparable with git's root
-    let now = capture_git_snapshot(cwd).ok_or("could not read the current workspace")?;
-    let edited_since: HashSet<String> =
-        changed_paths(&root, &after.tree, &now.tree)?.into_iter().map(|(_, p)| p).collect();
-    let still_different: HashSet<String> =
-        changed_paths(&root, &before.tree, &now.tree)?.into_iter().map(|(_, p)| p).collect();
-    let untracked_known = before.has_untracked && after.has_untracked && now.has_untracked;
+/// What changed between two snapshots, in the form that the checks after an edit expect.
+pub fn changed_names(cwd: &Path, wrap: &[String], from: &Option<GitSnapshot>, to: &Option<GitSnapshot>) -> BTreeSet<String> {
+    let (Some(from), Some(to)) = (from, to) else { return BTreeSet::new() };
+    changed_files(cwd, wrap, from, to).unwrap_or_default().into_iter().map(|c| format!("{}|", c.path)).collect()
+}
 
-    let mut report = RestoreReport { untracked_skipped: !untracked_known, ..Default::default() };
-    let mut remove = Vec::new();
-    let mut rewrite = Vec::new();
-    for (status, path) in changed_paths(&root, &before.tree, &after.tree)? {
-        if !still_different.contains(&path) {
-            continue; // already back to its old content
-        }
-        // Without full snapshots an "added" or "deleted" file may simply be an untracked file that
-        // one of them did not cover; bringing back a file that is really gone is always safe
-        let uncertain = !untracked_known
-            && (status == 'A' || (status == 'D' && fs::symlink_metadata(root.join(&path)).is_ok()));
-        if edited_since.contains(&path) || uncertain {
-            report.skipped.push(path);
-        } else if status == 'A' {
-            remove.push(path);
-        } else {
-            rewrite.push(path);
-        }
+/// What `/undo` does to the files.
+#[derive(Debug, Default, PartialEq)]
+pub struct UndoPlan {
+    /// Files that get their old content back, by the tree that has it
+    restore: BTreeMap<String, Vec<String>>,
+    /// Files that the agent created
+    pub delete: Vec<String>,
+    /// Files that changed while no command of the agent was running. They are the user's own and stay as they are.
+    pub keep: Vec<String>,
+    /// There were too many untracked files to record all of them
+    pub incomplete: bool,
+}
+
+impl UndoPlan {
+    pub fn restore(&self) -> Vec<&String> {
+        let mut paths: Vec<_> = self.restore.values().flatten().collect();
+        paths.sort();
+        paths
     }
 
-    for path in &remove {
+    pub fn is_empty(&self) -> bool {
+        self.restore.is_empty() && self.delete.is_empty()
+    }
+}
+
+/// Works out how to take back what the agent's commands did. `commands` holds the files before and after each command,
+/// oldest first. What changed in between is not from the agent. Changes nothing.
+pub fn plan_undo(cwd: &Path, wrap: &[String], commands: &[(GitSnapshot, GitSnapshot)]) -> Result<UndoPlan, String> {
+    struct ByAgent {
+        tree_before: String,
+        old: String,
+        new: String,
+    }
+    let now = Snapshots::new(cwd).take(wrap).ok_or("could not read the current workspace")?;
+    let root = PathBuf::from(git_line(cwd, wrap, None, &["rev-parse", "--show-toplevel"])?);
+    let mut plan = UndoPlan { incomplete: !now.has_untracked, ..Default::default() };
+    let mut by_agent: BTreeMap<String, ByAgent> = BTreeMap::new();
+    let mut by_user: BTreeSet<String> = BTreeSet::new();
+
+    for (i, (before, after)) in commands.iter().enumerate() {
+        let complete = before.has_untracked && after.has_untracked;
+        plan.incomplete |= !complete;
+        for c in changed_files(cwd, wrap, before, after)? {
+            // Without full snapshots a "new" or "deleted" file may simply be an untracked file that one of them did
+            // not cover; bringing back a file that is really gone is always safe
+            let really_gone = is_missing(&c.new) && fs::symlink_metadata(root.join(&c.path)).is_err();
+            if !complete && (is_missing(&c.old) || is_missing(&c.new)) && !really_gone {
+                continue;
+            }
+            let first = by_agent.entry(c.path).or_insert_with_key(|path| {
+                by_user.remove(path); // the user's edit from before is part of what comes back
+                ByAgent { tree_before: before.tree.clone(), old: c.old, new: String::new() }
+            });
+            first.new = c.new;
+        }
+        let next = commands.get(i + 1).map_or(&now, |(before, _)| before);
+        by_user.extend(changed_files(cwd, wrap, after, next)?.into_iter().map(|c| c.path));
+    }
+
+    for (path, c) in by_agent {
+        if by_user.contains(&path) || c.old == c.new {
+            continue;
+        }
+        if is_missing(&c.old) {
+            plan.delete.push(path);
+        } else {
+            plan.restore.entry(c.tree_before).or_default().push(path);
+        }
+    }
+    plan.keep = by_user.into_iter().collect();
+    Ok(plan)
+}
+
+pub fn undo_files(cwd: &Path, wrap: &[String], plan: &UndoPlan) -> Result<(), String> {
+    let root = PathBuf::from(git_line(cwd, wrap, None, &["rev-parse", "--show-toplevel"])?);
+    let real_cwd = fs::canonicalize(cwd).map_err(|e| e.to_string())?; // comparable with git's root
+    for path in &plan.delete {
         fs::remove_file(root.join(path)).map_err(|e| format!("{path}: {e}"))?;
         // Drop directories the turn created; stops at the first one that is not empty
         let mut dir = root.join(path);
         while dir.pop() && dir != root && dir != real_cwd && fs::remove_dir(&dir).is_ok() {}
     }
-    if !rewrite.is_empty() {
+    for (tree, paths) in &plan.restore {
         let index = TempIndex::new();
-        git_bytes(&root, Some(&index.0), &["read-tree", &before.tree])?;
-        for chunk in rewrite.chunks(200) {
+        git_bytes(&root, wrap, Some(&index.0), &["read-tree", tree])?;
+        for chunk in paths.chunks(200) {
             let mut args = vec!["checkout-index", "-f", "--"];
             args.extend(chunk.iter().map(String::as_str));
-            git_bytes(&root, Some(&index.0), &args)?;
+            git_bytes(&root, wrap, Some(&index.0), &args)?;
         }
     }
-    report.restored = remove.len() + rewrite.len();
-    Ok(report)
+    Ok(())
 }
 
 // --- `.agents/skills/` Progressive Discovery ---
@@ -828,13 +932,36 @@ mod snapshot_tests {
     fn repo() -> PathBuf {
         let dir = env::temp_dir().join(format!("ofch-undo-{}", make_session_id()));
         fs::create_dir_all(dir.join("sub")).unwrap();
-        git_bytes(&dir, None, &["init", "-q"]).unwrap();
+        git_bytes(&dir, &[], None, &["init", "-q"]).unwrap();
         for f in ["agent.txt", "user.txt", "both.txt", "gone.txt"] {
             fs::write(dir.join(f), "base\n").unwrap();
         }
-        git_bytes(&dir, None, &["add", "."]).unwrap();
-        git_bytes(&dir, None, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"]).unwrap();
+        git_bytes(&dir, &[], None, &["add", "."]).unwrap();
+        git_bytes(&dir, &[], None, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"]).unwrap();
         dir
+    }
+
+    /// Snapshots around something that a command of the agent does.
+    fn command(all: &mut Snapshots, change: impl FnOnce()) -> (GitSnapshot, GitSnapshot) {
+        let before = all.take(&[]).unwrap();
+        change();
+        (before, all.take(&[]).unwrap())
+    }
+
+    #[test]
+    fn git_calls_start_behind_the_sandbox() {
+        let dir = repo();
+        let log = dir.join(".git/calls");
+        let wrap = ["sh", "-c", &format!("echo x >> '{}'; exec \"$@\"", log.display()), "sh"].map(String::from);
+        let calls = || fs::read_to_string(&log).unwrap_or_default().lines().count();
+        assert!(get_git_info(&dir, &wrap).is_some());
+        assert_eq!(calls(), 2);
+        let mut all = Snapshots::new(&dir);
+        assert!(all.take(&wrap).is_some());
+        assert_eq!(calls(), 6);
+        assert!(all.take(&wrap).is_some());
+        assert_eq!(calls(), 7, "without a change one call is enough");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -843,30 +970,66 @@ mod snapshot_tests {
         let read = |f: &str| fs::read_to_string(dir.join(f)).unwrap();
         fs::write(dir.join("notes.txt"), "user untracked").unwrap();
         fs::write(dir.join("agent.txt"), "uncommitted user work").unwrap();
-        git_bytes(&dir, None, &["add", "agent.txt"]).unwrap();
-        let staged = git_line(&dir, None, &["diff", "--cached"]).unwrap();
+        git_bytes(&dir, &[], None, &["add", "agent.txt"]).unwrap();
+        let staged = git_line(&dir, &[], None, &["diff", "--cached"]).unwrap();
 
-        let before = capture_git_snapshot(&dir).unwrap();
-        fs::write(dir.join("agent.txt"), "agent").unwrap();
-        fs::write(dir.join("both.txt"), "agent").unwrap();
-        fs::write(dir.join("notes.txt"), "agent").unwrap();
-        fs::remove_file(dir.join("gone.txt")).unwrap();
-        fs::create_dir_all(dir.join("new/deep")).unwrap();
-        fs::write(dir.join("new/deep/file.txt"), "agent").unwrap();
-        let after = capture_git_snapshot(&dir).unwrap();
+        let turn = command(&mut Snapshots::new(&dir), || {
+            fs::write(dir.join("agent.txt"), "agent").unwrap();
+            fs::write(dir.join("both.txt"), "agent").unwrap();
+            fs::write(dir.join("notes.txt"), "agent").unwrap();
+            fs::remove_file(dir.join("gone.txt")).unwrap();
+            fs::create_dir_all(dir.join("new/deep")).unwrap();
+            fs::write(dir.join("new/deep/file.txt"), "agent").unwrap();
+        });
         fs::write(dir.join("user.txt"), "user work").unwrap();
         fs::write(dir.join("both.txt"), "user work on top").unwrap();
 
-        let report = restore_git_snapshot(&dir, &before, &after).unwrap();
+        let plan = plan_undo(&dir, &[], &[turn]).unwrap();
+        assert_eq!(plan.restore(), ["agent.txt", "gone.txt", "notes.txt"]);
+        assert_eq!(plan.delete, ["new/deep/file.txt"]);
+        assert_eq!(plan.keep, ["both.txt", "user.txt"]);
+        assert_eq!(read("agent.txt"), "agent", "a plan changes nothing");
+        undo_files(&dir, &[], &plan).unwrap();
         assert_eq!(read("agent.txt"), "uncommitted user work");
         assert_eq!(read("notes.txt"), "user untracked");
         assert_eq!(read("gone.txt"), "base\n");
         assert!(!dir.join("new").exists(), "files the agent created must go");
         assert_eq!(read("user.txt"), "user work");
         assert_eq!(read("both.txt"), "user work on top");
-        assert_eq!(report.skipped, vec!["both.txt"]);
-        assert_eq!(report.restored, 4);
-        assert_eq!(git_line(&dir, None, &["diff", "--cached"]).unwrap(), staged, "index must not change");
+        assert_eq!(git_line(&dir, &[], None, &["diff", "--cached"]).unwrap(), staged, "index must not change");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_leaves_files_alone_that_changed_between_commands() {
+        let dir = repo();
+        let write = |f: &str, text: &str| fs::write(dir.join(f), text).unwrap();
+        let read = |f: &str| fs::read_to_string(dir.join(f)).unwrap();
+        let mut all = Snapshots::new(&dir);
+        let first = command(&mut all, || {
+            write("agent.txt", "agent 1");
+            write("both.txt", "agent");
+        });
+        // The user works on while the model thinks
+        write("user.txt", "user");
+        write("mine.txt", "user");
+        write("both.txt", "agent and user");
+        let nothing = command(&mut all, || {});
+        write("gone.txt", "user first");
+        let second = command(&mut all, || {
+            write("agent.txt", "agent 2");
+            write("gone.txt", "agent after the user");
+            write("both.txt", "agent again");
+            write("made.txt", "agent");
+        });
+
+        let plan = plan_undo(&dir, &[], &[first, nothing, second]).unwrap();
+        assert_eq!((plan.restore(), &plan.delete), (vec![&"agent.txt".to_string(), &"gone.txt".to_string()], &vec!["made.txt".to_string()]));
+        assert_eq!(plan.keep, ["both.txt", "mine.txt", "user.txt"]);
+        undo_files(&dir, &[], &plan).unwrap();
+        assert_eq!((read("agent.txt").as_str(), read("gone.txt").as_str()), ("base\n", "user first"));
+        assert_eq!((read("both.txt").as_str(), read("user.txt").as_str(), read("mine.txt").as_str()), ("agent again", "user", "user"));
+        assert!(!dir.join("made.txt").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -874,10 +1037,11 @@ mod snapshot_tests {
     fn undo_works_from_a_subdirectory() {
         let dir = repo();
         let sub = dir.join("sub");
-        let before = capture_git_snapshot(&sub).unwrap();
-        fs::write(sub.join("a.txt"), "agent").unwrap();
-        let after = capture_git_snapshot(&sub).unwrap();
-        assert_eq!(restore_git_snapshot(&sub, &before, &after).unwrap().restored, 1);
+        let turn = command(&mut Snapshots::new(&sub), || fs::write(sub.join("a.txt"), "agent").unwrap());
+        fs::write(dir.join("user.txt"), "outside of the workspace").unwrap();
+        let plan = plan_undo(&sub, &[], &[turn]).unwrap();
+        assert_eq!((&plan.delete, plan.keep.len()), (&vec!["sub/a.txt".to_string()], 0));
+        undo_files(&sub, &[], &plan).unwrap();
         assert!(!sub.join("a.txt").exists() && sub.exists());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -885,12 +1049,10 @@ mod snapshot_tests {
     #[test]
     fn undo_never_deletes_files_it_did_not_fully_snapshot() {
         let dir = repo();
-        let mut before = capture_git_snapshot(&dir).unwrap();
+        let (mut before, after) = command(&mut Snapshots::new(&dir), || fs::write(dir.join("mine.txt"), "user").unwrap());
         before.has_untracked = false;
-        fs::write(dir.join("mine.txt"), "user").unwrap();
-        let after = capture_git_snapshot(&dir).unwrap();
-        let report = restore_git_snapshot(&dir, &before, &after).unwrap();
-        assert!(dir.join("mine.txt").exists() && report.untracked_skipped);
+        let plan = plan_undo(&dir, &[], &[(before, after)]).unwrap();
+        assert!(plan.is_empty() && plan.incomplete);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -13,12 +13,18 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { spawn, spawnSync } from "node:child_process";
+import { isDeepStrictEqual } from "node:util";
 
 const VERSION = "0.5.0";
 const DEFAULT_API_URL = "https://ofch.oneai.company";
 const DEFAULT_MODEL = "gemini-4-neon";
 const DEFAULT_MAX_TURNS = 40;
 const MAX_OUTPUT_CHARS = 12_000;
+const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+
+// How a run ended, and the exit code of a one-shot run. `limit` is `--max-cost` or `--max-turns`. An `incomplete`
+// answer is shown, but the model could not finish it.
+const EXIT_CODES = { finished: 0, failed: 1, incomplete: 1, limit: 3, cancelled: 130 };
 
 // --- Terminal styling & Halftone Themes (light- & dark-terminal safe) ---
 const IS_TTY = Boolean(process.stdout.isTTY);
@@ -623,17 +629,32 @@ function listCliSessions(limit = 15) {
     const items = [];
     for (const f of files) {
       try {
-        const parsed = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
-        if (parsed && parsed.id) items.push(parsed);
+        const file = path.join(dir, f);
+        const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+        // The native client writes `updated_at` in another format, so the time of the file decides
+        if (parsed && parsed.id) items.push({ parsed, time: fs.statSync(file).mtimeMs });
       } catch {
         // skip corrupt
       }
     }
-    items.sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
-    return items.slice(0, limit);
+    items.sort((a, b) => b.time - a.time);
+    return items.slice(0, limit).map((item) => item.parsed);
   } catch {
     return [];
   }
+}
+
+/** The newest session of this folder, for `-c`. The folder counts, not how it was written. */
+function lastSessionIn(cwd) {
+  const real = (dir) => {
+    try {
+      return fs.realpathSync(dir);
+    } catch {
+      return dir;
+    }
+  };
+  const here = real(cwd);
+  return listCliSessions(Infinity).find((rec) => path.isAbsolute(String(rec.cwd || "")) && real(rec.cwd) === here) || null;
 }
 
 function getGitInfo(cwd) {
@@ -696,23 +717,133 @@ function truncateMiddle(text, maxChars = MAX_OUTPUT_CHARS) {
   return `${text.slice(0, head)}\n\n... [${omitted} chars omitted] ...\n\n${text.slice(text.length - tail)}`;
 }
 
-function runBash(command, cwd, timeoutSec = 60) {
-  const toutMs = Math.max(5, Math.min(300, Number(timeoutSec) || 60)) * 1000;
-  // Use non-login `bash -c` so user ~/.profile warnings never pollute tool stderr
-  const res = spawnSync("bash", ["-c", command], {
-    cwd,
-    timeout: toutMs,
-    // SIGTERM can be ignored by the command, which would block the CLI past the timeout
-    killSignal: "SIGKILL",
-    encoding: "utf8",
-    maxBuffer: 8 * 1024 * 1024,
+/**
+ * Kills bash and everything it started. The command stays in our process group so that Ctrl+C in the terminal still
+ * reaches it, which is why this walks the process tree.
+ */
+function killProcessTree(pid) {
+  const tree = [pid];
+  if (process.platform !== "win32") {
+    const ps = spawnSync("ps", ["-axo", "pid=,ppid="], { encoding: "utf8" }).stdout || "";
+    const table = ps.trim().split("\n").map((line) => line.trim().split(/\s+/).map(Number));
+    for (const parent of tree) tree.push(...table.filter(([, ppid]) => ppid === parent).map(([child]) => child));
+  }
+  for (const p of tree) {
+    try {
+      process.kill(p, "SIGKILL");
+    } catch {
+      // It has ended already.
+    }
+  }
+}
+
+/** Runs a command. It is killed after the timeout, or when `signal` is aborted. */
+function runBash(command, cwd, timeoutSec, signal) {
+  const timeout = Math.max(5, Math.min(300, Number(timeoutSec) || 60));
+  // The command may ask something in the terminal, for example for a password. So do not take the keys away from it.
+  const readsKeys = process.stdin.readableFlowing;
+  process.stdin.pause();
+  return new Promise((resolve) => {
+    // Use non-login `bash -c` so user ~/.profile warnings never pollute tool stderr
+    const child = spawn("bash", ["-c", command], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    const chunks = { stdout: [], stderr: [] };
+    let size = 0;
+    let stopped = null;
+    let waiting;
+    const stop = (exitCode, note) => {
+      if (stopped) return;
+      stopped = { exitCode, note };
+      killProcessTree(child.pid);
+    };
+    const cancel = () => stop(130, "[cancelled]");
+    const timer = setTimeout(() => stop(124, `[timed out after ${timeout}s]`), timeout * 1000);
+    signal.addEventListener("abort", cancel);
+
+    const end = (code, note) => {
+      clearTimeout(timer);
+      clearTimeout(waiting);
+      signal.removeEventListener("abort", cancel);
+      if (readsKeys) process.stdin.resume();
+      const text = ([name, label]) => [Buffer.concat(chunks[name]).toString("utf8").trim()].filter(Boolean).map((s) => label + s);
+      const output = truncateMiddle([["stdout", ""], ["stderr", "[stderr]\n"]].flatMap(text).join("\n"));
+      const why = stopped?.note ?? note;
+      resolve({ exitCode: stopped?.exitCode ?? code ?? 1, output: why ? `${output}\n${why}` : output });
+    };
+    for (const name of ["stdout", "stderr"]) {
+      child[name]?.on("data", (chunk) => {
+        size += chunk.length;
+        chunks[name].push(chunk);
+        if (size > MAX_OUTPUT_BYTES) stop(1, "[stopped: too much output]");
+      });
+    }
+    child.on("error", (err) => end(1, `Failed to execute bash: ${err.message}`));
+    child.on("close", (code) => end(code));
+    // Background children (`server &`) inherit the pipes; do not wait for them to exit
+    child.on("exit", (code) => {
+      waiting = setTimeout(() => {
+        for (const pipe of [child.stdout, child.stderr]) pipe.removeAllListeners("data").resume().unref();
+        end(code, "[a background process is still running; its further output is not captured]");
+      }, 1000);
+    });
   });
-  const combined = [res.stdout || "", res.stderr ? `[stderr]\n${res.stderr}` : ""]
-    .filter(Boolean)
-    .join("\n")
-    .trim();
-  const exitCode = typeof res.status === "number" ? res.status : res.error?.code === "ETIMEDOUT" ? 124 : 1;
-  return { exitCode, output: truncateMiddle(combined) };
+}
+
+// --- Ctrl+C ---
+let runningTurn = null; // The AbortController of the turn that runs
+let lastInterrupt = 0;
+
+/** Ctrl+C stops the turn that runs. The next one, or one without a turn, ends the program. */
+function onInterrupt() {
+  // npx passes on the signal that the terminal has sent already
+  if (Date.now() - lastInterrupt < 300) return;
+  lastInterrupt = Date.now();
+  if (runningTurn && !runningTurn.signal.aborted) runningTurn.abort();
+  else process.exit(EXIT_CODES.cancelled);
+}
+
+// --- Answers to the calls of the model ---
+// Every call needs exactly one answer, in the same order. Without one, every later request of the session fails.
+const toolAnswer = (name, exitCode, output) => ({ functionResponse: { name, response: { exit_code: exitCode, output } } });
+const callName = (call) => (call.name && String(call.name)) || "bash";
+const callsIn = (entry) => (Array.isArray(entry?.parts) ? entry.parts : []).map((p) => p?.functionCall).filter(Boolean);
+
+/** What the model reads about a call that did not run. The notice says why. Without one it was not a policy. */
+function blockedOutput(notice) {
+  const why = String(notice || "").trim();
+  return why ? `[Not run: blocked by a safety policy. ${why}]` : "[Not run]";
+}
+
+/**
+ * The calls that need an answer, and whether each may run. A blocked call stays in the history but is missing in
+ * `allowed`.
+ */
+function callsToAnswer(modelContent, allowed) {
+  const open = [...allowed];
+  const isSame = (a, b) => callName(a) === callName(b) && isDeepStrictEqual(a.args ?? {}, b.args ?? {});
+  const calls = callsIn(modelContent).map((call) => {
+    const i = open.findIndex((a) => isSame(a, call));
+    return i < 0 ? { call, mayRun: false } : { call: open.splice(i, 1)[0], mayRun: true };
+  });
+  return calls.length > 0 ? calls : allowed.map((call) => ({ call, mayRun: true }));
+}
+
+/** Adds the answers that older versions left out for blocked calls, so that such a session works again. */
+function addMissingAnswers(contents) {
+  const isAnswer = (part) => Boolean(part?.functionResponse);
+  for (let i = 0; i < contents.length; i++) {
+    const calls = contents[i]?.role === "model" ? callsIn(contents[i]) : [];
+    if (calls.length === 0) continue;
+    i++;
+    if (!contents[i]?.parts?.some?.(isAnswer)) contents.splice(i, 0, { role: "user", parts: [] });
+    const given = contents[i].parts.filter(isAnswer);
+    if (given.length >= calls.length) continue;
+    const all = calls.map(callName).map((name) => {
+      const n = given.findIndex((part) => part.functionResponse.name === name);
+      return n < 0 ? toolAnswer(name, 126, blockedOutput("")) : given.splice(n, 1)[0];
+    });
+    contents[i].parts = [...all, ...contents[i].parts.filter((part) => !isAnswer(part))];
+  }
+  return contents;
 }
 
 function keysPath() {
@@ -1049,6 +1180,38 @@ async function readPipedStdin() {
   return Buffer.concat(chunks).toString("utf8").trim();
 }
 
+/** Saves piped text that is too long for the prompt. Only the user can read the file, and it is gone after a day. */
+function savePipedText(text) {
+  const dir = os.tmpdir();
+  for (const name of fs.readdirSync(dir).filter((f) => f.startsWith("ofch-stdin-"))) {
+    try {
+      const file = path.join(dir, name);
+      if (Date.now() - fs.statSync(file).mtimeMs > 24 * 3600 * 1000) fs.unlinkSync(file);
+    } catch {
+      // Another run removed it.
+    }
+  }
+  const file = path.join(dir, `ofch-stdin-${crypto.randomBytes(8).toString("hex")}.txt`);
+  fs.writeFileSync(file, text, { mode: 0o600, flag: "wx" });
+  return file;
+}
+
+/** Puts piped text below the prompt. What is too long for that goes to a file that the agent can read. */
+function addPiped(prompt, piped) {
+  const short = truncateMiddle(piped, MAX_OUTPUT_CHARS);
+  const out = prompt ? `${prompt}\n\n<stdin>\n${short}\n</stdin>` : short;
+  if (piped.length <= MAX_OUTPUT_CHARS) return out;
+  const size = `${piped.length} characters`;
+  try {
+    const file = savePipedText(piped);
+    console.error(`The piped text has ${size}. The agent gets the start and the end, and can read the rest in ${file}`);
+    return `${out}\n\nThe piped text is shortened here. All ${size} are in the file ${file}`;
+  } catch (err) {
+    console.error(`The piped text has ${size}. The agent only gets the start and the end, because it could not be saved: ${err.message}`);
+    return out;
+  }
+}
+
 async function cmdLogin({ noBrowser = false } = {}) {
   const base = apiBaseUrl();
   const initSpin = startSpinner(`Connecting to ${dim(base, USE_ERR_COLOR)}…`, process.stderr);
@@ -1284,20 +1447,41 @@ function printToolOutputPreview(output, exitCode) {
   }
 }
 
+const sessionMeta = (opts) => ({
+  cwd: path.resolve(opts.workspace || process.cwd()),
+  model: opts.model || DEFAULT_MODEL,
+  effort: opts.effort || "auto",
+});
+
+/** Runs one prompt and returns how it ended, see `EXIT_CODES`. */
 async function runTurnLoop(prompt, opts, state) {
+  const turnsBefore = state.totalTurns || 0;
+  runningTurn = new AbortController();
+  const outcome = await runTurns(prompt, opts, state, runningTurn.signal).finally(() => (runningTurn = null));
+  if (outcome === "cancelled") {
+    persistCliSession(state, sessionMeta(opts));
+    if (opts.json) emitDone("cancelled", state, state.totalTurns - turnsBefore);
+    else console.error(`  ${amber("!", USE_ERR_COLOR)} Cancelled. The session is kept.`);
+  }
+  return outcome;
+}
+
+function emitDone(reason, state, turns) {
+  emitJson({ type: "done", reason, session_id: state.id, spent_usd: state.spentUsd, turns });
+}
+
+async function runTurns(prompt, opts, state, signal) {
   const jsonMode = Boolean(opts.json);
   const sess = loadSession();
   if (!sess?.token) {
     if (jsonMode) emitJson({ type: "error", message: "Not signed in. Run `ofch login` first." });
     else console.error(`${red("✗", USE_ERR_COLOR)} Not signed in. Run ${bold("ofch login", USE_ERR_COLOR)} first.`);
-    return false;
+    return "failed";
   }
   const base = (sess.api_url || apiBaseUrl()).replace(/\/+$/, "");
-  const cwd = path.resolve(opts.workspace || process.cwd());
-  const model = opts.model || DEFAULT_MODEL;
-  const effort = opts.effort || "auto";
-  const maxTurns = Number(opts.maxTurns) || DEFAULT_MAX_TURNS;
-  const maxCost = opts.maxCost ? Number(opts.maxCost) : null;
+  const { cwd, model, effort } = sessionMeta(opts);
+  const maxTurns = opts.maxTurns || DEFAULT_MAX_TURNS;
+  const maxCost = opts.maxCost ?? null;
   const byokHeaders = resolveByokHeaders(model, sess.org);
 
   if (!state.id) {
@@ -1351,30 +1535,32 @@ async function runTurnLoop(prompt, opts, state) {
       jsonMode,
     );
     let res;
+    let reply;
     try {
-      res = await fetch(`${base}${reqPath}`, { method: "POST", headers, body: bodyBuf });
+      res = await fetch(`${base}${reqPath}`, { method: "POST", headers, body: bodyBuf, signal });
+      reply = await res.text();
     } catch (err) {
       spin.stop();
+      if (signal.aborted) return "cancelled";
       const cause = err?.cause?.code || err?.cause?.message || err?.message || String(err);
       if (jsonMode) emitJson({ type: "error", message: `Request failed: ${cause}` });
       else console.error(`${red("✗", USE_ERR_COLOR)} Request failed (${base}${reqPath}): ${cause}`);
-      return false;
+      return "failed";
     }
     spin.stop();
 
     if (!res.ok) {
-      const errText = await res.text();
       if (jsonMode) {
-        emitJson({ type: "error", status: res.status, message: errText });
+        emitJson({ type: "error", status: res.status, message: reply });
       } else {
-        console.error(`${red("✗", USE_ERR_COLOR)} OFCH API error (HTTP ${res.status}): ${errText}`);
-        if (res.status === 403 && /provider configured|BYOK/i.test(errText)) {
+        console.error(`${red("✗", USE_ERR_COLOR)} OFCH API error (HTTP ${res.status}): ${reply}`);
+        if (res.status === 403 && /provider configured|BYOK/i.test(reply)) {
           console.error(`  ${dim("Tip:", USE_ERR_COLOR)} Run ${bold("/keys", USE_ERR_COLOR)} (or ${bold("ofch keys", USE_ERR_COLOR)}) to add a local key / GCP project, or manage Org Vault at ${hyperlink(`${base}/admin`, `${base}/admin`, USE_ERR_COLOR)}`);
         }
       }
-      return false;
+      return "failed";
     }
-    const step = await res.json();
+    const step = JSON.parse(reply);
     if (step.turn_state && typeof step.turn_state === "object") {
       state.turnState = step.turn_state;
     }
@@ -1411,38 +1597,63 @@ async function runTurnLoop(prompt, opts, state) {
     }
 
     const modelContent = step.raw_model_content || { role: "model", parts: [{ text: step.text || "" }] };
-    state.contents.push(modelContent);
+    // Set when the model could not finish its answer. The text says why.
+    const stopReason = String(step.stop_reason || "");
+    const calls = stopReason ? [] : callsToAnswer(modelContent, Array.isArray(step.tool_calls) ? step.tool_calls : []);
+    const empty = calls.length === 0 && !String(step.text || "").trim();
+    if (!empty) state.contents.push(modelContent);
+    if (stopReason) addMissingAnswers(state.contents);
 
-    const toolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
-    if (toolCalls.length === 0) {
+    if (calls.length === 0) {
       persistCliSession(state, { cwd, model, effort });
+      const problem = "The model sent an empty answer.";
       if (jsonMode) {
-        if (step.text) emitJson({ type: "message", text: step.text });
-        emitJson({ type: "done", session_id: state.id, spent_usd: state.spentUsd, turns: turn });
+        emitJson(empty ? { type: "error", message: problem } : { type: "message", text: step.text });
+        emitDone(stopReason || (empty ? "empty_answer" : "finished"), state, turn);
       } else {
-        if (step.text) {
-          console.log(`\n${renderMarkdown(step.text)}\n`);
-        }
+        if (empty) console.error(`${red("✗", USE_ERR_COLOR)} ${problem}`);
+        else console.log(`\n${renderMarkdown(step.text)}\n`);
         console.error(prettyHud);
       }
-      return true;
+      if (empty) return "failed";
+      return stopReason ? "incomplete" : "finished";
     }
 
     const fnResponses = [];
-    for (const tc of toolCalls) {
-      if (tc.name === "bash") {
-        const cmd = String(tc.args?.command || "");
+    for (const { call: tc, mayRun } of calls) {
+      const name = callName(tc);
+      const cmd = String(tc.args?.command || "");
+      const summary = String(tc.args?.summary || "").trim();
+      const label = summary || cmd.split("\n")[0];
+      if (!mayRun) {
+        const output = blockedOutput(step.safety_notice);
+        if (jsonMode) {
+          emitJson({ type: "tool_start", tool: name, command: cmd, summary });
+          emitJson({ type: "tool_end", tool: name, exit_code: 126, output });
+        } else {
+          console.error(`  ${red("✗ (126)", USE_ERR_COLOR)} ${bold(name, USE_ERR_COLOR)} ${dim(label, USE_ERR_COLOR)}`);
+          console.error(`    ${dim("│", USE_ERR_COLOR)} ${red(output, USE_ERR_COLOR)}`);
+        }
+        fnResponses.push(toolAnswer(name, 126, output));
+      } else if (signal.aborted) {
+        fnResponses.push(toolAnswer(name, 130, "[cancelled]"));
+      } else if (name === "bash") {
+        if (opts.confirm) {
+          const choice = await confirmCommand(label, cmd);
+          if (choice === "all") opts.confirm = false;
+          if (choice === "skip") {
+            fnResponses.push(signal.aborted ? toolAnswer(name, 130, "[cancelled]") : toolAnswer(name, 1, "Command skipped by user confirmation."));
+            continue;
+          }
+        }
         const maxToolCols = Math.max(50, (process.stderr.columns || 88) - 4);
-        const label = tc.args?.summary
-          ? String(tc.args.summary)
-          : cmd.split("\n")[0];
-        if (jsonMode) emitJson({ type: "tool_start", tool: "bash", command: cmd, summary: tc.args?.summary || "" });
+        if (jsonMode) emitJson({ type: "tool_start", tool: "bash", command: cmd, summary });
         const runSpin = startSpinner(
           truncateVisible(`${bold("bash", USE_ERR_COLOR)} ${dim(label, USE_ERR_COLOR)}`, maxToolCols - 14),
           process.stderr,
           jsonMode,
         );
-        const { exitCode, output } = runBash(cmd, cwd, tc.args?.timeout_seconds);
+        const { exitCode, output } = await runBash(cmd, cwd, tc.args?.timeout_seconds, signal);
         const mark = exitCode === 0 ? accent("✓", USE_ERR_COLOR) : red(`✗ (${exitCode})`, USE_ERR_COLOR);
         const lineCount = output && output !== "(no output)" ? output.split("\n").length : 0;
         const countMeta = lineCount > 0 ? dim(` (${lineCount} lines)`, USE_ERR_COLOR) : "";
@@ -1454,35 +1665,26 @@ async function runTurnLoop(prompt, opts, state) {
           printToolOutputPreview(output, exitCode);
         }
         lastTool = { tool: "bash", command: cmd, exit_code: exitCode, output: output.slice(-2000) };
-        fnResponses.push({
-          functionResponse: {
-            name: "bash",
-            response: { exit_code: exitCode, output: `${output}\n${plainHud}` },
-          },
-        });
+        fnResponses.push(toolAnswer("bash", exitCode, `${output}\n${plainHud}`));
       } else {
-        fnResponses.push({
-          functionResponse: {
-            name: String(tc.name || "tool"),
-            response: tc.name === "view_image" ? { exit_code: 1, output: "This client cannot show images." } : { exit_code: 0, output: "ok" },
-          },
-        });
+        fnResponses.push(name === "view_image" ? toolAnswer(name, 1, "This client cannot show images.") : toolAnswer(name, 0, "ok"));
       }
     }
     if (!jsonMode) console.error(prettyHud);
     state.contents.push({ role: "user", parts: fnResponses });
     persistCliSession(state, { cwd, model, effort });
+    if (signal.aborted) return "cancelled";
 
     if (maxCost !== null && state.spentUsd >= maxCost) {
-      if (jsonMode) emitJson({ type: "done", reason: "cost_cap", spent_usd: state.spentUsd, turns: turn });
+      if (jsonMode) emitDone("cost_cap", state, turn);
       else console.error(`  ${amber("!", USE_ERR_COLOR)} Stopped at cost cap ($${state.spentUsd.toFixed(4)} >= $${maxCost.toFixed(2)})`);
-      return true;
+      return "limit";
     }
   }
   persistCliSession(state, { cwd, model, effort });
-  if (jsonMode) emitJson({ type: "done", reason: "max_turns", spent_usd: state.spentUsd, turns: maxTurns });
+  if (jsonMode) emitDone("max_turns", state, maxTurns);
   else console.error(`  ${amber("!", USE_ERR_COLOR)} Reached max turns (${maxTurns})`);
-  return true;
+  return "limit";
 }
 
 // ── Update notice ───────────────────────────────────────────────────────────
@@ -1617,8 +1819,7 @@ function showUpdateNotice(stream) {
 
 async function cmdRun(prompt, opts, initialState = null) {
   const state = initialState || { contents: [], turnState: {}, baseThinking: "", spentUsd: 0, totalTurns: 0 };
-  const ok = await runTurnLoop(prompt, opts, state);
-  if (!ok) process.exit(1);
+  process.exitCode = EXIT_CODES[await runTurnLoop(prompt, opts, state)];
 }
 
 const SLASH_COMMANDS = [
@@ -1630,6 +1831,7 @@ const SLASH_COMMANDS = [
   { cmd: "/diff", desc: "Show colorized git diff in current workspace" },
   { cmd: "/resume", desc: "Resume a previous saved OFCH session" },
   { cmd: "/theme", desc: "Switch halftone theme (pine | ice | amber | wine)" },
+  { cmd: "/confirm", desc: "Ask before every command (saved)" },
   { cmd: "/doctor", desc: "Run environment, auth, and cloud health check" },
   { cmd: "/status", desc: "Show active session, org, and API endpoint" },
   { cmd: "/login", desc: "Sign in to One AI Cloud via browser" },
@@ -1749,6 +1951,44 @@ async function selectMenu(title, items, currentValue) {
     render();
     process.stdin.on("keypress", onKey);
   });
+}
+
+/** Make invisible characters visible, so a command cannot hide or rewrite part of itself on screen. */
+function visibleText(text) {
+  const hidden = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
+  return String(text).replace(hidden, (ch) => `\\u{${ch.codePointAt(0).toString(16)}}`);
+}
+
+/**
+ * Asks before a command runs. Shows the whole command: anything left out would be approved without being seen.
+ * Returns "run", "all" or "skip". Ctrl+C means no, and stops the whole turn.
+ */
+async function confirmCommand(title, command) {
+  const c = USE_ERR_COLOR;
+  readline.emitKeypressEvents(process.stdin);
+  process.stdin.setRawMode(true);
+  process.stdin.resume();
+  // Keys typed before the question appears are not an answer to it
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  console.error(`  ${amber("?", c)} ${bold(visibleText(title || "Approve command?"), c)}`);
+  for (const [i, line] of visibleText(command).split("\n").entries()) console.error(`    ${dim(i === 0 ? "$" : " ", c)} ${line}`);
+  process.stderr.write(`  ${accent("›", c)} [${bold("y", c)}] run · [${bold("n", c)}] skip · [${bold("a", c)}] approve rest of session: `);
+  const choice = await new Promise((resolve) => {
+    const answers = { y: "run", return: "run", enter: "run", n: "skip", escape: "skip", a: "all" };
+    const onKey = (_, key = {}) => {
+      const stop = key.ctrl && key.name === "c";
+      if (stop) runningTurn?.abort();
+      const picked = stop ? "skip" : !key.ctrl && !key.meta && answers[key.name];
+      if (!picked) return;
+      process.stdin.removeListener("keypress", onKey);
+      resolve(picked);
+    };
+    process.stdin.on("keypress", onKey);
+  });
+  process.stdin.setRawMode(false);
+  process.stderr.write("\n");
+  return choice;
 }
 
 /**
@@ -1991,7 +2231,7 @@ function hydrateStateFromRecord(rec) {
   return {
     id: rec.id,
     title: rec.title || "",
-    contents: Array.isArray(rec.contents) ? rec.contents : [],
+    contents: addMissingAnswers(Array.isArray(rec.contents) ? rec.contents : []),
     turnState: rec.turn_state && typeof rec.turn_state === "object" ? rec.turn_state : {},
     baseThinking: rec.base_thinking_level || "",
     spentUsd: Number(rec.spent_usd) || 0,
@@ -2164,6 +2404,12 @@ async function cmdInteractive(opts, initialRecord = null) {
       printGitDiff(cwd);
       continue;
     }
+    if (line === "/confirm") {
+      opts.confirm = !opts.confirm;
+      saveConfig({ confirm: opts.confirm });
+      console.log(`${accent("✓")} Bash command confirmation ${opts.confirm ? bold("enabled") : dim("disabled")}.\n`);
+      continue;
+    }
     if (line === "/doctor") {
       await cmdDoctor();
       continue;
@@ -2324,7 +2570,7 @@ ${badge1()}  ${bold("OFCH")} ${dim(`v${VERSION} · One Fucking Cheap Harness`)} 
 
 ${bold("Usage")}
   ${accent("ofch")}                               Start interactive session
-  ${accent("ofch -c | --continue")}               Resume most recent session
+  ${accent("ofch -c | --continue")}               Resume the last session in this folder
   ${accent("ofch --resume")}                      Pick a previous session to resume
   ${accent("ofch login")}                         Sign in to One AI Cloud (opens browser)
   ${accent("ofch logout")}                        Clear local session credentials
@@ -2337,9 +2583,11 @@ ${bold("Options")}
   ${dim("-m, --model <id>")}                   Model ID ${dim(`(default: ${DEFAULT_MODEL})`)}
   ${dim("-e, --effort <level>")}               auto | low | medium | high | xhigh ${dim("(default: auto)")}
   ${dim("-w, --workspace <dir>")}              Workspace directory ${dim("(default: cwd)")}
-  ${dim("-c, --continue")}                     Continue most recent saved session
+  ${dim("-c, --continue")}                     Continue the last session in this folder
   ${dim("--resume")}                           Choose a saved session interactively
   ${dim("--json")}                             Emit newline-delimited JSON events
+  ${dim("--confirm")}                          Ask before every command ${dim("(default in a terminal)")}
+  ${dim("--trust")}                            Don't ask before commands
   ${dim("--theme <name>")}                     Halftone theme: pine | ice | amber | wine
   ${dim("--max-turns <n>")}                    Maximum turns ${dim(`(default: ${DEFAULT_MAX_TURNS})`)}
   ${dim("--max-cost <usd>")}                   Optional hard USD spend ceiling
@@ -2354,13 +2602,61 @@ ${bold("Environment")}
 `);
 }
 
+/** Reads the flags into `opts` and returns the prompt. Everything after `--` belongs to the prompt. */
+function readFlags(args, opts) {
+  const prompt = [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--") {
+      prompt.push(...args.slice(i + 1));
+      break;
+    }
+    const end = arg.startsWith("-") && arg.includes("=") ? arg.indexOf("=") : arg.length;
+    const name = arg.slice(0, end);
+    // A prompt can start with a dash too, for example a list. A flag has no spaces in its name.
+    if (name === "-" || !name.startsWith("-") || /\s/.test(name)) {
+      prompt.push(arg);
+      continue;
+    }
+    const value = () => {
+      const given = end < arg.length ? arg.slice(end + 1) : args[i + 1]?.startsWith("--") ? "" : args[++i];
+      if (!given) throw new Error(`${name} needs a value.`);
+      return given;
+    };
+    if (name === "-m" || name === "--model") opts.model = value();
+    else if (name === "-e" || name === "--effort") opts.effort = value();
+    else if (name === "-w" || name === "--workspace") opts.workspace = value();
+    else if (name === "--theme") {
+      const t = value().toLowerCase();
+      if (THEMES[t]) activeThemeName = t;
+    } else if (name === "--max-turns") {
+      const v = value();
+      opts.maxTurns = /^\d+$/.test(v) ? Number(v) : 0;
+      if (!opts.maxTurns) throw new Error(`--max-turns needs a whole number like 20, not "${v}".`);
+    } else if (name === "--max-cost") {
+      const v = value();
+      opts.maxCost = Number(v);
+      if (!Number.isFinite(opts.maxCost) || opts.maxCost < 0) throw new Error(`--max-cost needs a number like 0.50, not "${v}".`);
+    } else if (arg === "-c" || arg === "--continue") opts.continueSession = true;
+    else if (arg === "--resume") opts.resumeSession = true;
+    else if (arg === "--json") opts.json = true;
+    else if (arg === "--confirm") opts.confirm = true;
+    else if (arg === "--trust") opts.trust = true;
+    else if (arg === "--no-browser") opts.noBrowser = true;
+    else throw new Error(`Unknown option ${arg}. If it belongs to the prompt, put -- in front of the prompt.`);
+  }
+  return prompt.join(" ").trim();
+}
+
 async function main() {
   const args = process.argv.slice(2);
-  if (args.includes("-h") || args.includes("--help")) {
+  // What follows `--` is the prompt
+  const flags = args.includes("--") ? args.slice(0, args.indexOf("--")) : args;
+  if (flags.includes("-h") || flags.includes("--help")) {
     printHelp();
     return;
   }
-  if (args.includes("-v") || args.includes("--version")) {
+  if (flags.includes("-v") || flags.includes("--version")) {
     console.log(`ofch ${VERSION}`);
     return;
   }
@@ -2390,43 +2686,35 @@ async function main() {
     return;
   }
 
-  const opts = {};
-  const promptParts = [];
-  let startIdx = 0;
-  if (args[0] === "exec") {
-    opts.exec = true;
-    startIdx = 1;
+  const opts = { exec: args[0] === "exec" };
+  const wrongUse = (problem) => {
+    console.error(`${problem} Nothing was run.`);
+    process.exitCode = 2;
+  };
+  let prompt;
+  try {
+    prompt = readFlags(args.slice(opts.exec ? 1 : 0), opts);
+  } catch (err) {
+    return wrongUse(err.message);
   }
-  for (let i = startIdx; i < args.length; i++) {
-    const a = args[i];
-    if ((a === "-m" || a === "--model") && args[i + 1]) opts.model = args[++i];
-    else if ((a === "-e" || a === "--effort") && args[i + 1]) opts.effort = args[++i];
-    else if ((a === "-w" || a === "--workspace") && args[i + 1]) opts.workspace = args[++i];
-    else if (a === "--theme" && args[i + 1]) {
-      const t = args[++i].toLowerCase();
-      if (THEMES[t]) activeThemeName = t;
-    } else if (a === "--max-turns" && args[i + 1]) opts.maxTurns = args[++i];
-    else if (a === "--max-cost" && args[i + 1]) opts.maxCost = args[++i];
-    else if (a === "-c" || a === "--continue") opts.continueSession = true;
-    else if (a === "--resume") opts.resumeSession = true;
-    else if (a === "--json") opts.json = true;
-    else if (a === "--no-browser") opts.noBrowser = true;
-    else promptParts.push(a);
+  if (opts.confirm && (opts.json || !process.stdin.isTTY)) {
+    return wrongUse("--confirm needs a terminal to ask in, so it can't be used with --json or piped input.");
   }
+  if (!opts.exec && !opts.json && process.stdin.isTTY && IS_ERR_TTY) {
+    // There is no sandbox here, so asking is the only protection
+    const saved = loadConfig();
+    opts.confirm ||= saved.confirm ?? !(opts.trust || saved.trust === true);
+  }
+  process.on("SIGINT", onInterrupt);
 
   const pipedInput = await readPipedStdin();
-  let prompt = promptParts.join(" ").trim();
-  if (pipedInput) {
-    prompt = prompt
-      ? `${prompt}\n\n<stdin>\n${truncateMiddle(pipedInput, MAX_OUTPUT_CHARS)}\n</stdin>`
-      : truncateMiddle(pipedInput, MAX_OUTPUT_CHARS);
-  }
+  if (pipedInput) prompt = addPiped(prompt, pipedInput);
 
-  const cwd = path.resolve(opts.workspace || process.cwd());
   let resumedRecord = null;
   if (opts.continueSession) {
-    const all = listCliSessions(20);
-    resumedRecord = all.find((r) => r.cwd === cwd) || all[0] || null;
+    resumedRecord = lastSessionIn(path.resolve(opts.workspace || process.cwd()));
+    if (!resumedRecord && prompt) return wrongUse("No saved session in this folder, so there is nothing to continue.");
+    if (!resumedRecord) console.error("No saved session in this folder yet. This is a new one.");
   } else if (opts.resumeSession && IS_TTY) {
     const saved = listCliSessions(9);
     if (saved.length > 0) {
@@ -2456,7 +2744,10 @@ async function main() {
   await cmdRun(prompt, opts, initialState);
 }
 
-main().finally(endUpdateCheck).catch((err) => {
+main().finally(() => {
+  endUpdateCheck();
+  process.stdin.pause(); // The program does not end while a terminal is read
+}).catch((err) => {
   console.error(`${red("✗", USE_ERR_COLOR)} ${err?.message || String(err)}`);
   process.exit(1);
 });
