@@ -2,6 +2,7 @@
 //! Zero proprietary prompts, thresholds, or compaction logic live in this binary.
 
 mod config;
+mod mcp_auth;
 mod sandbox;
 mod tier3;
 mod ui;

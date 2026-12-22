@@ -3,7 +3,8 @@
 use crate::config::{config_path, keys_path, session_path};
 use ofch_core::sandbox::{build_cli_seatbelt_profile, sandbox_available, sandboxed_argv};
 use std::env;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The words that start the sandbox, or nothing where there is none.
@@ -11,6 +12,16 @@ pub fn wrap() -> Vec<String> {
     let Some(home) = env::var_os("HOME").map(PathBuf::from).filter(|_| sandbox_available()) else { return Vec::new() };
     let data_dir = env::var_os("ONEAI_OFCH_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".one-ai-company-ofch"));
     sandboxed_argv(&build_cli_seatbelt_profile(&home, &data_dir, &[session_path(), keys_path()], &[config_path()]))
+}
+
+/// The PATH with the folder of `exe` in front, unless `ofch` already leads there.
+fn path_for(exe: &Path, path: &OsStr) -> Option<OsString> {
+    let exe = exe.canonicalize().ok()?;
+    let first = env::split_paths(path).map(|dir| dir.join("ofch")).find(|p| p.is_file());
+    if first.and_then(|p| p.canonicalize().ok()).as_ref() == Some(&exe) {
+        return None;
+    }
+    env::join_paths([exe.parent()?.to_path_buf()].into_iter().chain(env::split_paths(path))).ok()
 }
 
 /// `program`, behind the sandbox if `wrap` is not empty.
@@ -27,12 +38,10 @@ pub fn command(program: &str, wrap: &[String]) -> Command {
         }
         None => Command::new(program),
     };
-    // The agent calls `ofch mcp`. With `npx` or a virtualenv, `ofch` is not on the PATH.
-    if let Some(dir) = env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) {
-        let path = env::var_os("PATH").unwrap_or_default();
-        if let Ok(joined) = env::join_paths(env::split_paths(&path).chain([dir])) {
-            cmd.env("PATH", joined);
-        }
+    // The agent calls `ofch mcp` and must get this version. With `npx` or a virtualenv, `ofch` is not on the PATH, and
+    // another install can come first.
+    if let Some(path) = env::current_exe().ok().and_then(|exe| path_for(&exe, &env::var_os("PATH").unwrap_or_default())) {
+        cmd.env("PATH", path);
     }
     cmd
 }
@@ -42,6 +51,24 @@ mod tests {
     use super::*;
     use ofch_core::sandbox::detect_sandbox_credential_denial;
     use std::fs;
+
+    #[test]
+    fn the_running_ofch_comes_first() {
+        let tmp = env::temp_dir().join(format!("ofch-path-{:x}", rand::random::<u64>()));
+        for d in ["old", "new", "link"] {
+            fs::create_dir_all(tmp.join(d)).unwrap();
+        }
+        fs::write(tmp.join("old/ofch"), "").unwrap();
+        fs::write(tmp.join("new/ofch"), "").unwrap();
+        std::os::unix::fs::symlink(tmp.join("new/ofch"), tmp.join("link/ofch")).unwrap();
+        let exe = tmp.join("new/ofch");
+        let path = |dirs: &[&str]| env::join_paths(dirs.iter().map(|d| tmp.join(d))).unwrap();
+        let fixed = path_for(&exe, &path(&["old", "new"])).unwrap();
+        assert_eq!(env::split_paths(&fixed).next().unwrap(), exe.canonicalize().unwrap().parent().unwrap());
+        assert_eq!(path_for(&exe, &path(&["link", "old"])), None);
+        assert!(path_for(&exe, OsStr::new("")).is_some());
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn commands_work_but_cannot_read_credentials() {

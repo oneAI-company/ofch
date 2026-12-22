@@ -4,6 +4,7 @@
 //! 3. ACP (Agent Client Protocol) stdio JSON-RPC 2.0 bridge for Zed, Neovim, VS Code, and T3 Code.
 
 use crate::config::config_dir;
+use crate::mcp_auth;
 use crate::ui::{accent, amber, bold, dim, red, stdout_color, Theme};
 use reqwest::blocking::Client;
 use serde_json::{json, Map, Value};
@@ -85,11 +86,19 @@ pub fn mcp_server_names() -> Vec<String> {
 
 /// One MCP connection: `initialize` first, then any number of requests.
 enum McpConnection {
-    Http { client: Client, url: String, headers: Vec<(String, String)>, session: Option<String>, version: String },
+    Http { client: Client, url: String, headers: Vec<(String, String)>, token: Option<String>, session: Option<String>, version: String },
     Stdio { child: Child, stdin: ChildStdin, reader: BufReader<ChildStdout> },
 }
 
 const MCP_VERSION: &str = "2025-06-18";
+
+fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": MCP_VERSION,
+        "capabilities": {},
+        "clientInfo": { "name": "ofch", "version": env!("CARGO_PKG_VERSION") }
+    })
+}
 
 fn string_map(cfg: &Value, key: &str) -> Vec<(String, String)> {
     let Some(map) = cfg.get(key).and_then(|v| v.as_object()) else { return Vec::new() };
@@ -123,10 +132,13 @@ fn read_sse_answer(stream: impl BufRead, id: u64) -> Result<Value, String> {
 impl McpConnection {
     fn open(cfg: &Value) -> Result<Self, String> {
         let mut conn = if let Some(url) = cfg.get("url").and_then(|v| v.as_str()) {
+            let headers = string_map(cfg, "headers");
+            let own_login = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
             McpConnection::Http {
                 client: Client::builder().timeout(Duration::from_secs(120)).build().map_err(|e| e.to_string())?,
                 url: url.to_string(),
-                headers: string_map(cfg, "headers"),
+                headers,
+                token: if own_login { None } else { mcp_auth::token(url) },
                 session: None,
                 version: MCP_VERSION.to_string(),
             }
@@ -145,12 +157,7 @@ impl McpConnection {
             let reader = BufReader::new(child.stdout.take().ok_or("No stdout")?);
             McpConnection::Stdio { child, stdin, reader }
         };
-        let params = json!({
-            "protocolVersion": MCP_VERSION,
-            "capabilities": {},
-            "clientInfo": { "name": "ofch", "version": env!("CARGO_PKG_VERSION") }
-        });
-        let hello = conn.request(1, "initialize", params)?;
+        let hello = conn.request(1, "initialize", initialize_params())?;
         if let (McpConnection::Http { version, .. }, Some(v)) = (&mut conn, hello["protocolVersion"].as_str()) {
             *version = v.to_string();
         }
@@ -170,24 +177,34 @@ impl McpConnection {
     /// Send a message. With an `id`, wait for the answer to it.
     fn send(&mut self, msg: &Value, id: Option<u64>) -> Result<Value, String> {
         match self {
-            McpConnection::Http { client, url, headers, session, version } => {
-                let mut req = client.post(url.as_str()).header("Accept", "application/json, text/event-stream");
-                if msg["method"] != json!("initialize") {
-                    req = req.header("MCP-Protocol-Version", version.as_str());
+            McpConnection::Http { client, url, headers, token, session, version } => {
+                let post = |token: &Option<String>| {
+                    let mut req = client.post(url.as_str()).header("Accept", "application/json, text/event-stream");
+                    if msg["method"] != json!("initialize") {
+                        req = req.header("MCP-Protocol-Version", version.as_str());
+                    }
+                    if let Some(s) = &*session {
+                        req = req.header("Mcp-Session-Id", s.as_str());
+                    }
+                    for (k, v) in headers.iter() {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    if let Some(t) = token {
+                        req = req.bearer_auth(t);
+                    }
+                    req.json(msg).send().map_err(|e| e.to_string())
+                };
+                let mut resp = post(token)?;
+                if resp.status().as_u16() == 401 {
+                    // The token can end early, for example after a password change
+                    if let Some(new) = token.as_deref().and_then(|old| mcp_auth::renew(url, old).ok()) {
+                        *token = Some(new);
+                        resp = post(token)?;
+                    }
                 }
-                if let Some(s) = session {
-                    req = req.header("Mcp-Session-Id", s.as_str());
-                }
-                for (k, v) in headers.iter() {
-                    req = req.header(k.as_str(), v.as_str());
-                }
-                let resp = req.json(msg).send().map_err(|e| e.to_string())?;
                 let status = resp.status();
-                if status.as_u16() == 401 || status.as_u16() == 403 {
-                    return Err(format!(
-                        "HTTP {status}: this server wants a login. Browser logins are not supported yet. If it accepts a token, add it under \"headers\" in {}.",
-                        mcp_config_path().display()
-                    ));
+                if status.as_u16() == 401 {
+                    return Err(login_hint(url));
                 }
                 if !status.is_success() {
                     let text: String = resp.text().unwrap_or_default().chars().take(400).collect();
@@ -300,6 +317,59 @@ fn print_tool_result(res: &Value) {
     }
 }
 
+fn login_hint(url: &str) -> String {
+    let name = load_mcp_servers().into_iter().find(|(_, cfg)| cfg["url"].as_str() == Some(url)).map_or("<name>".into(), |(n, _)| n);
+    format!("This server needs a login. The user has to run this in a terminal: ofch mcp login {name}")
+}
+
+/// Log in to a server if it asks for it. Returns false if it does not.
+fn mcp_login(cfg: &Value, open: bool, theme: &Theme) -> Result<bool, String> {
+    let c = stdout_color();
+    let url = cfg["url"].as_str().ok_or("Only servers with a web address have a login. For others, add an \"env\" block in the config.")?;
+    if string_map(cfg, "headers").iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")) {
+        return Err("This server has its own \"Authorization\" header in the config. Remove it to use a browser login.".into());
+    }
+    let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize_params() });
+    let client = Client::builder().timeout(Duration::from_secs(30)).build().map_err(|e| e.to_string())?;
+    let mut req = client.post(url).header("Accept", "application/json, text/event-stream");
+    for (k, v) in string_map(cfg, "headers") {
+        req = req.header(k, v);
+    }
+    let resp = req.json(&hello).send().map_err(|e| e.to_string())?;
+    let Some(challenge) = mcp_auth::wants_login(&resp) else { return Ok(false) };
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(login_hint(url));
+    }
+    mcp_auth::login(url, &challenge, &cfg["oauth"], |page| {
+        let opened = open && crate::open_browser(page);
+        println!("{} {}", accent("→", theme, c), if opened { "Finish the login in your browser. If it did not open, use this address:" } else { "Open this address in your browser:" });
+        println!("\n{page}\n");
+        println!("{}", dim("If the browser is on another computer, it ends on a page that does not load. Paste the address of that page here.", c));
+    })?;
+    Ok(true)
+}
+
+/// Logs in and shows the result. Returns false on an error.
+fn run_mcp_login(name: &str, cfg: &Value, open: bool, quiet_without: bool, theme: &Theme) -> bool {
+    let c = stdout_color();
+    match mcp_login(cfg, open, theme) {
+        Ok(false) if quiet_without => {}
+        Ok(false) => println!("{} {} needs no login.", accent("✓", theme, c), bold(name, c)),
+        Ok(true) => match mcp_tools(cfg) {
+            Ok(tools) => println!("{} Logged in to {}. Tools: {}", accent("✓", theme, c), bold(name, c), tools.len()),
+            Err(e) => {
+                eprintln!("{} The login worked, but the server did not answer: {e}", red("✗", c));
+                return false;
+            }
+        },
+        Err(e) => {
+            eprintln!("{} {e}", red("✗", c));
+            return false;
+        }
+    }
+    true
+}
+
 pub fn cmd_mcp(args: &[String], theme: &Theme) {
     let c = stdout_color();
     let sub = args.first().map(|s| s.as_str()).unwrap_or("list");
@@ -317,7 +387,7 @@ pub fn cmd_mcp(args: &[String], theme: &Theme) {
                 let target = cfg
                     .get("url")
                     .and_then(|v| v.as_str())
-                    .map(|u| format!("http: {u}"))
+                    .map(|u| format!("http: {u}{}", if mcp_auth::is_logged_in(u) { " · logged in" } else { "" }))
                     .unwrap_or_else(|| {
                         let cmd = cfg.get("command").and_then(|v| v.as_str()).unwrap_or("");
                         let a: Vec<&str> = cfg.get("args").and_then(|v| v.as_array()).map(|arr| arr.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
@@ -336,20 +406,52 @@ pub fn cmd_mcp(args: &[String], theme: &Theme) {
             } else {
                 json!({ "command": target, "args": &args[3..] })
             };
-            servers.insert(name.clone(), entry);
+            servers.insert(name.clone(), entry.clone());
             match save_mcp_servers(&servers) {
-                Ok(()) => println!("{} Added MCP server {} to {}", accent("✓", theme, c), bold(name, c), dim(&mcp_config_path().display().to_string(), c)),
+                Ok(()) => {
+                    println!("{} Added MCP server {} to {}", accent("✓", theme, c), bold(name, c), dim(&mcp_config_path().display().to_string(), c));
+                    let known = entry["url"].as_str().is_none_or(mcp_auth::is_logged_in);
+                    if !known && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                        run_mcp_login(name, &entry, true, true, theme);
+                    }
+                }
                 Err(e) => eprintln!("{} Failed saving MCP config: {e}", red("✗", c)),
             }
         }
         "remove" | "rm" if args.len() >= 2 => {
             let name = &args[1];
             let mut servers = load_mcp_servers();
-            if servers.remove(name).is_some() {
+            if let Some(cfg) = servers.remove(name) {
                 let _ = save_mcp_servers(&servers);
+                if let Some(url) = cfg["url"].as_str().filter(|u| !servers.values().any(|s| s["url"].as_str() == Some(u))) {
+                    let _ = mcp_auth::logout(url);
+                }
                 println!("{} Removed MCP server {}.", accent("✓", theme, c), bold(name, c));
             } else {
                 println!("{} MCP server `{name}` not found.", amber("!", c));
+            }
+        }
+        "login" | "logout" if args.len() >= 2 => {
+            let name = &args[1];
+            let servers = load_mcp_servers();
+            let Some(cfg) = servers.get(name) else {
+                eprintln!("{} Unknown MCP server `{name}`.", red("✗", c));
+                std::process::exit(1);
+            };
+            if sub == "login" {
+                let open = !args.iter().any(|a| a == "--no-browser");
+                if !run_mcp_login(name, cfg, open, false, theme) {
+                    std::process::exit(1);
+                }
+                return;
+            }
+            match mcp_auth::logout(cfg["url"].as_str().unwrap_or_default()) {
+                Ok(true) => println!("{} Logged out of {}.", accent("✓", theme, c), bold(name, c)),
+                Ok(false) => println!("{} You are not logged in to `{name}`.", amber("!", c)),
+                Err(e) => {
+                    eprintln!("{} {e}", red("✗", c));
+                    std::process::exit(1);
+                }
             }
         }
         "tools" if args.len() >= 2 => {
@@ -394,7 +496,7 @@ pub fn cmd_mcp(args: &[String], theme: &Theme) {
             }
         }
         _ => {
-            println!("Usage: ofch mcp <list | add <name> <url|cmd> [args...] | remove <name> | tools <name> [tool or word] | call <name> <tool> [json]>");
+            println!("Usage: ofch mcp <list | add <name> <url|cmd> [args...] | remove <name> | login <name> [--no-browser] | logout <name> | tools <name> [tool or word] | call <name> <tool> [json]>");
         }
     }
 }
