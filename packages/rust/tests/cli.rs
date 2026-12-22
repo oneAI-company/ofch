@@ -6,11 +6,12 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A home folder of its own, a project folder, and the server.
 struct Setup {
@@ -85,6 +86,11 @@ impl Setup {
         fs::write(&path, json!({ "id": id, "title": id, "cwd": cwd, "contents": contents }).to_string()).unwrap();
         let time = std::time::SystemTime::now() - Duration::from_secs(age);
         fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    fn saved_sessions(&self) -> Vec<Value> {
+        let files = fs::read_dir(self.dir.join("data/cli-sessions")).unwrap().flatten();
+        files.map(|f| serde_json::from_str(&fs::read_to_string(f.path()).unwrap()).unwrap()).collect()
     }
 }
 
@@ -265,6 +271,54 @@ fn wrong_flags_stop_before_anything_runs() {
     let sent = s.requests()[0].clone();
     assert_eq!((sent["max_cost_usd"].as_f64(), sent["model"].as_str(), sent["prompt"].as_str()), (Some(0.5), Some("m-1"), Some("why does --json fail")));
     assert!(sent["workspace_meta"]["workspace_dir"].as_str().unwrap().ends_with("/project/sub"));
+}
+
+/// What a terminal does for Ctrl+C: the signal goes to the program and everything it started.
+fn ctrl_c(pid: u32) {
+    assert!(Command::new("/bin/kill").args(["-INT", "--", &format!("-{pid}")]).status().unwrap().success());
+}
+
+fn wait_for(what: &str, ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ready() {
+        assert!(Instant::now() < deadline, "waited too long for {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn ctrl_c_stops_the_command_and_keeps_the_session() {
+    let s = Setup::new(vec![calls(&[bash("echo $$ > pid; echo begun; sleep 40; echo late > late"), bash("echo two > two")])]);
+    let child = s.ofch(&["exec", "--json", "go"]).process_group(0).spawn().unwrap();
+    let pid_file = s.dir.join("project/pid");
+    wait_for("the command", || fs::read_to_string(&pid_file).is_ok_and(|t| t.ends_with('\n')));
+    let begun = Instant::now();
+    ctrl_c(child.id());
+    let out = child.wait_with_output().unwrap();
+    assert!(begun.elapsed() < Duration::from_secs(10));
+    assert_eq!((out.status.code(), last_event(&out)["reason"].as_str()), (Some(130), Some("cancelled")), "{}", text(&out.stderr));
+    let pid = fs::read_to_string(&pid_file).unwrap();
+    assert!(!Command::new("/bin/kill").args(["-0", pid.trim()]).stderr(Stdio::null()).status().unwrap().success(), "the command still runs");
+    assert!(!s.dir.join("project/two").exists() && s.requests().len() == 1);
+
+    // Both calls have an answer, so the session can go on
+    let saved = s.saved_sessions();
+    let got = answers(&saved[0]);
+    assert_eq!(got.iter().map(|a| a.1).collect::<Vec<_>>(), [130, 130], "{got:?}");
+    assert!(got[0].2.contains("begun") && got[0].2.contains("[cancelled]"), "{got:?}");
+}
+
+#[test]
+fn ctrl_c_while_the_model_thinks_keeps_the_session() {
+    let s = Setup::new(vec![Value::Null]);
+    let child = s.ofch(&["exec", "remember this"]).process_group(0).spawn().unwrap();
+    wait_for("the request", || !s.requests().is_empty());
+    ctrl_c(child.id());
+    let begun = Instant::now();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130), "{}", text(&out.stderr));
+    assert!(begun.elapsed() < Duration::from_secs(5));
+    assert_eq!(s.saved_sessions()[0]["contents"][0]["parts"][0]["text"], "remember this");
 }
 
 #[test]

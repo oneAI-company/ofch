@@ -271,7 +271,7 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
 
     let mut deadline = Instant::now() + Duration::from_secs(timeout_s);
     let mut note = None;
-    let code = loop {
+    let mut code = loop {
         if let Some(q) = mcp.as_ref().and_then(|m| m.questions.try_recv().ok()) {
             let asked = Instant::now();
             let yes = mcp.as_mut().is_some_and(|m| (m.ask)(&q.change));
@@ -294,6 +294,11 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
             Err(_) => break 1,
         }
     };
+    // The terminal sends Ctrl+C to the command too, so it can be gone before we stop it
+    if code != 0 && note.is_none() && cancel.load(Ordering::Relaxed) {
+        code = 130;
+        note = Some("[cancelled]".to_string());
+    }
     // Background children (`server &`) inherit the pipes; do not wait for them to exit
     let deadline = Instant::now() + Duration::from_secs(1);
     while !(t_out.is_finished() && t_err.is_finished()) {
@@ -968,9 +973,51 @@ fn build_user_parts(prompt: &str, files: &[PathBuf]) -> Vec<Value> {
     parts
 }
 
+fn print_event(event: Value, to_stderr: bool) {
+    if to_stderr {
+        eprintln!("{event}");
+    } else {
+        println!("{event}");
+    }
+}
+
+fn done_event(reason: &str, state: &SessionState, turns: usize) -> Value {
+    json!({ "type": "done", "reason": reason, "session_id": state.id, "spent_usd": state.spent_usd, "turns": turns })
+}
+
+/// The flag that stops a turn. While it is set, Ctrl+C ends the program. `run_turn` clears it, so the first Ctrl+C
+/// only sets it again and the next one ends the program.
+fn ctrl_c_flag() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(true));
+    #[cfg(unix)]
+    {
+        use signal_hook::{consts::SIGINT, flag as on_signal};
+        let _ = on_signal::register_conditional_shutdown(SIGINT, Outcome::Cancelled.exit_code(), flag.clone());
+        let _ = on_signal::register(SIGINT, flag.clone());
+    }
+    flag
+}
+
+/// Runs a turn that Ctrl+C can stop.
+fn run_turn(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &Theme) -> Outcome {
+    opts.cancel.store(false, Ordering::Relaxed);
+    let outcome = run_turn_loop(prompt, opts, state, theme);
+    opts.cancel.store(true, Ordering::Relaxed);
+    outcome
+}
+
 fn run_turn_loop(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &Theme) -> Outcome {
     let depth = state.checkpoints.len();
+    let turns_before = state.total_turns;
     let outcome = run_turn_loop_inner(prompt, opts, state, theme);
+    if outcome == Outcome::Cancelled {
+        save_state(state, opts);
+        if opts.json_mode {
+            print_event(done_event("cancelled", state, state.total_turns - turns_before), opts.events_to_stderr);
+        } else {
+            eprintln!("  {} Cancelled. The session is kept.", amber("!", stderr_color()));
+        }
+    }
     // Record what the turn left behind, so `/undo` can tell agent edits from later user edits
     if state.checkpoints.len() > depth {
         if let Some(cp) = state.checkpoints.last_mut().filter(|c| c.git_before.is_some()) {
@@ -982,16 +1029,7 @@ fn run_turn_loop(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, the
 
 fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &Theme) -> Outcome {
     let events_to_stderr = opts.events_to_stderr;
-    let emit_json = |v: Value| {
-        if events_to_stderr {
-            eprintln!("{v}");
-        } else {
-            println!("{v}");
-        }
-    };
-    let emit_done = |reason: &str, state: &SessionState, turn: usize| {
-        emit_json(json!({ "type": "done", "reason": reason, "session_id": state.id, "spent_usd": state.spent_usd, "turns": turn }));
-    };
+    let emit_json = |v: Value| print_event(v, events_to_stderr);
     let cancel = opts.cancel.clone();
     let ec = stderr_color();
     let sc = stdout_color();
@@ -1147,8 +1185,8 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(15);
-                    if !wait_rate_limit_countdown(retry_s, theme) {
-                        return Outcome::Failed;
+                    if !wait_rate_limit_countdown(retry_s, theme, &cancel) {
+                        return Outcome::Cancelled;
                     }
                     continue;
                 }
@@ -1270,7 +1308,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
             save_state(state, opts);
             if opts.json_mode {
                 emit_json(if empty { json!({ "type": "error", "message": EMPTY_ANSWER }) } else { json!({ "type": "message", "text": txt }) });
-                emit_done(if empty { "empty_answer" } else { "finished" }, state, turn);
+                emit_json(done_event(if empty { "empty_answer" } else { "finished" }, state, turn));
             } else {
                 if empty {
                     eprintln!("{} {EMPTY_ANSWER}", red("✗", ec));
@@ -1304,20 +1342,21 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                     eprintln!("  {} {} {}\n    {} {}", red("✗ (126)", ec), bold(name, ec), dim(&label, ec), dim("│", ec), red(&output, ec));
                 }
                 fn_responses.push(answer(name, 126, &output));
+            } else if cancel.load(Ordering::Relaxed) {
+                fn_responses.push(answer(name, 130, "[cancelled]"));
             } else if name == "bash" {
                 // The user read this whole command and said yes, so it does not need a second question
                 let mut seen = "";
                 if opts.confirm_bash {
-                    match confirm_bash_command(&label, cmd, theme) {
+                    match confirm_bash_command(&label, cmd, theme, &cancel) {
                         ConfirmChoice::Run => { seen = cmd; }
                         ConfirmChoice::ApproveAll => { opts.confirm_bash = false; seen = cmd; }
+                        ConfirmChoice::Skip if cancel.load(Ordering::Relaxed) => {
+                            fn_responses.push(answer(name, 130, "[cancelled]"));
+                            continue;
+                        }
                         ConfirmChoice::Skip => {
-                            fn_responses.push(json!({
-                                "functionResponse": {
-                                    "name": "bash",
-                                    "response": { "exit_code": 1, "output": "Command skipped by user confirmation." }
-                                }
-                            }));
+                            fn_responses.push(answer(name, 1, "Command skipped by user confirmation."));
                             continue;
                         }
                     }
@@ -1340,7 +1379,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                         return true;
                     }
                     stop_spinner(&run_spin, None);
-                    let choice = confirm_mcp_change(&change.server, &change.tool, &change.args, theme);
+                    let choice = confirm_mcp_change(&change.server, &change.tool, &change.args, theme, &cancel);
                     *run_spin.borrow_mut() = Some(Spinner::start(spin_text.clone(), theme, opts.json_mode));
                     if matches!(choice, ConfirmChoice::ApproveAll) {
                         allowed.insert(key);
@@ -1350,12 +1389,13 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 let door = || mcp_host.as_ref().map(|host| (host, &questions));
                 let (mut code, mut output) =
                     run_bash(cmd, &opts.workspace, timeout, &cancel, wrap, door().map(|(host, questions)| McpDoor { host, questions, ask: &mut ask }));
-                let blocked = if code != 0 && !wrap.is_empty() { detect_sandbox_credential_denial(cmd, code, &output) } else { None };
+                let failed = code != 0 && !cancel.load(Ordering::Relaxed);
+                let blocked = if failed && !wrap.is_empty() { detect_sandbox_credential_denial(cmd, code, &output) } else { None };
                 if let Some((path, reason)) = blocked {
                     let choice = if can_ask {
                         stop_spinner(&run_spin, None);
                         let question = format!("The sandbox blocked this ({reason}). Run it without the sandbox?");
-                        let choice = confirm_bash_command(&question, cmd, theme);
+                        let choice = confirm_bash_command(&question, cmd, theme, &cancel);
                         *run_spin.borrow_mut() = Some(Spinner::start(spin_text.clone(), theme, opts.json_mode));
                         choice
                     } else {
@@ -1373,7 +1413,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 }
                 // Smart post-edit diagnostics (0ms on read turns, 0 tokens when clean)
                 if let Some(ref before) = dirty_before {
-                    if code == 0 {
+                    if code == 0 && !cancel.load(Ordering::Relaxed) {
                         let own_wrap: &[String] = if opts.trust { &[] } else { &sandbox_wrap };
                         let after = tier3::snapshot_dirty_files(&opts.workspace, own_wrap);
                         if let Some(errs) = tier3::maybe_run_post_edit_diagnostics(&opts.workspace, before, &after, own_wrap) {
@@ -1432,12 +1472,15 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
             eprintln!("{pretty_hud}");
         }
         state.contents.push(json!({ "role": "user", "parts": fn_responses }));
+        if cancel.load(Ordering::Relaxed) {
+            return Outcome::Cancelled;
+        }
         save_state(state, opts);
 
         if let Some(cap) = opts.max_cost {
             if state.spent_usd >= cap {
                 if opts.json_mode {
-                    emit_done("cost_cap", state, turn);
+                    emit_json(done_event("cost_cap", state, turn));
                 } else {
                     eprintln!("  {} Stopped at cost cap (${:.4} >= ${:.2})", amber("!", ec), state.spent_usd, cap);
                 }
@@ -1447,7 +1490,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
     }
     save_state(state, opts);
     if opts.json_mode {
-        emit_done("max_turns", state, opts.max_turns);
+        emit_json(done_event("max_turns", state, opts.max_turns));
     } else {
         eprintln!("  {} Reached max turns ({})", amber("!", ec), opts.max_turns);
     }
@@ -1849,7 +1892,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
             continue;
         }
 
-        run_turn_loop(&line, &mut opts, &mut state, &theme);
+        run_turn(&line, &mut opts, &mut state, &theme);
         println!();
     }
 }
@@ -2120,7 +2163,7 @@ fn run_cli(args: Vec<String>) -> i32 {
         auto_check: saved_cfg.get("auto_check").and_then(|v| v.as_bool()).unwrap_or(true),
         files: Vec::new(),
         events_to_stderr: false,
-        cancel: Arc::new(AtomicBool::new(false)),
+        cancel: ctrl_c_flag(),
     };
 
     opts.exec_mode = args.first().is_some_and(|a| a == "exec");
@@ -2185,7 +2228,7 @@ fn run_cli(args: Vec<String>) -> i32 {
     }
 
     let mut state = resumed.as_ref().map(SessionState::from_record).unwrap_or_else(SessionState::fresh);
-    run_turn_loop(&prompt, &mut opts, &mut state, &theme).exit_code()
+    run_turn(&prompt, &mut opts, &mut state, &theme).exit_code()
 }
 
 #[cfg(test)]

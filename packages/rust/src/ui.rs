@@ -1175,23 +1175,27 @@ where
 }
 
 /// Interactive HTTP 429 countdown: waits `secs` seconds, or retries immediately on Enter, or cancels on Esc/Ctrl+C.
-pub fn wait_rate_limit_countdown(secs: u64, theme: &Theme) -> bool {
+pub fn wait_rate_limit_countdown(secs: u64, theme: &Theme, cancel: &AtomicBool) -> bool {
     let ec = stderr_color();
     let wait = secs.clamp(1, 300);
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         eprintln!("  {} Rate limited (HTTP 429) — retrying in {wait}s…", amber("!", ec));
-        thread::sleep(Duration::from_secs(wait));
-        return true;
-    }
-    if enable_raw_mode().is_err() {
-        thread::sleep(Duration::from_secs(wait));
-        return true;
     }
     let deadline = Instant::now() + Duration::from_secs(wait);
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() || enable_raw_mode().is_err() {
+        while Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(100));
+        }
+        return !cancel.load(Ordering::Relaxed);
+    }
     let mut should_retry = true;
     loop {
         let now = Instant::now();
         if now >= deadline {
+            break;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            should_retry = false;
             break;
         }
         let rem = (deadline - now).as_secs() + 1;
@@ -1263,19 +1267,20 @@ fn visible_text(s: &str) -> String {
 
 /// Confirmation prompt (`--confirm` / `/confirm`). Shows the whole command: anything left out
 /// would be approved without being seen.
-pub fn confirm_bash_command(summary: &str, command: &str, theme: &Theme) -> ConfirmChoice {
+pub fn confirm_bash_command(summary: &str, command: &str, theme: &Theme, cancel: &AtomicBool) -> ConfirmChoice {
     let title = if summary.is_empty() { "Approve command?" } else { summary };
-    confirm(title, "$", command, "approve rest of session", theme)
+    confirm(title, "$", command, "approve rest of session", theme, cancel)
 }
 
 /// Asks before an MCP tool changes something. Shows everything that would be sent.
-pub fn confirm_mcp_change(server: &str, tool: &str, args: &serde_json::Value, theme: &Theme) -> ConfirmChoice {
+pub fn confirm_mcp_change(server: &str, tool: &str, args: &serde_json::Value, theme: &Theme, cancel: &AtomicBool) -> ConfirmChoice {
     let title = format!("{tool} can change something in {server}. Run it?");
     let text = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
-    confirm(&title, " ", &text, &format!("always allow {} in this session", visible_text(tool)), theme)
+    confirm(&title, " ", &text, &format!("always allow {} in this session", visible_text(tool)), theme, cancel)
 }
 
-fn confirm(title: &str, mark: &str, text: &str, always: &str, theme: &Theme) -> ConfirmChoice {
+/// Ctrl+C means no, and sets `cancel` to stop the whole turn.
+fn confirm(title: &str, mark: &str, text: &str, always: &str, theme: &Theme, cancel: &AtomicBool) -> ConfirmChoice {
     let ec = stderr_color();
     if !io::stdin().is_terminal() {
         return ConfirmChoice::Skip;
@@ -1314,7 +1319,10 @@ fn confirm(title: &str, mark: &str, text: &str, always: &str, theme: &Theme) -> 
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => break ConfirmChoice::Run,
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => break ConfirmChoice::Skip,
                 KeyCode::Char('a') | KeyCode::Char('A') => break ConfirmChoice::ApproveAll,
-                KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => break ConfirmChoice::Skip,
+                KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
+                    cancel.store(true, Ordering::Relaxed);
+                    break ConfirmChoice::Skip;
+                }
                 _ => {}
             }
         }
