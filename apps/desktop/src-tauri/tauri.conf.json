@@ -41,7 +41,13 @@
     "macOS": {
       "hardenedRuntime": true,
       "entitlements": "entitlements.plist",
-      "minimumSystemVersion": "13.0"
+      "minimumSystemVersion": "13.0",
+      "dmg": {
+        "background": "dmg/background.tiff",
+        "windowSize": { "width": 660, "height": 452 },
+        "appPosition": { "x": 180, "y": 205 },
+        "applicationFolderPosition": { "x": 480, "y": 205 }
+      }
     }
   },
   "plugins": {

@@ -2458,8 +2458,14 @@ mod tests {
         fs::create_dir_all(data.join("bin")).unwrap();
         let (_, out, _) = exec_bash_host_approved("echo \"$PATH\"", &data, &data.join("logs"), &data, &HashMap::new(), 10);
         let bin = data.join("bin").to_string_lossy().to_string();
-        // Compare per line: the user's own profile may print warnings after it
-        assert!(out.lines().any(|l| l.ends_with(&bin)), "{out}");
+        // The user's own profile may print warnings, and may add folders of its own after ours
+        let path: Vec<&str> = out.lines().find(|l| l.contains(&bin)).unwrap_or_default().split(':').collect();
+        let position = |dir: &str| path.iter().position(|p| *p == dir);
+        let ours = position(&bin).unwrap_or_else(|| panic!("data dir is not on PATH: {out}"));
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+            assert!(position(dir).is_none_or(|real| real < ours), "{dir} must come before the data dir: {out}");
+        }
+        assert!(position("/usr/bin").is_some(), "{out}");
         let _ = fs::remove_dir_all(&data);
     }
 

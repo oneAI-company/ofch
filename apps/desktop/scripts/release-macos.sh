@@ -21,19 +21,25 @@ for v in APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID TAURI_SIGN
   [ -n "${!v:-}" ] || unset "$v"
 done
 
+# On CI, Tauri skips the Finder step that gives the installer window its artwork and layout
+export TAURI_BUNDLER_DMG_IGNORE_CI=true
+
+# Set explicitly, so an Intel Mac also builds the Apple Silicon app
+TARGET="${OFCH_MAC_TARGET:-aarch64-apple-darwin}"
+
 echo "==> 1/5 Building frontend + stripped LTO native macOS bundle..."
 if [ -n "$SIGNING_IDENTITY" ]; then
   echo "    Signing Identity: $SIGNING_IDENTITY"
-  APPLE_SIGNING_IDENTITY="$SIGNING_IDENTITY" pnpm tauri build --bundles app,dmg
+  APPLE_SIGNING_IDENTITY="$SIGNING_IDENTITY" pnpm tauri build --target "$TARGET" --bundles app,dmg
 else
   echo "    Warning: No Developer ID Application identity found; building unsigned bundle."
-  pnpm tauri build --bundles app
+  pnpm tauri build --target "$TARGET" --bundles app,dmg
 fi
 
 # The crate is a Cargo workspace member, so bundles land in the workspace target directory
 TARGET_DIR="$(cd src-tauri && cargo metadata --no-deps --format-version 1 | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).target_directory')"
 PRODUCT_NAME="$(node -p 'require("./src-tauri/tauri.conf.json").productName')"
-BUNDLE_DIR="$TARGET_DIR/release/bundle"
+BUNDLE_DIR="$TARGET_DIR/$TARGET/release/bundle"
 APP_PATH="$BUNDLE_DIR/macos/$PRODUCT_NAME.app"
 BIN_PATH="$APP_PATH/Contents/MacOS/oneai-harness"
 

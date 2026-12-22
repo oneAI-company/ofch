@@ -1,0 +1,25 @@
+<!doctype html>
+<!-- Source of background.tiff, the installer window. Render it with ../../scripts/render-dmg-background.sh -->
+<meta charset="utf-8" />
+<link href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,400&display=block" rel="stylesheet" />
+<style>
+  /* Finder draws the icons at 180,205 and 480,205 (128 px) with dark labels below, so the middle stays paper */
+  * { margin: 0; }
+  body { position: relative; width: 660px; height: 420px; overflow: hidden; background: #f6f6f2; color: #141917; }
+  img { position: absolute; }
+  .cool { width: 780px; left: -226px; top: -6px; }
+  .warm { width: 780px; left: 226px; top: -6px; }
+  svg { position: absolute; inset: 0; }
+  h1 { position: absolute; left: 28px; top: 24px; font: 400 27px/1.1 Newsreader, serif; letter-spacing: -0.02em; }
+</style>
+<img class="cool" src="../../public/art/10_fold_cool.webp" alt="" />
+<img class="warm" src="../../public/art/10_fold_warm.webp" alt="" />
+<svg viewBox="0 0 660 420" fill="none" stroke="#141917">
+  <line x1="262" y1="0" x2="398" y2="420" stroke-width="1.3" />
+  <line x1="328" y1="205" x2="212" y2="420" stroke-width="0.9" stroke-dasharray="5 5" opacity="0.55" />
+  <line x1="328" y1="205" x2="560" y2="0" stroke-width="0.9" stroke-dasharray="5 5" opacity="0.55" />
+  <path d="M302 122 A87 87 0 0 1 393 147" stroke="#154236" stroke-width="1.3" />
+  <path d="M266 205 H394 M384 195 L395 205 L384 215" stroke="#154236" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+  <circle cx="328.4" cy="205" r="6" fill="#154236" stroke="#f6f6f2" stroke-width="2" />
+</svg>
+<h1>Drag it over.<br />Stop burning tokens.</h1>

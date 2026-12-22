@@ -17,7 +17,9 @@ permissions:
 
 jobs:
   build-macos:
-    runs-on: macos-latest
+    # Intel on purpose: GitHub often has no free Apple Silicon Mac and then drops the job after 15 minutes.
+    # The app is still built for Apple Silicon.
+    runs-on: macos-26-intel
     timeout-minutes: 90
     permissions:
       contents: write
@@ -29,11 +31,11 @@ jobs:
         working-directory: apps/desktop
     steps:
       # Pinned to commits because this job handles the signing certificate
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 9
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+          version: 12.30.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -71,12 +73,20 @@ jobs:
             bash scripts/release-macos.sh
           fi
 
+      - name: Keep the unsigned test build for a look
+        if: env.SIGNED != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-dmg
+          path: target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          retention-days: 3
+
       - name: Add the app to the draft release
         if: env.SIGNED == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          BUNDLE=../../target/release/bundle
+          BUNDLE=../../target/aarch64-apple-darwin/release/bundle
           cp "$BUNDLE"/dmg/*.dmg "$RUNNER_TEMP/One-Fucking-Cheap-Harness-aarch64.dmg"
           gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/One-Fucking-Cheap-Harness-aarch64.dmg" \
             "$BUNDLE"/updater/*.app.tar.gz "$BUNDLE"/updater/desktop.json --clobber
