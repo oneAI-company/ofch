@@ -107,7 +107,7 @@ async function setup(t, steps) {
       let from = 0;
       for (const [text, typed] of keys) {
         await until(`"${text}" on the screen: ${out.stdout}`, () => out.stdout.includes(text, from));
-        from = out.stdout.length;
+        from = out.stdout.indexOf(text, from) + text.length;
         child.stdin.write(typed);
       }
       return { ...(await ended), screen: out.stdout };
