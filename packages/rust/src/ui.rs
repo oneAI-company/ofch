@@ -12,85 +12,152 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug)]
 pub struct Theme {
-    pub name: &'static str,
-    pub desc: &'static str,
-    pub accent: &'static str,
-    pub badge_bg: &'static str,
+    pub id: String,
+    pub name: String,
+    pub desc: String,
+    pub accent: String,
+    pub badge_bg: String,
     pub halftone: [(u8, u8, u8); 5],
-    pub light_fg: &'static str,
-    pub dark_fg: &'static str,
+    pub light_fg: String,
+    pub dark_fg: String,
 }
 
-pub const THEMES: &[Theme] = &[
+fn from_core_spec(spec: &ofch_core::themes::ThemeSpec) -> Theme {
+    let (r, g, b) = ofch_core::themes::hex_to_rgb(&spec.tokens.accent_pine);
+    let halftone = ofch_core::themes::build_halftone_ramp(&spec.tokens.accent_pine);
+    let (br, bg, bb) = halftone[4];
+    let (lr, lg, lb) = ofch_core::themes::mix_rgb((r, g, b), (255, 255, 255), 0.85);
+    let (dr, dg, db) = ofch_core::themes::mix_rgb((r, g, b), (12, 16, 18), 0.55);
+    let desc = if let Some(ref fname) = spec.source_file {
+        if spec.description.is_empty() {
+            format!("custom · themes/{fname}")
+        } else {
+            format!("{} · themes/{fname}", spec.description)
+        }
+    } else if spec.description.is_empty() {
+        format!("{} palette", spec.mode)
+    } else {
+        spec.description.clone()
+    };
     Theme {
-        name: "pine",
-        desc: "One AI signature emerald (default)",
-        accent: "38;2;27;107;78",
-        badge_bg: "48;2;27;77;62",
-        halftone: [
-            (215, 236, 227),
-            (167, 217, 198),
-            (92, 179, 146),
-            (41, 134, 99),
-            (20, 83, 61),
-        ],
-        light_fg: "38;2;225;250;240",
-        dark_fg: "38;2;20;70;52",
-    },
-    Theme {
-        name: "ice",
-        desc: "Glacier cyan halftone (butterfly)",
-        accent: "38;2;14;116;144",
-        badge_bg: "48;2;12;74;110",
-        halftone: [
-            (224, 242, 254),
-            (186, 230, 253),
-            (125, 211, 252),
-            (56, 189, 248),
-            (3, 105, 161),
-        ],
-        light_fg: "38;2;240;249;255",
-        dark_fg: "38;2;12;74;110",
-    },
-    Theme {
-        name: "amber",
-        desc: "Warm terracotta halftone (koi)",
-        accent: "38;2;180;83;9",
-        badge_bg: "48;2;124;45;18",
-        halftone: [
-            (255, 237, 213),
-            (254, 215, 170),
-            (253, 186, 116),
-            (251, 146, 60),
-            (194, 65, 12),
-        ],
-        light_fg: "38;2;255;247;237",
-        dark_fg: "38;2;124;45;18",
-    },
-    Theme {
-        name: "wine",
-        desc: "Dark peony rose halftone",
-        accent: "38;2;157;23;77",
-        badge_bg: "48;2;80;7;36",
-        halftone: [
-            (252, 231, 243),
-            (251, 207, 232),
-            (249, 168, 212),
-            (244, 114, 182),
-            (157, 23, 77),
-        ],
-        light_fg: "38;2;253;242;248",
-        dark_fg: "38;2;131;24;67",
-    },
-];
+        id: spec.id.clone(),
+        name: spec.name.clone(),
+        desc,
+        accent: format!("38;2;{r};{g};{b}"),
+        badge_bg: format!("48;2;{br};{bg};{bb}"),
+        halftone,
+        light_fg: format!("38;2;{lr};{lg};{lb}"),
+        dark_fg: format!("38;2;{dr};{dg};{db}"),
+    }
+}
 
-pub fn find_theme(name: &str) -> &'static Theme {
-    THEMES
+fn legacy_cli_themes() -> Vec<Theme> {
+    vec![
+        Theme {
+            id: "ice".into(),
+            name: "Ice".into(),
+            desc: "Glacier cyan halftone (CLI classic)".into(),
+            accent: "38;2;14;116;144".into(),
+            badge_bg: "48;2;12;74;110".into(),
+            halftone: [
+                (224, 242, 254),
+                (186, 230, 253),
+                (125, 211, 252),
+                (56, 189, 248),
+                (3, 105, 161),
+            ],
+            light_fg: "38;2;240;249;255".into(),
+            dark_fg: "38;2;12;74;110".into(),
+        },
+        Theme {
+            id: "amber".into(),
+            name: "Amber".into(),
+            desc: "Warm terracotta halftone (CLI classic)".into(),
+            accent: "38;2;180;83;9".into(),
+            badge_bg: "48;2;124;45;18".into(),
+            halftone: [
+                (255, 237, 213),
+                (254, 215, 170),
+                (253, 186, 116),
+                (251, 146, 60),
+                (194, 65, 12),
+            ],
+            light_fg: "38;2;255;247;237".into(),
+            dark_fg: "38;2;124;45;18".into(),
+        },
+        Theme {
+            id: "wine".into(),
+            name: "Wine".into(),
+            desc: "Dark peony rose halftone (CLI classic)".into(),
+            accent: "38;2;157;23;77".into(),
+            badge_bg: "48;2;80;7;36".into(),
+            halftone: [
+                (252, 231, 243),
+                (251, 207, 232),
+                (249, 168, 212),
+                (244, 114, 182),
+                (157, 23, 77),
+            ],
+            light_fg: "38;2;253;242;248".into(),
+            dark_fg: "38;2;131;24;67".into(),
+        },
+    ]
+}
+
+/// Load all themes: OFCH Signature + Famous & Curated + drop-in `~/.one-ai-company-ofch/themes/*.json` + legacy CLI themes.
+pub fn all_themes() -> Vec<Theme> {
+    let mut out: Vec<Theme> = ofch_core::themes::builtin_themes()
         .iter()
-        .find(|t| t.name.eq_ignore_ascii_case(name))
-        .unwrap_or(&THEMES[0])
+        .map(from_core_spec)
+        .collect();
+
+    // Load drop-in custom themes from ~/.one-ai-company-ofch/themes/*.json (and any inline settings.json custom_themes)
+    let inline = std::fs::read_to_string(ofch_core::themes::shared_settings_path())
+        .ok()
+        .and_then(|r| serde_json::from_str::<serde_json::Value>(&r).ok())
+        .and_then(|v| v.get("custom_themes").cloned());
+    for spec in ofch_core::themes::load_merged_custom_themes(
+        &ofch_core::themes::default_themes_dir(),
+        inline.as_ref(),
+    ) {
+        out.push(from_core_spec(&spec));
+    }
+
+    out.extend(legacy_cli_themes());
+    out
+}
+
+pub fn find_theme(query: &str) -> Theme {
+    let q = query.trim();
+    let themes = all_themes();
+    // Legacy alias: "pine" maps cleanly to OFCH Dark ("dark")
+    if q.eq_ignore_ascii_case("pine") {
+        if let Some(t) = themes.iter().find(|t| t.id == "dark") {
+            return t.clone();
+        }
+    }
+    themes
+        .iter()
+        .find(|t| t.id.eq_ignore_ascii_case(q) || t.name.eq_ignore_ascii_case(q))
+        .cloned()
+        .unwrap_or_else(|| {
+            themes
+                .into_iter()
+                .find(|t| t.id == "dark")
+                .unwrap_or_else(|| from_core_spec(&ofch_core::themes::builtin_themes()[1]))
+        })
+}
+
+pub fn has_theme(query: &str) -> bool {
+    let q = query.trim();
+    if q.eq_ignore_ascii_case("pine") {
+        return true;
+    }
+    all_themes()
+        .iter()
+        .any(|t| t.id.eq_ignore_ascii_case(q) || t.name.eq_ignore_ascii_case(q))
 }
 
 pub fn stdout_color() -> bool {
@@ -125,7 +192,7 @@ pub fn green(t: &str, c: bool) -> String { style("32", t, c) }
 pub fn amber(t: &str, c: bool) -> String { style("33", t, c) }
 pub fn red(t: &str, c: bool) -> String { style("31", t, c) }
 pub fn cyan(t: &str, c: bool) -> String { style("36", t, c) }
-pub fn accent(t: &str, theme: &Theme, c: bool) -> String { style(theme.accent, t, c) }
+pub fn accent(t: &str, theme: &Theme, c: bool) -> String { style(&theme.accent, t, c) }
 
 pub fn badge1(theme: &Theme, c: bool) -> String {
     if c {
@@ -160,7 +227,7 @@ pub fn halftone_cell(level: usize, digit: usize, theme: &Theme, enabled: bool) -
     }
     let bucket = ((level + 1) / 2).clamp(1, 5);
     let (r, g, b) = theme.halftone[bucket - 1];
-    let fg = if bucket >= 4 { theme.light_fg } else { theme.dark_fg };
+    let fg = if bucket >= 4 { &theme.light_fg } else { &theme.dark_fg };
     format!("\x1b[48;2;{r};{g};{b}m\x1b[{fg}m{digit} \x1b[0m")
 }
 
@@ -292,7 +359,7 @@ pub struct Spinner {
 }
 
 impl Spinner {
-    pub fn start(text: String, theme: &'static Theme, silent: bool) -> Self {
+    pub fn start(text: String, theme: &Theme, silent: bool) -> Self {
         let tty = !silent && stderr_color();
         let stop_flag = Arc::new(AtomicBool::new(false));
         if !tty {
@@ -300,6 +367,7 @@ impl Spinner {
         }
         let flag = Arc::clone(&stop_flag);
         let msg = Arc::new(Mutex::new(text));
+        let theme_owned = theme.clone();
         let handle = thread::spawn(move || {
             let started = Instant::now();
             let mut tick = 0usize;
@@ -311,7 +379,7 @@ impl Spinner {
                     let wave = ((tick as f64 - i as f64) * 0.65).sin();
                     let lvl = ((wave + 1.0) * 4.2 + 1.0).round().clamp(1.0, 9.0) as usize;
                     let digit = (lvl + tick + i * 3) % 10;
-                    bar.push_str(&halftone_cell(lvl, digit, theme, true));
+                    bar.push_str(&halftone_cell(lvl, digit, &theme_owned, true));
                 }
                 tick = tick.wrapping_add(1);
                 let cur = msg.lock().map(|g| g.clone()).unwrap_or_default();
@@ -1251,7 +1319,8 @@ mod tests {
 
     #[test]
     fn test_links_with_accents_keep_the_text_after_them() {
-        let out = strip_ansi(&style_inline("Siehe [Übergrößen für Räume](https://example.com/ä) jetzt gleich", &THEMES[0]));
+        let t = find_theme("pine");
+        let out = strip_ansi(&style_inline("Siehe [Übergrößen für Räume](https://example.com/ä) jetzt gleich", &t));
         assert_eq!(out, "Siehe Übergrößen für Räume jetzt gleich");
     }
 

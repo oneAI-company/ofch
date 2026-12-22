@@ -444,6 +444,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/search", get(h_search_sessions))
         .route("/api/models", get(h_models))
         .route("/api/settings", get(h_get_settings).patch(h_patch_settings))
+        .route("/api/themes/reload", post(h_reload_themes))
         .route("/api/projects", get(h_list_projects).post(h_add_project))
         .route("/api/projects/:project_id", delete(h_delete_project))
         .route(
@@ -572,6 +573,12 @@ async fn h_patch_settings(State(state): State<Arc<AppState>>, Json(patch): Json<
         state.remote.notify_change();
     }
     Json(Value::Object(updated))
+}
+
+async fn h_reload_themes(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let fresh = state.store.get_settings(true);
+    state.broadcast(json!({ "type": "settings_changed" }));
+    Json(Value::Object(fresh))
 }
 
 fn enrich_project_json(mut p: Value) -> Value {

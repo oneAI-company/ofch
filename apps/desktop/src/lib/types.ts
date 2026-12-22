@@ -9,6 +9,34 @@ export interface ModelSpec {
 
 export type SavingsBaseline = "both" | "claude_code" | "antigravity";
 
+export type ThemeMode = "light" | "dark";
+export type UiFontId = "jakarta" | "inter" | "system" | "editorial";
+export type MonoFontId = "ibm-plex" | "jetbrains" | "fira-code" | "geist-mono" | "system-mono";
+export type UiDensity = "compact" | "default" | "comfortable";
+
+export interface ThemeTokens {
+  bg_page: string;
+  bg_paper: string;
+  bg_white: string;
+  ink_primary: string;
+  ink_secondary: string;
+  ink_muted: string;
+  border_primary: string;
+  accent_pine: string;
+  accent_error: string;
+}
+
+export interface CustomTheme {
+  id: string;
+  name: string;
+  mode: ThemeMode;
+  description?: string;
+  builtin?: boolean;
+  signature?: boolean;
+  source_file?: string;
+  tokens: ThemeTokens;
+}
+
 export interface DeskSettings {
   vertex_project: string;
   vertex_location: string;
@@ -31,7 +59,12 @@ export interface DeskSettings {
   trust_mode?: boolean;
   show_cost_savings?: boolean;
   savings_baseline?: SavingsBaseline;
-  theme: "light" | "dark";
+  theme: string;
+  custom_themes?: CustomTheme[];
+  themes_dir?: string;
+  font_sans?: UiFontId;
+  font_mono?: MonoFontId;
+  ui_density?: UiDensity;
   telemetry: boolean;
   cloud_url?: string;
   cloud_token_set?: boolean;

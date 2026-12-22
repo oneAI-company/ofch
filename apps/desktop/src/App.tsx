@@ -40,14 +40,22 @@ import { OnboardingScreen } from "./components/OnboardingScreen";
 import { PromoteAutopilotModal } from "./components/PromoteAutopilotModal";
 import { computeOnboardingState } from "./lib/onboarding";
 import { RemoteModal } from "./components/RemoteModal";
-import { SettingsModal } from "./components/SettingsModal";
+import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import { Sidebar } from "./components/Sidebar";
 import { StepChecklist } from "./components/StepChecklist";
 import { Stream } from "./components/Stream";
+import { ThemePopover } from "./components/ThemePopover";
 import { ThreadFoldersBar } from "./components/ThreadFoldersBar";
 import { TurnPicker } from "./components/TurnPicker";
 import { VoiceCopilotPane } from "./components/VoiceCopilotPane";
 import { useVoiceCopilot, type VoiceConfig, type VoiceToolInvocation } from "./hooks/useVoiceCopilot";
+import {
+  DENSITY_OPTIONS,
+  applyThemeToDocument,
+  applyTypographyAndDensity,
+  getAllThemes,
+  resolveActiveTheme,
+} from "./lib/themes";
 import { formatAgentCompletionReport } from "./lib/voiceTools";
 
 interface VoiceRequest {
@@ -97,6 +105,13 @@ export default function App() {
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [skillsOpen, setSkillsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
+  const lastLightThemeRef = useRef("light");
+  const lastDarkThemeRef = useRef("dark");
+  const openSettings = useCallback((tab: SettingsTab = "general") => {
+    setSettingsTab(tab);
+    setSettingsOpen(true);
+  }, []);
   const [cmdkOpen, setCmdkOpen] = useState(false);
   const [addFolderOpen, setAddFolderOpen] = useState(false);
   const [folderPathInput, setFolderPathInput] = useState("");
@@ -306,7 +321,12 @@ export default function App() {
       setDailyCap(h.daily_cost_cap_usd);
       setModels(m);
       setSettings(s);
-      document.documentElement.setAttribute("data-theme", s.theme || "light");
+      applyThemeToDocument(resolveActiveTheme(s.theme, s.custom_themes));
+      applyTypographyAndDensity({
+        fontSans: s.font_sans,
+        fontMono: s.font_mono,
+        density: s.ui_density,
+      });
       void refreshCloud();
       api.remoteStatus().then(setRemoteStatus).catch(() => {});
       api
@@ -965,13 +985,44 @@ export default function App() {
     }
   }
 
-  async function toggleTheme() {
-    const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
-    document.documentElement.setAttribute("data-theme", next);
+  useEffect(() => {
+    if (!settings) return;
+    const resolved = resolveActiveTheme(settings.theme, settings.custom_themes);
+    if (resolved.mode === "dark") {
+      lastDarkThemeRef.current = resolved.id;
+    } else {
+      lastLightThemeRef.current = resolved.id;
+    }
+    applyThemeToDocument(resolved);
+    applyTypographyAndDensity({
+      fontSans: settings.font_sans,
+      fontMono: settings.font_mono,
+      density: settings.ui_density,
+    });
+  }, [
+    settings?.theme,
+    settings?.custom_themes,
+    settings?.font_sans,
+    settings?.font_mono,
+    settings?.ui_density,
+  ]);
+
+  async function selectTheme(themeId: string) {
+    const resolved = resolveActiveTheme(themeId, settings?.custom_themes);
+    applyThemeToDocument(resolved);
     if (settings) {
-      const updated = await api.patchSettings({ theme: next });
+      const updated = await api.patchSettings({ theme: resolved.id });
       setSettings(updated);
     }
+  }
+
+  async function toggleTheme() {
+    const cur = resolveActiveTheme(settings?.theme, settings?.custom_themes);
+    const nextId =
+      cur.mode === "dark"
+        ? resolveActiveTheme(lastLightThemeRef.current, settings?.custom_themes).id
+        : resolveActiveTheme(lastDarkThemeRef.current, settings?.custom_themes).id;
+    await selectTheme(nextId);
   }
 
   const pendingJumpRef = useRef<{ threadId: string; historyIndex: number; turn: number | null } | null>(null);
@@ -1054,7 +1105,16 @@ export default function App() {
       subtitle: "Configure Vertex AI, Gemini, Anthropic, OpenAI, AWS Bedrock & daily caps",
       keywords: "providers keys bedrock vertex anthropic openai budget cap",
       hint: "⌘,",
-      run: () => setSettingsOpen(true),
+      run: () => openSettings("general"),
+    },
+    {
+      id: "theme-studio",
+      category: "settings",
+      title: "Appearance & Custom Themes Studio",
+      subtitle: "Browse presets, craft a custom palette, or import/export theme JSON",
+      keywords: "theme custom color palette appearance dark light editor json",
+      hint: "Themes",
+      run: () => openSettings("themes"),
     },
     {
       id: "trust-mode",
@@ -1096,11 +1156,46 @@ export default function App() {
     {
       id: "theme",
       category: "settings",
-      title: "Toggle Alabaster / Deep Pine Theme",
-      subtitle: "Switch between light editorial paper and dark deep pine",
-      keywords: "dark light mode appearance color",
+      title: "Toggle Light / Dark Mode",
+      subtitle: "Quick-flip between your active light and dark themes",
+      keywords: "dark light mode appearance color flip",
       hint: "Theme",
       run: toggleTheme,
+    },
+    ...getAllThemes(settings?.custom_themes).map((t) => ({
+      id: `theme-pick-${t.id}`,
+      category: "settings" as const,
+      title: `Theme: ${t.name}`,
+      subtitle: `${t.builtin ? "Preset" : "Custom"} · ${t.mode}${t.description ? ` · ${t.description}` : ""}`,
+      keywords: `theme color palette appearance ${t.name} ${t.mode} ${t.builtin ? "preset" : "custom"}`,
+      hint: resolveActiveTheme(settings?.theme, settings?.custom_themes).id === t.id ? "Active" : t.mode,
+      run: () => void selectTheme(t.id),
+    })),
+    ...DENSITY_OPTIONS.map((d) => ({
+      id: `density-${d.id}`,
+      category: "settings" as const,
+      title: `UI Density: ${d.label}`,
+      subtitle: d.meta,
+      keywords: `density spacing compact comfortable font size typography ${d.label}`,
+      hint: (settings?.ui_density || "default") === d.id ? "Active" : "Density",
+      run: async () => {
+        const updated = await api.patchSettings({ ui_density: d.id });
+        setSettings(updated);
+        notify(`UI density set to ${d.label}`);
+      },
+    })),
+    {
+      id: "reload-themes-folder",
+      category: "settings",
+      title: "Reload Dotfiles Themes Folder",
+      subtitle: "Re-scan ~/.one-ai-company-ofch/themes/*.json for newly added themes",
+      keywords: "theme reload dotfiles folder json custom",
+      hint: "Themes",
+      run: async () => {
+        const fresh = await api.reloadThemes();
+        setSettings(fresh);
+        notify(`Loaded ${fresh.custom_themes?.length || 0} custom themes from folder`);
+      },
     },
     { id: "zoom-in", category: "settings", title: "Zoom In UI", keywords: "font size scale bigger", hint: "⌘+", run: () => void applyZoom(zoomRef.current + 0.1) },
     { id: "zoom-out", category: "settings", title: "Zoom Out UI", keywords: "font size scale smaller", hint: "⌘-", run: () => void applyZoom(zoomRef.current - 0.1) },
@@ -1804,12 +1899,16 @@ export default function App() {
             <PanelRight size={16} />
             <span className="kbd">⌘D</span>
           </button>
-          <button type="button" className="tb-btn" onClick={() => setSettingsOpen(true)} title="Settings (⌘,)">
+          <button type="button" className="tb-btn" onClick={() => openSettings("general")} title="Settings (⌘,)">
             <Settings size={16} />
           </button>
-          <button type="button" className="tb-btn" onClick={toggleTheme} title="Toggle Theme">
-            <span style={{ fontSize: 16 }}>◐</span>
-          </button>
+          <ThemePopover
+            activeThemeId={settings?.theme || "light"}
+            customThemes={settings?.custom_themes || []}
+            onSelectTheme={(id) => void selectTheme(id)}
+            onQuickFlipMode={() => void toggleTheme()}
+            onOpenThemeStudio={() => openSettings("themes")}
+          />
         </div>
       </header>
 
@@ -3003,13 +3102,29 @@ export default function App() {
           settings={settings}
           models={models}
           cloudStatus={cloudStatus}
+          initialTab={settingsTab}
           onSave={async (patch) => {
             const updated = await api.patchSettings(patch);
             setSettings(updated);
-            document.documentElement.setAttribute("data-theme", updated.theme || "light");
+            applyThemeToDocument(resolveActiveTheme(updated.theme, updated.custom_themes));
             await refreshCloud();
             notify("Settings saved locally");
           }}
+          onThemePatch={async (patch) => {
+            const updated = await api.patchSettings(patch);
+            setSettings(updated);
+            applyThemeToDocument(resolveActiveTheme(updated.theme, updated.custom_themes));
+            applyTypographyAndDensity({
+              fontSans: updated.font_sans,
+              fontMono: updated.font_mono,
+              density: updated.ui_density,
+            });
+          }}
+          onReloadThemes={async () => {
+            const fresh = await api.reloadThemes();
+            setSettings(fresh);
+          }}
+          onNotify={notify}
           onOpenCloudLogin={openSignInScreen}
           onCloudSignOut={async () => {
             await api.cloudSignOut();

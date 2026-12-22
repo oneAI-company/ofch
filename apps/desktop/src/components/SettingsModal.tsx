@@ -1,13 +1,21 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { Palette, Sliders } from "lucide-react";
 import { openExternalUrl } from "../lib/api";
 import type { CloudStatus, DeskSettings, ModelSpec } from "../lib/types";
 import { FlatSelect } from "./FlatSelect";
+import { ThemeStudio } from "./ThemeStudio";
+
+export type SettingsTab = "general" | "themes";
 
 interface SettingsModalProps {
   settings: DeskSettings;
   models: ModelSpec[];
   cloudStatus: CloudStatus | null;
+  initialTab?: SettingsTab;
   onSave: (patch: Partial<DeskSettings>) => Promise<void>;
+  onThemePatch: (patch: Partial<DeskSettings>) => Promise<void>;
+  onReloadThemes: () => Promise<void>;
+  onNotify: (msg: string) => void;
   onOpenCloudLogin: () => void;
   onCloudSignOut: () => Promise<void>;
   onSyncCloudSkills: () => Promise<void>;
@@ -18,14 +26,38 @@ export function SettingsModal({
   settings,
   models,
   cloudStatus,
+  initialTab = "general",
   onSave,
+  onThemePatch,
+  onReloadThemes,
+  onNotify,
   onOpenCloudLogin,
   onCloudSignOut,
   onSyncCloudSkills,
   onClose,
 }: SettingsModalProps) {
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [form, setForm] = useState<DeskSettings>({ ...settings });
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setForm((prev) => ({
+      ...prev,
+      theme: settings.theme,
+      custom_themes: settings.custom_themes,
+      themes_dir: settings.themes_dir,
+      font_sans: settings.font_sans,
+      font_mono: settings.font_mono,
+      ui_density: settings.ui_density,
+    }));
+  }, [
+    settings.theme,
+    settings.custom_themes,
+    settings.themes_dir,
+    settings.font_sans,
+    settings.font_mono,
+    settings.ui_density,
+  ]);
 
   async function handleSave() {
     setSaving(true);
@@ -45,7 +77,7 @@ export function SettingsModal({
           <div className="settings-page-header">
             <div>
               <div style={{ fontFamily: "var(--font-mono)", fontSize: 12.5, color: "var(--accent-pine)", fontWeight: 600, letterSpacing: "0.05em" }}>
-                DIRECT API PROVIDERS &amp; BUDGETS
+                {tab === "themes" ? "APPEARANCE & CUSTOM PALETTES" : "DIRECT API PROVIDERS & BUDGETS"}
               </div>
               <h1 style={{ margin: "6px 0 0", fontFamily: "var(--font-serif)", fontWeight: 400, fontSize: 34, lineHeight: 1.15 }}>
                 Settings
@@ -55,11 +87,51 @@ export function SettingsModal({
               <button type="button" className="ghost-btn" style={{ whiteSpace: "nowrap" }} onClick={onClose}>
                 ← Back
               </button>
-              <button type="button" className="send-btn" style={{ whiteSpace: "nowrap" }} disabled={saving} onClick={handleSave}>
-                {saving ? "Saving…" : "Save settings"}
-              </button>
+              {tab === "general" && (
+                <button type="button" className="send-btn" style={{ whiteSpace: "nowrap" }} disabled={saving} onClick={handleSave}>
+                  {saving ? "Saving…" : "Save settings"}
+                </button>
+              )}
             </div>
           </div>
+
+          <div className="settings-tabs" role="tablist" aria-label="Settings sections">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "general"}
+              className={`settings-tab ${tab === "general" ? "is-active" : ""}`}
+              onClick={() => setTab("general")}
+            >
+              <Sliders size={14} />
+              Providers &amp; General
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "themes"}
+              className={`settings-tab ${tab === "themes" ? "is-active" : ""}`}
+              onClick={() => setTab("themes")}
+            >
+              <Palette size={14} />
+              Appearance &amp; Themes
+            </button>
+          </div>
+
+          {tab === "themes" ? (
+            <ThemeStudio
+              activeThemeId={settings.theme || "light"}
+              customThemes={settings.custom_themes || []}
+              themesDir={settings.themes_dir}
+              fontSans={settings.font_sans || "jakarta"}
+              fontMono={settings.font_mono || "ibm-plex"}
+              uiDensity={settings.ui_density || "default"}
+              onCommit={onThemePatch}
+              onReloadFolder={onReloadThemes}
+              onNotify={onNotify}
+            />
+          ) : (
+            <>
 
           {/* One AI Company Cloud (SSO & Zero-Secret Teams Mode) */}
           <div
@@ -306,6 +378,8 @@ export function SettingsModal({
             {saving ? "Saving…" : "Save settings"}
           </button>
         </div>
+            </>
+          )}
         </div>
       </div>
     </div>

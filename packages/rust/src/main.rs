@@ -28,10 +28,10 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ui::{
-    accent, amber, badge1, bold, confirm_bash_command, cyan, dim, draw_box, find_theme, hyperlink,
-    read_interactive_prompt, read_line_masked, red, render_halftone_emblem, render_markdown,
-    select_menu, stderr_color, stdout_color, term_cols, truncate_visible,
-    wait_rate_limit_countdown, ConfirmChoice, MenuItem, Spinner, Suggestion, Theme, THEMES,
+    accent, all_themes, amber, badge1, bold, confirm_bash_command, cyan, dim, draw_box, find_theme,
+    has_theme, hyperlink, read_interactive_prompt, read_line_masked, red, render_halftone_emblem,
+    render_markdown, select_menu, stderr_color, stdout_color, term_cols, truncate_visible,
+    wait_rate_limit_countdown, ConfirmChoice, MenuItem, Spinner, Suggestion, Theme,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -432,7 +432,7 @@ fn cmd_keys(theme: &Theme) {
     }
 }
 
-fn cmd_login(no_browser: bool, theme: &'static Theme) {
+fn cmd_login(no_browser: bool, theme: &Theme) {
     let base = api_base_url();
     let c = stdout_color();
     let ec = stderr_color();
@@ -863,7 +863,7 @@ fn build_user_parts(prompt: &str, files: &[PathBuf]) -> Vec<Value> {
     parts
 }
 
-fn run_turn_loop(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &'static Theme) -> bool {
+fn run_turn_loop(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &Theme) -> bool {
     let depth = state.checkpoints.len();
     let ok = run_turn_loop_inner(prompt, opts, state, theme);
     // Record what the turn left behind, so `/undo` can tell agent edits from later user edits
@@ -875,7 +875,7 @@ fn run_turn_loop(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, the
     ok
 }
 
-fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &'static Theme) -> bool {
+fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &Theme) -> bool {
     let events_to_stderr = opts.events_to_stderr;
     let emit_json = |v: Value| {
         if events_to_stderr {
@@ -1282,7 +1282,7 @@ fn print_welcome_banner(sess: Option<&Value>, opts: &RunOpts, theme: &Theme, res
     println!();
 }
 
-fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: &'static Theme) {
+fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) {
     let c = stdout_color();
     let mut sess = load_session();
     let mut allowed_models = fetch_allowed_models(sess.as_ref(), false).unwrap_or_else(fallback_models);
@@ -1295,7 +1295,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: &'stati
         }
     }
     let resumed_meta = resumed.as_ref().map(|r| (r.get("title").and_then(|v| v.as_str()).unwrap_or(""), r.get("spent_usd").and_then(|v| v.as_f64()).unwrap_or(0.0)));
-    print_welcome_banner(sess.as_ref(), &opts, theme, resumed_meta);
+    print_welcome_banner(sess.as_ref(), &opts, &theme, resumed_meta);
 
     let mut state = resumed.as_ref().map(SessionState::from_record).unwrap_or_else(SessionState::fresh);
     let mut history: Vec<String> = Vec::new();
@@ -1368,10 +1368,15 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: &'stati
             }
             if let Some(q) = input.strip_prefix("/theme ") {
                 let ql = q.to_lowercase();
-                return THEMES
-                    .iter()
-                    .filter(|t| t.name.starts_with(&ql))
-                    .map(|t| Suggestion { label: t.name.into(), desc: t.desc.into(), insert: format!("/theme {}", t.name), submit_on_enter: true })
+                return all_themes()
+                    .into_iter()
+                    .filter(|t| t.id.to_lowercase().contains(&ql) || t.name.to_lowercase().contains(&ql))
+                    .map(|t| Suggestion {
+                        label: t.id.clone(),
+                        desc: format!("{} — {}", t.name, t.desc),
+                        insert: format!("/theme {}", t.id),
+                        submit_on_enter: true,
+                    })
                     .collect();
             }
             let ql = input.to_lowercase();
@@ -1387,7 +1392,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: &'stati
                 .collect()
         };
 
-        let Some(raw_line) = read_interactive_prompt(get_suggs, &history, &status_line, theme) else {
+        let Some(raw_line) = read_interactive_prompt(get_suggs, &history, &status_line, &theme) else {
             println!();
             return;
         };
@@ -1404,13 +1409,13 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: &'stati
                 println!("{}", dim("  Session context cleared.\n", c));
                 continue;
             }
-            "/keys" => { cmd_keys(theme); continue; }
-            "/account" => { print_account(theme); continue; }
-            "/savings" => { print_savings(state.spent_usd, sess.as_ref().and_then(|s| s.get("org")), theme); continue; }
+            "/keys" => { cmd_keys(&theme); continue; }
+            "/account" => { print_account(&theme); continue; }
+            "/savings" => { print_savings(state.spent_usd, sess.as_ref().and_then(|s| s.get("org")), &theme); continue; }
             "/undo" => {
                 if let Some(label) = state.checkpoints.last().map(|cp| cp.label.clone()) {
                     let git_note = state.rewind_to(state.checkpoints.len() - 1, &opts.workspace);
-                    println!("{} Rewound context before \"{label}\"{git_note}.\n", accent("✓", theme, c));
+                    println!("{} Rewound context before \"{label}\"{git_note}.\n", accent("✓", &theme, c));
                 } else {
                     println!("{}", dim("  Nothing to undo in this session yet.\n", c));
                 }
@@ -1432,12 +1437,12 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: &'stati
                         meta: if cp.git_after.is_some() { "chat + git files".into() } else { "chat only".into() },
                     })
                     .collect();
-                if let Some(pick) = select_menu("Rewind to checkpoint", &items, None, theme) {
+                if let Some(pick) = select_menu("Rewind to checkpoint", &items, None, &theme) {
                     if let Ok(idx) = pick.parse::<usize>() {
                         if idx < state.checkpoints.len() {
                             let label = state.checkpoints[idx].label.clone();
                             let git_note = state.rewind_to(idx, &opts.workspace);
-                            println!("{} Rewound to checkpoint #{} (\"{label}\"){git_note}.\n", accent("✓", theme, c), idx + 1);
+                            println!("{} Rewound to checkpoint #{} (\"{label}\"){git_note}.\n", accent("✓", &theme, c), idx + 1);
                         }
                     }
                 }
@@ -1446,37 +1451,37 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: &'stati
             "/notify" => {
                 opts.notify = !opts.notify;
                 save_config_key("notify", Value::Bool(opts.notify));
-                println!("{} Completion sound/bell {}.\n", accent("✓", theme, c), if opts.notify { bold("enabled", c) } else { dim("disabled", c) });
+                println!("{} Completion sound/bell {}.\n", accent("✓", &theme, c), if opts.notify { bold("enabled", c) } else { dim("disabled", c) });
                 continue;
             }
             "/confirm" => {
                 opts.confirm_bash = !opts.confirm_bash;
-                println!("{} Bash command confirmation {}.\n", accent("✓", theme, c), if opts.confirm_bash { bold("enabled", c) } else { dim("disabled", c) });
+                println!("{} Bash command confirmation {}.\n", accent("✓", &theme, c), if opts.confirm_bash { bold("enabled", c) } else { dim("disabled", c) });
                 continue;
             }
             "/timestamps" => {
                 opts.show_timestamps = !opts.show_timestamps;
                 save_config_key("timestamps", Value::Bool(opts.show_timestamps));
-                println!("{} Turn timestamps {}.\n", accent("✓", theme, c), if opts.show_timestamps { bold("enabled", c) } else { dim("disabled", c) });
+                println!("{} Turn timestamps {}.\n", accent("✓", &theme, c), if opts.show_timestamps { bold("enabled", c) } else { dim("disabled", c) });
                 continue;
             }
             "/diff" => { print_git_diff(&opts.workspace, c); continue; }
-            "/check" => { tier3::print_diagnostics(&opts.workspace, theme); continue; }
+            "/check" => { tier3::print_diagnostics(&opts.workspace, &theme); continue; }
             "/autocheck" => {
                 opts.auto_check = !opts.auto_check;
                 save_config_key("auto_check", Value::Bool(opts.auto_check));
-                println!("{} Auto-diagnostics after edits {} {}\n", accent("✓", theme, c), if opts.auto_check { bold("enabled", c) } else { dim("disabled", c) }, dim("(0 tokens when clean)", c));
+                println!("{} Auto-diagnostics after edits {} {}\n", accent("✓", &theme, c), if opts.auto_check { bold("enabled", c) } else { dim("disabled", c) }, dim("(0 tokens when clean)", c));
                 continue;
             }
-            "/mcp" => { tier3::cmd_mcp(&[], theme); continue; }
-            "/doctor" => { cmd_doctor(theme); continue; }
+            "/mcp" => { tier3::cmd_mcp(&[], &theme); continue; }
+            "/doctor" => { cmd_doctor(&theme); continue; }
             "/status" => {
-                print_status(theme);
-                println!("  {} {} {}\n", dim("Model:", c), bold(&opts.model, c), dim(&format!("(effort: {} · theme: {})", opts.effort, theme.name), c));
+                print_status(&theme);
+                println!("  {} {} {}\n", dim("Model:", c), bold(&opts.model, c), dim(&format!("(effort: {} · theme: {} [{}])", opts.effort, theme.name, theme.id), c));
                 continue;
             }
             "/login" => {
-                cmd_login(opts.no_browser, theme);
+                cmd_login(opts.no_browser, &theme);
                 sess = load_session();
                 allowed_models = fetch_allowed_models(sess.as_ref(), false).unwrap_or_else(fallback_models);
                 println!();
@@ -1484,7 +1489,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: &'stati
             }
             "/logout" => {
                 if clear_session() {
-                    println!("{} Logged out.\n", accent("✓", theme, c));
+                    println!("{} Logged out.\n", accent("✓", &theme, c));
                 } else {
                     println!("{}", dim("  No active session.\n", c));
                 }
@@ -1513,22 +1518,31 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: &'stati
                         }
                     })
                     .collect();
-                if let Some(pid) = select_menu("Resume session", &items, Some(&state.id), theme) {
+                if let Some(pid) = select_menu("Resume session", &items, Some(&state.id), &theme) {
                     if let Some(rec) = saved.iter().find(|r| r["id"].as_str() == Some(&pid)) {
                         state = SessionState::from_record(rec);
                         if let Some(m) = rec["model"].as_str() { if !m.is_empty() { opts.model = m.into(); } }
                         if let Some(e) = rec["effort"].as_str() { if !e.is_empty() { opts.effort = e.into(); } }
-                        println!("{} Resumed {} {}\n", accent("✓", theme, c), bold(&state.title, c), dim(&format!("(${:.4})", state.spent_usd), c));
+                        println!("{} Resumed {} {}\n", accent("✓", &theme, c), bold(&state.title, c), dim(&format!("(${:.4})", state.spent_usd), c));
                     }
                 }
                 continue;
             }
             "/theme" => {
-                let items: Vec<MenuItem> = THEMES.iter().map(|t| MenuItem { value: t.name.into(), label: t.name.into(), meta: t.desc.into() }).collect();
-                if let Some(picked) = select_menu("Select halftone theme", &items, Some(theme.name), theme) {
+                let catalog = all_themes();
+                let items: Vec<MenuItem> = catalog
+                    .iter()
+                    .map(|t| MenuItem {
+                        value: t.id.clone(),
+                        label: format!("{} ({})", t.name, t.id),
+                        meta: t.desc.clone(),
+                    })
+                    .collect();
+                if let Some(picked) = select_menu("Select theme (synced with OFCH Desktop)", &items, Some(&theme.id), &theme) {
                     theme = find_theme(&picked);
-                    save_config_key("theme", Value::String(theme.name.into()));
-                    print_welcome_banner(sess.as_ref(), &opts, theme, None);
+                    save_config_key("theme", Value::String(theme.id.clone()));
+                    ofch_core::themes::write_shared_active_theme(&theme.id);
+                    print_welcome_banner(sess.as_ref(), &opts, &theme, None);
                 }
                 continue;
             }
@@ -1542,24 +1556,24 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: &'stati
                         meta: if m.label != m.id { format!("{} · {}", m.label, m.provider) } else { m.provider.clone() },
                     })
                     .collect();
-                if let Some(picked) = select_menu("Select model", &items, Some(&opts.model), theme) {
+                if let Some(picked) = select_menu("Select model", &items, Some(&opts.model), &theme) {
                     opts.model = picked.clone();
-                    println!("{} Model set to {} {} {}\n", accent("✓", theme, c), bold(&picked, c), dim("·", c), active_provider_label(&picked, sess.as_ref().and_then(|s| s.get("org")), theme, c));
+                    println!("{} Model set to {} {} {}\n", accent("✓", &theme, c), bold(&picked, c), dim("·", c), active_provider_label(&picked, sess.as_ref().and_then(|s| s.get("org")), &theme, c));
                 }
                 continue;
             }
             "/effort" => {
                 let items: Vec<MenuItem> = EFFORT_OPTIONS.iter().map(|(v, d)| MenuItem { value: (*v).into(), label: (*v).into(), meta: (*d).into() }).collect();
-                if let Some(picked) = select_menu("Select reasoning effort", &items, Some(&opts.effort), theme) {
+                if let Some(picked) = select_menu("Select reasoning effort", &items, Some(&opts.effort), &theme) {
                     opts.effort = picked.clone();
-                    println!("{} Effort set to {}\n", accent("✓", theme, c), bold(&picked, c));
+                    println!("{} Effort set to {}\n", accent("✓", &theme, c), bold(&picked, c));
                 }
                 continue;
             }
             "/help" => {
                 println!();
                 for sc in SLASH_COMMANDS {
-                    println!("  {} {}", accent(&format!("{:<10}", sc.cmd), theme, c), dim(sc.desc, c));
+                    println!("  {} {}", accent(&format!("{:<10}", sc.cmd), &theme, c), dim(sc.desc, c));
                 }
                 println!();
                 continue;
@@ -1571,7 +1585,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: &'stati
             let next = next.trim();
             if !next.is_empty() {
                 opts.model = next.to_string();
-                println!("{} Model set to {} {} {}\n", accent("✓", theme, c), bold(next, c), dim("·", c), active_provider_label(next, sess.as_ref().and_then(|s| s.get("org")), theme, c));
+                println!("{} Model set to {} {} {}\n", accent("✓", &theme, c), bold(next, c), dim("·", c), active_provider_label(next, sess.as_ref().and_then(|s| s.get("org")), &theme, c));
             }
             continue;
         }
@@ -1579,20 +1593,21 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: &'stati
             let next = next.trim().to_lowercase();
             if EFFORT_OPTIONS.iter().any(|(v, _)| *v == next) {
                 opts.effort = next.clone();
-                println!("{} Effort set to {}\n", accent("✓", theme, c), bold(&next, c));
+                println!("{} Effort set to {}\n", accent("✓", &theme, c), bold(&next, c));
             } else {
                 println!("{} Unknown effort \"{next}\". Choose: auto, low, medium, high, xhigh\n", red("✗", c));
             }
             continue;
         }
         if let Some(next) = line.strip_prefix("/theme ") {
-            let next = next.trim().to_lowercase();
-            if THEMES.iter().any(|t| t.name == next) {
-                theme = find_theme(&next);
-                save_config_key("theme", Value::String(theme.name.into()));
-                print_welcome_banner(sess.as_ref(), &opts, theme, None);
+            let next = next.trim();
+            if has_theme(next) {
+                theme = find_theme(next);
+                save_config_key("theme", Value::String(theme.id.clone()));
+                ofch_core::themes::write_shared_active_theme(&theme.id);
+                print_welcome_banner(sess.as_ref(), &opts, &theme, None);
             } else {
-                println!("{} Unknown theme \"{next}\". Choose: pine, ice, amber, wine\n", red("✗", c));
+                println!("{} Unknown theme \"{next}\". Run /theme to browse all presets & custom themes.\n", red("✗", c));
             }
             continue;
         }
@@ -1607,7 +1622,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: &'stati
             continue;
         }
 
-        run_turn_loop(&line, &mut opts, &mut state, theme);
+        run_turn_loop(&line, &mut opts, &mut state, &theme);
         println!();
     }
 }
@@ -1635,7 +1650,7 @@ fn print_help(theme: &Theme) {
   {}                     Continue most recent saved session\n\
   {}                           Choose a saved session interactively\n\
   {}                             Emit newline-delimited JSON events\n\
-  {}                     Halftone theme: pine | ice | amber | wine\n\
+  {}                     Theme ID (synced with Desktop: light, dark, dracula, catppuccin-mocha, one-dark-pro, tokyo-night, gruvbox-dark, or custom)\n\
   {}                    Maximum turns {}\n\
   {}                   Optional hard USD spend ceiling\n\
   {}                       Don't auto-open browser during login\n\
@@ -1689,11 +1704,13 @@ fn print_help(theme: &Theme) {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let saved_cfg = load_config();
-    let saved_theme = saved_cfg.get("theme").and_then(|v| v.as_str()).unwrap_or("pine").to_string();
+    let saved_theme = ofch_core::themes::read_shared_active_theme()
+        .or_else(|| saved_cfg.get("theme").and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_else(|| "dark".to_string());
     let mut theme = find_theme(&saved_theme);
 
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        print_help(theme);
+        print_help(&theme);
         return;
     }
     if args.iter().any(|a| a == "-v" || a == "--version") {
@@ -1703,26 +1720,26 @@ fn main() {
     if let Some(first) = args.first().map(|s| s.as_str()) {
         match first {
             "login" => {
-                cmd_login(args.iter().any(|a| a == "--no-browser"), theme);
+                cmd_login(args.iter().any(|a| a == "--no-browser"), &theme);
                 return;
             }
             "logout" => {
                 let c = stdout_color();
-                if clear_session() { println!("{} Logged out.", accent("✓", theme, c)); }
+                if clear_session() { println!("{} Logged out.", accent("✓", &theme, c)); }
                 else { println!("{}", dim("No active session.", c)); }
                 return;
             }
-            "status" => { print_status(theme); return; }
-            "doctor" => { cmd_doctor(theme); return; }
-            "keys" => { cmd_keys(theme); return; }
-            "account" => { print_account(theme); return; }
+            "status" => { print_status(&theme); return; }
+            "doctor" => { cmd_doctor(&theme); return; }
+            "keys" => { cmd_keys(&theme); return; }
+            "account" => { print_account(&theme); return; }
             "check" => {
                 let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                tier3::print_diagnostics(&cwd, theme);
+                tier3::print_diagnostics(&cwd, &theme);
                 return;
             }
             "mcp" => {
-                tier3::cmd_mcp(&args[1..], theme);
+                tier3::cmd_mcp(&args[1..], &theme);
                 return;
             }
             "acp" => {
@@ -1751,7 +1768,7 @@ fn main() {
                     acp_opts.workspace = cwd.to_path_buf();
                     acp_opts.cancel = cancel;
                     let before = state.spent_usd;
-                    if run_turn_loop(prompt, &mut acp_opts, state, theme) {
+                    if run_turn_loop(prompt, &mut acp_opts, state, &theme) {
                         let reply = state
                             .contents
                             .iter()
@@ -1846,7 +1863,7 @@ fn main() {
                     meta: format!("${:.4}", r["spent_usd"].as_f64().unwrap_or(0.0)),
                 })
                 .collect();
-            if let Some(pid) = select_menu("Resume session", &items, None, theme) {
+            if let Some(pid) = select_menu("Resume session", &items, None, &theme) {
                 resumed = saved.into_iter().find(|r| r["id"].as_str() == Some(&pid));
             }
         }
@@ -1856,13 +1873,13 @@ fn main() {
         if io::stdin().is_terminal() && io::stdout().is_terminal() && !opts.exec_mode {
             cmd_interactive(opts, resumed, theme);
         } else {
-            print_help(theme);
+            print_help(&theme);
         }
         return;
     }
 
     let mut state = resumed.as_ref().map(SessionState::from_record).unwrap_or_else(SessionState::fresh);
-    if !run_turn_loop(&prompt, &mut opts, &mut state, theme) {
+    if !run_turn_loop(&prompt, &mut opts, &mut state, &theme) {
         process::exit(1);
     }
 }
@@ -1882,7 +1899,7 @@ mod tests {
     #[test]
     fn test_strip_ansi_and_truncate_visible() {
         let theme = find_theme("pine");
-        let styled = hyperlink("https://ofch.dev", "ofch.dev", theme, true);
+        let styled = hyperlink("https://ofch.dev", "ofch.dev", &theme, true);
         assert_eq!(ui::strip_ansi(&styled), "ofch.dev");
         assert_eq!(ui::visible_len(&styled), 8);
     }
@@ -1891,7 +1908,7 @@ mod tests {
     fn test_markdown_bold_code_and_table() {
         let theme = find_theme("pine");
         let md = "#### 1. Title\n- **`brand/`** — *fast* `code`\n\n| A | B |\n|---|---|\n| 1 | 2 |";
-        let rendered = render_markdown(md, theme, true);
+        let rendered = render_markdown(md, &theme, true);
         assert!(!rendered.contains("####"));
         assert!(!rendered.contains("**"));
         assert!(rendered.contains("┌"));

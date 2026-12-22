@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { THEME_CHANGE_EVENT, hexToRgb, mixHex, normalizeHex } from "../lib/themes";
 import type { AudioLevel } from "../lib/voiceAudio";
 
 export type VoiceOrbState = "idle" | "listening" | "speaking" | "acting";
@@ -34,25 +35,53 @@ function buildFibonacciSphere(count: number): SpherePoint[] {
   return pts;
 }
 
-function getPalette(state: VoiceOrbState, dark: boolean) {
+interface OrbThemeColors {
+  dark: boolean;
+  accentHex: string;
+  mutedHex: string;
+}
+
+function readOrbThemeColors(): OrbThemeColors {
+  const dark = document.documentElement.getAttribute("data-theme") === "dark";
+  const cs = getComputedStyle(document.documentElement);
+  const accentHex =
+    normalizeHex(cs.getPropertyValue("--accent-pine")) || (dark ? "#76c9ad" : "#154236");
+  const mutedHex =
+    normalizeHex(cs.getPropertyValue("--ink-muted")) || (dark ? "#93a09a" : "#66706c");
+  return { dark, accentHex, mutedHex };
+}
+
+function getPalette(state: VoiceOrbState, colors: OrbThemeColors) {
+  const { dark, accentHex, mutedHex } = colors;
+  const accentRgb = hexToRgb(accentHex);
+  const accentLightRgb = hexToRgb(mixHex(accentHex, dark ? "#ffffff" : "#2e7d66", 0.3));
+  const accentDeepRgb = hexToRgb(mixHex(accentHex, mutedHex, 0.35));
+  const mutedRgb = hexToRgb(mutedHex);
+
   if (state === "acting") {
     return dark
-      ? { dotA: [232, 184, 96], dotB: [118, 201, 173], glow: "rgba(232, 184, 96, 0.30)" }
-      : { dotA: [168, 106, 22], dotB: [21, 66, 54], glow: "rgba(168, 106, 22, 0.22)" };
+      ? { dotA: [232, 184, 96], dotB: accentRgb, glow: "rgba(232, 184, 96, 0.30)" }
+      : { dotA: [168, 106, 22], dotB: accentRgb, glow: "rgba(168, 106, 22, 0.22)" };
   }
   if (state === "speaking") {
-    return dark
-      ? { dotA: [118, 201, 173], dotB: [165, 226, 205], glow: "rgba(118, 201, 173, 0.34)" }
-      : { dotA: [21, 66, 54], dotB: [46, 125, 102], glow: "rgba(21, 66, 54, 0.22)" };
+    return {
+      dotA: accentRgb,
+      dotB: accentLightRgb,
+      glow: `rgba(${accentRgb[0]}, ${accentRgb[1]}, ${accentRgb[2]}, ${dark ? 0.34 : 0.22})`,
+    };
   }
   if (state === "listening") {
-    return dark
-      ? { dotA: [118, 201, 173], dotB: [90, 168, 145], glow: "rgba(118, 201, 173, 0.26)" }
-      : { dotA: [21, 66, 54], dotB: [58, 107, 92], glow: "rgba(21, 66, 54, 0.16)" };
+    return {
+      dotA: accentRgb,
+      dotB: accentDeepRgb,
+      glow: `rgba(${accentRgb[0]}, ${accentRgb[1]}, ${accentRgb[2]}, ${dark ? 0.26 : 0.16})`,
+    };
   }
-  return dark
-    ? { dotA: [120, 140, 132], dotB: [92, 122, 112], glow: "rgba(118, 201, 173, 0.12)" }
-    : { dotA: [58, 74, 68], dotB: [21, 66, 54], glow: "rgba(21, 66, 54, 0.10)" };
+  return {
+    dotA: mutedRgb,
+    dotB: accentDeepRgb,
+    glow: `rgba(${accentRgb[0]}, ${accentRgb[1]}, ${accentRgb[2]}, ${dark ? 0.14 : 0.10})`,
+  };
 }
 
 export function VoiceOrb({ state, getAudioLevel, onClick, size = 148 }: VoiceOrbProps) {
@@ -82,14 +111,18 @@ export function VoiceOrb({ state, getAudioLevel, onClick, size = 148 }: VoiceOrb
     let smoothRms = 0;
     let rafId = 0;
     let last = performance.now();
+    let orbColors = readOrbThemeColors();
+    const onThemeChange = () => {
+      orbColors = readOrbThemeColors();
+    };
+    window.addEventListener(THEME_CHANGE_EVENT, onThemeChange);
 
     const frame = (now: number) => {
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
       const t = now * 0.001;
       const curState = stateRef.current;
-      const isDark = document.documentElement.getAttribute("data-theme") === "dark";
-      const palette = getPalette(curState, isDark);
+      const palette = getPalette(curState, orbColors);
       const level = getLevelRef.current();
       const targetRms =
         curState === "speaking"
@@ -168,7 +201,10 @@ export function VoiceOrb({ state, getAudioLevel, onClick, size = 148 }: VoiceOrb
     };
 
     rafId = requestAnimationFrame(frame);
-    return () => cancelAnimationFrame(rafId);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener(THEME_CHANGE_EVENT, onThemeChange);
+    };
   }, [size]);
 
   return (
