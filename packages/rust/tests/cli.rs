@@ -1,0 +1,184 @@
+//! Runs the real program against a small server on this computer that answers with fixed steps.
+#![cfg(unix)]
+
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+/// A home folder of its own, a project folder, and the server.
+struct Setup {
+    dir: PathBuf,
+    api: String,
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Setup {
+    /// `steps` are the answers, one per request. The last one repeats. `null` never gets an answer.
+    fn new(steps: Vec<Value>) -> Self {
+        let dir = std::env::temp_dir().join(format!("ofch-cli-{:x}", rand::random::<u64>()));
+        for d in ["config/ofch", "data/cli-sessions", "project", "tmp"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        let dir = dir.canonicalize().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let org = json!({ "id": "o", "name": "Test", "providers": { "vertex": { "enabled": true, "sa_configured": true } } });
+        let session = json!({ "api_url": api, "token": "t", "signing_key": "k", "user": { "org_id": "o" }, "org": org });
+        fs::write(dir.join("config/ofch/session.json"), session.to_string()).unwrap();
+
+        let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let seen = requests.clone();
+        thread::spawn(move || {
+            let mut waiting = Vec::new();
+            for stream in listener.incoming().flatten() {
+                let body = read_request(&stream);
+                let n = seen.lock().unwrap().len();
+                seen.lock().unwrap().push(body);
+                let step = &steps[n.min(steps.len() - 1)];
+                if step.is_null() {
+                    waiting.push(stream);
+                    continue;
+                }
+                let text = step.to_string();
+                let _ = write!(&stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+            }
+        });
+        Self { dir, api, requests }
+    }
+
+    fn ofch(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ofch"));
+        cmd.args(args)
+            .current_dir(self.dir.join("project"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &self.dir)
+            .env("XDG_CONFIG_HOME", self.dir.join("config"))
+            .env("ONEAI_OFCH_HOME", self.dir.join("data"))
+            .env("TMPDIR", self.dir.join("tmp"))
+            .env("OFCH_API_URL", &self.api)
+            .env("OFCH_NO_UPDATE_CHECK", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.ofch(args).output().unwrap()
+    }
+
+    fn requests(&self) -> Vec<Value> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    /// Saves a session as an earlier run would have, `age` seconds ago.
+    fn save_session(&self, id: &str, cwd: &str, age: u64, contents: Value) {
+        let path = self.dir.join(format!("data/cli-sessions/{id}.json"));
+        fs::write(&path, json!({ "id": id, "title": id, "cwd": cwd, "contents": contents }).to_string()).unwrap();
+        let time = std::time::SystemTime::now() - Duration::from_secs(age);
+        fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn read_request(stream: &TcpStream) -> Value {
+    let mut reader = BufReader::new(stream);
+    let mut length = 0;
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 2 {
+        if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+            length = n.trim().parse().unwrap();
+        }
+        line.clear();
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap_or(Value::Null)
+}
+
+fn bash(command: &str) -> Value {
+    json!({ "name": "bash", "args": { "command": command } })
+}
+
+/// A step where the model makes `calls` and the server allows `allowed`.
+fn step(calls: &[Value], allowed: &[Value]) -> Value {
+    let parts: Vec<Value> = calls.iter().map(|c| json!({ "functionCall": c })).collect();
+    json!({ "text": "", "tool_calls": allowed, "raw_model_content": { "role": "model", "parts": parts }, "cost_usd": 0.01, "input_tokens": 10 })
+}
+
+fn answer(text: &str) -> Value {
+    json!({ "text": text, "tool_calls": [], "raw_model_content": { "role": "model", "parts": [{ "text": text }] }, "cost_usd": 0.01, "input_tokens": 10 })
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).to_string()
+}
+
+/// `(name, exit code, output)` of every answer in the last entry of a request.
+fn answers(request: &Value) -> Vec<(String, i64, String)> {
+    let parts = request["contents"].as_array().unwrap().last().unwrap()["parts"].as_array().unwrap().clone();
+    parts
+        .iter()
+        .map(|p| {
+            let r = &p["functionResponse"];
+            let output = r["response"]["output"].as_str().unwrap_or("").to_string();
+            (r["name"].as_str().unwrap_or("").to_string(), r["response"]["exit_code"].as_i64().unwrap_or(-1), output)
+        })
+        .collect()
+}
+
+#[test]
+fn every_call_gets_one_answer_in_order() {
+    let steps = json!({ "name": "update_steps", "args": { "steps": [] } });
+    let (first, second) = (bash("echo first"), bash("echo second"));
+    let mut blocked = step(&[first, steps.clone(), second.clone()], &[steps, second]);
+    blocked["safety_notice"] = json!("Not in this project");
+    let s = Setup::new(vec![blocked, answer("Done.")]);
+    let out = s.run(&["exec", "go"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let got = answers(&s.requests()[1]);
+    assert_eq!(got.iter().map(|a| a.0.as_str()).collect::<Vec<_>>(), ["bash", "update_steps", "bash"]);
+    assert_eq!((got[0].1, got[0].2.as_str()), (126, "[Not run: blocked by a safety policy. Not in this project]"));
+    assert!(got[2].1 == 0 && got[2].2.starts_with("second"), "{got:?}");
+    assert!(text(&out.stderr).contains("Not in this project"));
+}
+
+#[test]
+fn a_run_goes_on_when_every_call_was_blocked() {
+    let mut blocked = step(&[bash("echo no")], &[]);
+    blocked["safety_notice"] = json!("Not in this project");
+    let s = Setup::new(vec![blocked, answer("Done another way.")]);
+    let out = s.run(&["exec", "go"]);
+    assert_eq!(answers(&s.requests()[1])[0].1, 126);
+    assert!(text(&out.stdout).contains("Done another way.") && text(&out.stderr).contains("Not in this project"));
+}
+
+#[test]
+fn a_saved_session_with_missing_answers_works_again() {
+    let s = Setup::new(vec![answer("Fine.")]);
+    let reply = |name: &str| json!({ "functionResponse": { "name": name, "response": { "exit_code": 0, "output": "kept" } } });
+    let contents = json!([
+        { "role": "user", "parts": [{ "text": "one" }] },
+        { "role": "model", "parts": [{ "functionCall": bash("a") }, { "functionCall": { "name": "update_steps", "args": {} } }] },
+        { "role": "user", "parts": [reply("update_steps")] },
+        { "role": "model", "parts": [{ "functionCall": bash("b") }] },
+    ]);
+    s.save_session("cli-1", s.dir.join("project").to_str().unwrap(), 5, contents);
+    assert!(s.run(&["exec", "-c", "go on"]).status.success());
+    let sent = s.requests()[0]["contents"].as_array().unwrap().clone();
+    let names = |i: usize| sent[i]["parts"].as_array().unwrap().iter().map(|p| p["functionResponse"]["name"].as_str().unwrap_or("text").to_string()).collect::<Vec<_>>();
+    assert_eq!((names(2), names(4), names(5)), (vec!["bash".into(), "update_steps".into()], vec!["bash".to_string()], vec!["text".to_string()]));
+    assert_eq!(sent[2]["parts"][1]["functionResponse"]["response"]["output"], "kept");
+}

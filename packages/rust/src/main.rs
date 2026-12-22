@@ -2,6 +2,7 @@
 //! Zero proprietary prompts, thresholds, or compaction logic live in this binary.
 
 mod config;
+mod history;
 mod sandbox;
 mod tier3;
 mod ui;
@@ -17,6 +18,7 @@ use config::{
     restore_git_snapshot, save_config_key, save_local_keys, save_session,
     summarize_local_providers, GitSnapshot, DEFAULT_API_URL, DEFAULT_MODEL,
 };
+use history::{add_missing_answers, answer, blocked_output, call_name, calls_to_answer};
 use ofch_core::images::read_image;
 use ofch_core::mcp::Launch;
 use ofch_core::mcp_host::{Change, McpHost};
@@ -881,10 +883,12 @@ impl SessionState {
     }
 
     fn from_record(rec: &Value) -> Self {
+        let mut contents = rec.get("contents").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        add_missing_answers(&mut contents);
         Self {
             id: rec.get("id").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(make_session_id),
             title: rec.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            contents: rec.get("contents").and_then(|v| v.as_array()).cloned().unwrap_or_default(),
+            contents,
             turn_state: rec.get("turn_state").cloned().unwrap_or_else(|| json!({})),
             base_thinking: rec.get("base_thinking_level").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             spent_usd: rec.get("spent_usd").and_then(|v| v.as_f64()).unwrap_or(0.0),
@@ -1209,10 +1213,10 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         } else {
             json!({ "role": "model", "parts": [{ "text": step["text"].as_str().unwrap_or("") }] })
         };
+        let calls = calls_to_answer(&model_content, step["tool_calls"].as_array().map_or(&[], Vec::as_slice));
         state.contents.push(model_content);
 
-        let tool_calls = step["tool_calls"].as_array().cloned().unwrap_or_default();
-        if tool_calls.is_empty() {
+        if calls.is_empty() {
             persist_cli_session(&state.id, &state.title, &opts.workspace, &opts.model, &opts.effort, state.spent_usd, state.total_turns, &state.base_thinking, &state.turn_state, &state.contents);
             if opts.json_mode {
                 if let Some(txt) = step["text"].as_str() {
@@ -1236,17 +1240,25 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         }
 
         let mut fn_responses = Vec::new();
-        for tc in &tool_calls {
-            let name = tc["name"].as_str().unwrap_or("tool");
-            if name == "bash" {
-                let cmd = tc.pointer("/args/command").and_then(|v| v.as_str()).unwrap_or("");
-                let summary = tc.pointer("/args/summary").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let meaningful = extract_meaningful_commands(cmd);
-                let label = if !summary.is_empty() {
-                    summary.to_string()
+        for (tc, allowed) in &calls {
+            let name = call_name(tc);
+            let cmd = tc.pointer("/args/command").and_then(|v| v.as_str()).unwrap_or("");
+            let summary = tc.pointer("/args/summary").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let label = if !summary.is_empty() {
+                summary.to_string()
+            } else {
+                extract_meaningful_commands(cmd).first().cloned().unwrap_or_else(|| cmd.lines().next().unwrap_or("").to_string())
+            };
+            if !allowed {
+                let output = blocked_output(step["safety_notice"].as_str().unwrap_or(""));
+                if opts.json_mode {
+                    emit_json(json!({ "type": "tool_start", "tool": name, "command": cmd, "summary": summary }));
+                    emit_json(json!({ "type": "tool_end", "tool": name, "exit_code": 126, "output": output }));
                 } else {
-                    meaningful.first().cloned().unwrap_or_else(|| cmd.lines().next().unwrap_or("").to_string())
-                };
+                    eprintln!("  {} {} {}\n    {} {}", red("✗ (126)", ec), bold(name, ec), dim(&label, ec), dim("│", ec), red(&output, ec));
+                }
+                fn_responses.push(answer(name, 126, &output));
+            } else if name == "bash" {
                 // The user read this whole command and said yes, so it does not need a second question
                 let mut seen = "";
                 if opts.confirm_bash {
