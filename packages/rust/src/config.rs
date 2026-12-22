@@ -59,6 +59,17 @@ fn write_private_json(path: &Path, val: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Saves piped text that is too long for the prompt. Only the user can read the file, and it is gone after a day.
+pub fn save_piped_text(text: &str) -> std::io::Result<PathBuf> {
+    let path = env::temp_dir().join(format!("ofch-stdin-{:016x}.txt", rand::random::<u64>()));
+    let mut open = fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    std::io::Write::write_all(&mut open.open(&path)?, text.as_bytes())?;
+    Ok(path)
+}
+
 pub fn session_path() -> PathBuf { config_dir().join("session.json") }
 pub fn config_path() -> PathBuf { config_dir().join("config.json") }
 pub fn keys_path() -> PathBuf { config_dir().join("keys.json") }

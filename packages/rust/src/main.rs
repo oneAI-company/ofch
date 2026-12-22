@@ -15,7 +15,7 @@ use config::{
     get_git_info, index_workspace_files, last_session_in, list_cli_sessions, load_config, load_local_keys,
     load_session, make_session_id, mime_for_path, notify_completion, org_vault_summary,
     persist_cli_session, print_git_diff, resolve_byok_headers, resolve_savings_policy,
-    restore_git_snapshot, save_config_key, save_local_keys, save_session,
+    restore_git_snapshot, save_config_key, save_local_keys, save_piped_text, save_session,
     summarize_local_providers, GitSnapshot, DEFAULT_API_URL, DEFAULT_MODEL,
 };
 use history::{add_missing_answers, answer, blocked_output, call_name, calls_to_answer};
@@ -352,9 +352,26 @@ fn read_piped_stdin() -> String {
     if io::stdin().is_terminal() {
         return String::new();
     }
-    let mut s = String::new();
-    let _ = io::stdin().read_to_string(&mut s);
-    s.trim().to_string()
+    let mut bytes = Vec::new();
+    let _ = io::stdin().read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).trim().to_string()
+}
+
+/// Puts piped text below the prompt. What is too long for that goes to a file that the agent can read.
+fn add_piped(prompt: &str, piped: &str) -> String {
+    let short = truncate_middle(piped, MAX_OUTPUT_CHARS);
+    let mut out = if prompt.is_empty() { short } else { format!("{prompt}\n\n<stdin>\n{short}\n</stdin>") };
+    let chars = piped.chars().count();
+    if chars > MAX_OUTPUT_CHARS {
+        match save_piped_text(piped) {
+            Ok(path) => {
+                eprintln!("The piped text has {chars} characters. The agent gets the start and the end, and can read the rest in {}", path.display());
+                out.push_str(&format!("\n\nThe piped text is shortened here. All {chars} characters are in the file {}", path.display()));
+            }
+            Err(e) => eprintln!("The piped text has {chars} characters. The agent only gets the start and the end, because it could not be saved: {e}"),
+        }
+    }
+    out
 }
 
 fn print_tool_error_preview(output: &str) {
@@ -2128,8 +2145,7 @@ fn run_cli(args: Vec<String>) -> i32 {
     }
     let piped = read_piped_stdin();
     if !piped.is_empty() {
-        let trimmed = truncate_middle(&piped, MAX_OUTPUT_CHARS);
-        prompt = if prompt.is_empty() { trimmed } else { format!("{prompt}\n\n<stdin>\n{trimmed}\n</stdin>") };
+        prompt = add_piped(&prompt, &piped);
     }
 
     let mut resumed: Option<Value> = None;

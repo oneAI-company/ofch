@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -264,4 +265,24 @@ fn wrong_flags_stop_before_anything_runs() {
     let sent = s.requests()[0].clone();
     assert_eq!((sent["max_cost_usd"].as_f64(), sent["model"].as_str(), sent["prompt"].as_str()), (Some(0.5), Some("m-1"), Some("why does --json fail")));
     assert!(sent["workspace_meta"]["workspace_dir"].as_str().unwrap().ends_with("/project/sub"));
+}
+
+#[test]
+fn long_piped_input_is_saved_to_a_file() {
+    let s = Setup::new(vec![answer("Done.")]);
+    let old = s.dir.join("tmp/ofch-stdin-old.txt");
+    let two_days_ago = std::time::SystemTime::now() - Duration::from_secs(48 * 3600);
+    fs::File::create(&old).unwrap().set_modified(two_days_ago).unwrap();
+    let input: String = (0..9000).map(|i| format!("line {i}\n")).collect();
+    let mut child = s.ofch(&["exec", "find the error"]).stdin(Stdio::piped()).spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let sent = s.requests()[0]["prompt"].as_str().unwrap().to_string();
+    let path = PathBuf::from(sent.split_whitespace().find(|w| w.contains("/ofch-stdin-")).expect("the prompt names the file"));
+    assert_eq!(fs::read_to_string(&path).unwrap().trim(), input.trim());
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(sent.len() < 13_000 && sent.starts_with("find the error"));
+    assert!(text(&out.stderr).contains(path.to_str().unwrap()), "{}", text(&out.stderr));
+    assert!(!old.exists(), "piped text must not stay forever");
 }

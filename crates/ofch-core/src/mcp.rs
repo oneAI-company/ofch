@@ -482,11 +482,13 @@ fn shape(v: &Value) -> String {
     }
 }
 
-/// Answers can hold private data, so they do not stay in the temp folder.
+/// Answers and long piped input can hold private data, so they do not stay in the temp folder.
 pub fn remove_old_answers(dir: &Path) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let old = || entry.metadata().and_then(|m| m.modified()).ok()?.elapsed().ok();
-        if entry.file_name().to_string_lossy().starts_with("ofch-mcp-") && old().is_some_and(|age| age > Duration::from_secs(24 * 3600)) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let ours = name.starts_with("ofch-mcp-") || name.starts_with("ofch-stdin-");
+        if ours && old().is_some_and(|age| age > Duration::from_secs(24 * 3600)) {
             let _ = fs::remove_file(entry.path());
         }
     }
