@@ -97,7 +97,7 @@ npm i -g @oneai-company/ofch
 pipx install ofch
 ```
 
-Windows, Linux on ARM, and Linux systems that are too old for the native build get a simple version without the sandbox, skills, MCP and undo.
+Windows, Linux on ARM, and Linux systems that are too old for the native build get a simple version without the sandbox, skills, MCP and undo. In a terminal, it asks before every command.
 
 **Or build from source with Cargo:**
 ```bash
@@ -283,7 +283,7 @@ cd apps/desktop && pnpm install && pnpm tauri dev
 - **Zero-Secret Agent Shells:** Provider API keys stay in your encrypted BYOK vault (`ofch.oneai.company`) and are never injected into local agent subprocess environments.
 - **Isolated Worktrees & Sandboxing:** Every desktop thread runs in its own Git worktree with macOS Seatbelt path guardrails.
 - **CLI sandbox on macOS:** Commands cannot read files with keys and passwords, such as `~/.ssh`, `~/.aws`, `~/.npmrc` or the settings of other AI tools. If a command needs one, the CLI asks you first. `--trust` or `/trust` turns the sandbox off. Commands can still read other files and environment variables, and use the network. `ofch` calls your MCP servers for the agent, from outside the sandbox. The agent cannot read their settings and logins, or add a server.
-- **CLI on Linux:** There is no sandbox. In a terminal, the CLI asks before every command until you turn that off with `/confirm`. `ofch exec` and piped runs don't ask. A command could also read your MCP logins there.
+- **CLI on Linux, and the simple version everywhere:** There is no sandbox. In a terminal, the CLI asks before every command until you turn that off with `--trust` or `/confirm`. `ofch exec` and piped runs don't ask. A command could also read your MCP logins there.
 
 ---
 

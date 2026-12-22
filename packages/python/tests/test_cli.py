@@ -85,6 +85,36 @@ class Setup:
         out, err = process.communicate(timeout=60)
         return process.returncode, out, err
 
+    def in_terminal(self, *args: str, keys: list[tuple[str, str]]) -> tuple[int, str]:
+        """Runs the client in a real terminal. `keys` are pairs: what has to show up, and what is typed then."""
+        import pty
+
+        ours, theirs = pty.openpty()
+        code = "import sys; from ofch.cli import main; sys.exit(main())"
+        command = [sys.executable, "-c", code, *args]
+        process = subprocess.Popen(command, cwd=self.project, env=self.env, stdin=theirs, stdout=theirs, stderr=theirs)
+        os.close(theirs)
+        screen, start = "", 0
+
+        def read() -> bool:
+            nonlocal screen
+            try:
+                new = os.read(ours, 4096)
+            except OSError:  # Linux: the other side is closed
+                new = b""
+            screen += new.decode()
+            return bool(new)
+
+        for shown, typed in keys:
+            while shown not in screen[start:]:
+                assert read(), f"no {shown!r} in {screen}"
+            start = len(screen)
+            os.write(ours, typed.encode())
+        while read():
+            pass
+        os.close(ours)
+        return process.wait(timeout=20), screen
+
     def answers(self, request: int) -> list[tuple[str, int, str]]:
         """`(name, exit code, output)` of every answer in the last entry of a request."""
         replies = [part["functionResponse"] for part in self.requests[request]["contents"][-1]["parts"]]
@@ -164,3 +194,36 @@ def test_ctrl_c_stops_the_command(ofch: Setup) -> None:
     assert err.endswith("Cancelled.\n"), err
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid_file.read_text()), 0)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a Unix terminal")
+def test_in_a_terminal_it_asks_before_each_command(ofch: Setup) -> None:
+    hidden = "echo two\x1b[2K; echo more"
+    calls = [bash("echo one > one"), bash(hidden), bash("echo three > three"), bash("echo four > four")]
+    ofch.steps = [step(calls), answer("Done.")]
+    question = "all others: "
+    code, screen = ofch.in_terminal("go", keys=[(question, "maybe\n"), (question, "y\n"), (question, "n\n"), (question, "a\n")])
+    assert code == 0, screen
+    assert [(rc, out.splitlines()[0]) for _, rc, out in ofch.answers(1)] == [
+        (0, "(no output)"),
+        (1, "Command skipped by user confirmation."),
+        (0, "(no output)"),
+        (0, "(no output)"),
+    ]
+    assert (ofch.project / "four").exists()
+    assert "$ echo two\\u{1b}[2K; echo more" in screen
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs a Unix terminal")
+@pytest.mark.parametrize("args", [["exec", "go"], ["--trust", "go"]])
+def test_exec_and_trust_do_not_ask(ofch: Setup, args: list[str]) -> None:
+    ofch.steps = [step([bash("echo one > one")]), answer("Done.")]
+    code, screen = ofch.in_terminal(*args, keys=[])
+    assert code == 0 and (ofch.project / "one").exists(), screen
+    assert ofch.requests[0]["prompt"] == "go"
+
+
+def test_confirm_without_a_terminal_runs_nothing(ofch: Setup) -> None:
+    ofch.steps = [answer("Done.")]
+    code, _, err = ofch.run("--confirm", "go")
+    assert (code, ofch.requests) == (2, []) and "needs a terminal" in err

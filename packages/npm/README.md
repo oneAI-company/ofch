@@ -9,7 +9,7 @@ ofch login
 ofch "fix the failing unit tests"
 ```
 
-This package starts the native CLI. Windows, Linux on ARM, and older Linux systems get a simple version without the sandbox, skills, MCP and undo.
+This package starts the native CLI. Windows, Linux on ARM, and older Linux systems get a simple version without the sandbox, skills, MCP and undo. In a terminal, it asks before every command.
 
 At most once an hour, it asks `oneai.company` whether a newer version exists and prints the update command. It sends nothing but its own version, and stays quiet in scripts, CI and `--json` mode. Turn it off with `OFCH_NO_UPDATE_CHECK=1`.
 
