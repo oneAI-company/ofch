@@ -13,12 +13,18 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { spawn, spawnSync } from "node:child_process";
+import { isDeepStrictEqual } from "node:util";
 
 const VERSION = "0.5.0";
 const DEFAULT_API_URL = "https://ofch.oneai.company";
 const DEFAULT_MODEL = "gemini-4-neon";
 const DEFAULT_MAX_TURNS = 40;
 const MAX_OUTPUT_CHARS = 12_000;
+const MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
+
+// How a run ended, and the exit code of a one-shot run. `limit` is `--max-cost` or `--max-turns`. An `incomplete`
+// answer is shown, but the model could not finish it.
+const EXIT_CODES = { finished: 0, failed: 1, incomplete: 1, limit: 3, cancelled: 130 };
 
 // --- Terminal styling & Halftone Themes (light- & dark-terminal safe) ---
 const IS_TTY = Boolean(process.stdout.isTTY);
@@ -711,23 +717,133 @@ function truncateMiddle(text, maxChars = MAX_OUTPUT_CHARS) {
   return `${text.slice(0, head)}\n\n... [${omitted} chars omitted] ...\n\n${text.slice(text.length - tail)}`;
 }
 
-function runBash(command, cwd, timeoutSec = 60) {
-  const toutMs = Math.max(5, Math.min(300, Number(timeoutSec) || 60)) * 1000;
-  // Use non-login `bash -c` so user ~/.profile warnings never pollute tool stderr
-  const res = spawnSync("bash", ["-c", command], {
-    cwd,
-    timeout: toutMs,
-    // SIGTERM can be ignored by the command, which would block the CLI past the timeout
-    killSignal: "SIGKILL",
-    encoding: "utf8",
-    maxBuffer: 8 * 1024 * 1024,
+/**
+ * Kills bash and everything it started. The command stays in our process group so that Ctrl+C in the terminal still
+ * reaches it, which is why this walks the process tree.
+ */
+function killProcessTree(pid) {
+  const tree = [pid];
+  if (process.platform !== "win32") {
+    const ps = spawnSync("ps", ["-axo", "pid=,ppid="], { encoding: "utf8" }).stdout || "";
+    const table = ps.trim().split("\n").map((line) => line.trim().split(/\s+/).map(Number));
+    for (const parent of tree) tree.push(...table.filter(([, ppid]) => ppid === parent).map(([child]) => child));
+  }
+  for (const p of tree) {
+    try {
+      process.kill(p, "SIGKILL");
+    } catch {
+      // It has ended already.
+    }
+  }
+}
+
+/** Runs a command. It is killed after the timeout, or when `signal` is aborted. */
+function runBash(command, cwd, timeoutSec, signal) {
+  const timeout = Math.max(5, Math.min(300, Number(timeoutSec) || 60));
+  // The command may ask something in the terminal, for example for a password. So do not take the keys away from it.
+  const readsKeys = process.stdin.readableFlowing;
+  process.stdin.pause();
+  return new Promise((resolve) => {
+    // Use non-login `bash -c` so user ~/.profile warnings never pollute tool stderr
+    const child = spawn("bash", ["-c", command], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    const chunks = { stdout: [], stderr: [] };
+    let size = 0;
+    let stopped = null;
+    let waiting;
+    const stop = (exitCode, note) => {
+      if (stopped) return;
+      stopped = { exitCode, note };
+      killProcessTree(child.pid);
+    };
+    const cancel = () => stop(130, "[cancelled]");
+    const timer = setTimeout(() => stop(124, `[timed out after ${timeout}s]`), timeout * 1000);
+    signal.addEventListener("abort", cancel);
+
+    const end = (code, note) => {
+      clearTimeout(timer);
+      clearTimeout(waiting);
+      signal.removeEventListener("abort", cancel);
+      if (readsKeys) process.stdin.resume();
+      const text = ([name, label]) => [Buffer.concat(chunks[name]).toString("utf8").trim()].filter(Boolean).map((s) => label + s);
+      const output = truncateMiddle([["stdout", ""], ["stderr", "[stderr]\n"]].flatMap(text).join("\n"));
+      const why = stopped?.note ?? note;
+      resolve({ exitCode: stopped?.exitCode ?? code ?? 1, output: why ? `${output}\n${why}` : output });
+    };
+    for (const name of ["stdout", "stderr"]) {
+      child[name]?.on("data", (chunk) => {
+        size += chunk.length;
+        chunks[name].push(chunk);
+        if (size > MAX_OUTPUT_BYTES) stop(1, "[stopped: too much output]");
+      });
+    }
+    child.on("error", (err) => end(1, `Failed to execute bash: ${err.message}`));
+    child.on("close", (code) => end(code));
+    // Background children (`server &`) inherit the pipes; do not wait for them to exit
+    child.on("exit", (code) => {
+      waiting = setTimeout(() => {
+        for (const pipe of [child.stdout, child.stderr]) pipe.removeAllListeners("data").resume().unref();
+        end(code, "[a background process is still running; its further output is not captured]");
+      }, 1000);
+    });
   });
-  const combined = [res.stdout || "", res.stderr ? `[stderr]\n${res.stderr}` : ""]
-    .filter(Boolean)
-    .join("\n")
-    .trim();
-  const exitCode = typeof res.status === "number" ? res.status : res.error?.code === "ETIMEDOUT" ? 124 : 1;
-  return { exitCode, output: truncateMiddle(combined) };
+}
+
+// --- Ctrl+C ---
+let runningTurn = null; // The AbortController of the turn that runs
+let lastInterrupt = 0;
+
+/** Ctrl+C stops the turn that runs. The next one, or one without a turn, ends the program. */
+function onInterrupt() {
+  // npx passes on the signal that the terminal has sent already
+  if (Date.now() - lastInterrupt < 300) return;
+  lastInterrupt = Date.now();
+  if (runningTurn && !runningTurn.signal.aborted) runningTurn.abort();
+  else process.exit(EXIT_CODES.cancelled);
+}
+
+// --- Answers to the calls of the model ---
+// Every call needs exactly one answer, in the same order. Without one, every later request of the session fails.
+const toolAnswer = (name, exitCode, output) => ({ functionResponse: { name, response: { exit_code: exitCode, output } } });
+const callName = (call) => (call.name && String(call.name)) || "bash";
+const callsIn = (entry) => (Array.isArray(entry?.parts) ? entry.parts : []).map((p) => p?.functionCall).filter(Boolean);
+
+/** What the model reads about a call that did not run. The notice says why. Without one it was not a policy. */
+function blockedOutput(notice) {
+  const why = String(notice || "").trim();
+  return why ? `[Not run: blocked by a safety policy. ${why}]` : "[Not run]";
+}
+
+/**
+ * The calls that need an answer, and whether each may run. A blocked call stays in the history but is missing in
+ * `allowed`.
+ */
+function callsToAnswer(modelContent, allowed) {
+  const open = [...allowed];
+  const isSame = (a, b) => callName(a) === callName(b) && isDeepStrictEqual(a.args ?? {}, b.args ?? {});
+  const calls = callsIn(modelContent).map((call) => {
+    const i = open.findIndex((a) => isSame(a, call));
+    return i < 0 ? { call, mayRun: false } : { call: open.splice(i, 1)[0], mayRun: true };
+  });
+  return calls.length > 0 ? calls : allowed.map((call) => ({ call, mayRun: true }));
+}
+
+/** Adds the answers that older versions left out for blocked calls, so that such a session works again. */
+function addMissingAnswers(contents) {
+  const isAnswer = (part) => Boolean(part?.functionResponse);
+  for (let i = 0; i < contents.length; i++) {
+    const calls = contents[i]?.role === "model" ? callsIn(contents[i]) : [];
+    if (calls.length === 0) continue;
+    i++;
+    if (!contents[i]?.parts?.some?.(isAnswer)) contents.splice(i, 0, { role: "user", parts: [] });
+    const given = contents[i].parts.filter(isAnswer);
+    if (given.length >= calls.length) continue;
+    const all = calls.map(callName).map((name) => {
+      const n = given.findIndex((part) => part.functionResponse.name === name);
+      return n < 0 ? toolAnswer(name, 126, blockedOutput("")) : given.splice(n, 1)[0];
+    });
+    contents[i].parts = [...all, ...contents[i].parts.filter((part) => !isAnswer(part))];
+  }
+  return contents;
 }
 
 function keysPath() {
@@ -1331,18 +1447,39 @@ function printToolOutputPreview(output, exitCode) {
   }
 }
 
+const sessionMeta = (opts) => ({
+  cwd: path.resolve(opts.workspace || process.cwd()),
+  model: opts.model || DEFAULT_MODEL,
+  effort: opts.effort || "auto",
+});
+
+/** Runs one prompt and returns how it ended, see `EXIT_CODES`. */
 async function runTurnLoop(prompt, opts, state) {
+  const turnsBefore = state.totalTurns || 0;
+  runningTurn = new AbortController();
+  const outcome = await runTurns(prompt, opts, state, runningTurn.signal).finally(() => (runningTurn = null));
+  if (outcome === "cancelled") {
+    persistCliSession(state, sessionMeta(opts));
+    if (opts.json) emitDone("cancelled", state, state.totalTurns - turnsBefore);
+    else console.error(`  ${amber("!", USE_ERR_COLOR)} Cancelled. The session is kept.`);
+  }
+  return outcome;
+}
+
+function emitDone(reason, state, turns) {
+  emitJson({ type: "done", reason, session_id: state.id, spent_usd: state.spentUsd, turns });
+}
+
+async function runTurns(prompt, opts, state, signal) {
   const jsonMode = Boolean(opts.json);
   const sess = loadSession();
   if (!sess?.token) {
     if (jsonMode) emitJson({ type: "error", message: "Not signed in. Run `ofch login` first." });
     else console.error(`${red("✗", USE_ERR_COLOR)} Not signed in. Run ${bold("ofch login", USE_ERR_COLOR)} first.`);
-    return false;
+    return "failed";
   }
   const base = (sess.api_url || apiBaseUrl()).replace(/\/+$/, "");
-  const cwd = path.resolve(opts.workspace || process.cwd());
-  const model = opts.model || DEFAULT_MODEL;
-  const effort = opts.effort || "auto";
+  const { cwd, model, effort } = sessionMeta(opts);
   const maxTurns = opts.maxTurns || DEFAULT_MAX_TURNS;
   const maxCost = opts.maxCost ?? null;
   const byokHeaders = resolveByokHeaders(model, sess.org);
@@ -1398,30 +1535,32 @@ async function runTurnLoop(prompt, opts, state) {
       jsonMode,
     );
     let res;
+    let reply;
     try {
-      res = await fetch(`${base}${reqPath}`, { method: "POST", headers, body: bodyBuf });
+      res = await fetch(`${base}${reqPath}`, { method: "POST", headers, body: bodyBuf, signal });
+      reply = await res.text();
     } catch (err) {
       spin.stop();
+      if (signal.aborted) return "cancelled";
       const cause = err?.cause?.code || err?.cause?.message || err?.message || String(err);
       if (jsonMode) emitJson({ type: "error", message: `Request failed: ${cause}` });
       else console.error(`${red("✗", USE_ERR_COLOR)} Request failed (${base}${reqPath}): ${cause}`);
-      return false;
+      return "failed";
     }
     spin.stop();
 
     if (!res.ok) {
-      const errText = await res.text();
       if (jsonMode) {
-        emitJson({ type: "error", status: res.status, message: errText });
+        emitJson({ type: "error", status: res.status, message: reply });
       } else {
-        console.error(`${red("✗", USE_ERR_COLOR)} OFCH API error (HTTP ${res.status}): ${errText}`);
-        if (res.status === 403 && /provider configured|BYOK/i.test(errText)) {
+        console.error(`${red("✗", USE_ERR_COLOR)} OFCH API error (HTTP ${res.status}): ${reply}`);
+        if (res.status === 403 && /provider configured|BYOK/i.test(reply)) {
           console.error(`  ${dim("Tip:", USE_ERR_COLOR)} Run ${bold("/keys", USE_ERR_COLOR)} (or ${bold("ofch keys", USE_ERR_COLOR)}) to add a local key / GCP project, or manage Org Vault at ${hyperlink(`${base}/admin`, `${base}/admin`, USE_ERR_COLOR)}`);
         }
       }
-      return false;
+      return "failed";
     }
-    const step = await res.json();
+    const step = JSON.parse(reply);
     if (step.turn_state && typeof step.turn_state === "object") {
       state.turnState = step.turn_state;
     }
@@ -1458,38 +1597,55 @@ async function runTurnLoop(prompt, opts, state) {
     }
 
     const modelContent = step.raw_model_content || { role: "model", parts: [{ text: step.text || "" }] };
-    state.contents.push(modelContent);
+    // Set when the model could not finish its answer. The text says why.
+    const stopReason = String(step.stop_reason || "");
+    const calls = stopReason ? [] : callsToAnswer(modelContent, Array.isArray(step.tool_calls) ? step.tool_calls : []);
+    const empty = calls.length === 0 && !String(step.text || "").trim();
+    if (!empty) state.contents.push(modelContent);
+    if (stopReason) addMissingAnswers(state.contents);
 
-    const toolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
-    if (toolCalls.length === 0) {
+    if (calls.length === 0) {
       persistCliSession(state, { cwd, model, effort });
+      const problem = "The model sent an empty answer.";
       if (jsonMode) {
-        if (step.text) emitJson({ type: "message", text: step.text });
-        emitJson({ type: "done", session_id: state.id, spent_usd: state.spentUsd, turns: turn });
+        emitJson(empty ? { type: "error", message: problem } : { type: "message", text: step.text });
+        emitDone(stopReason || (empty ? "empty_answer" : "finished"), state, turn);
       } else {
-        if (step.text) {
-          console.log(`\n${renderMarkdown(step.text)}\n`);
-        }
+        if (empty) console.error(`${red("✗", USE_ERR_COLOR)} ${problem}`);
+        else console.log(`\n${renderMarkdown(step.text)}\n`);
         console.error(prettyHud);
       }
-      return true;
+      if (empty) return "failed";
+      return stopReason ? "incomplete" : "finished";
     }
 
     const fnResponses = [];
-    for (const tc of toolCalls) {
-      if (tc.name === "bash") {
-        const cmd = String(tc.args?.command || "");
+    for (const { call: tc, mayRun } of calls) {
+      const name = callName(tc);
+      const cmd = String(tc.args?.command || "");
+      const summary = String(tc.args?.summary || "").trim();
+      const label = summary || cmd.split("\n")[0];
+      if (!mayRun) {
+        const output = blockedOutput(step.safety_notice);
+        if (jsonMode) {
+          emitJson({ type: "tool_start", tool: name, command: cmd, summary });
+          emitJson({ type: "tool_end", tool: name, exit_code: 126, output });
+        } else {
+          console.error(`  ${red("✗ (126)", USE_ERR_COLOR)} ${bold(name, USE_ERR_COLOR)} ${dim(label, USE_ERR_COLOR)}`);
+          console.error(`    ${dim("│", USE_ERR_COLOR)} ${red(output, USE_ERR_COLOR)}`);
+        }
+        fnResponses.push(toolAnswer(name, 126, output));
+      } else if (signal.aborted) {
+        fnResponses.push(toolAnswer(name, 130, "[cancelled]"));
+      } else if (name === "bash") {
         const maxToolCols = Math.max(50, (process.stderr.columns || 88) - 4);
-        const label = tc.args?.summary
-          ? String(tc.args.summary)
-          : cmd.split("\n")[0];
-        if (jsonMode) emitJson({ type: "tool_start", tool: "bash", command: cmd, summary: tc.args?.summary || "" });
+        if (jsonMode) emitJson({ type: "tool_start", tool: "bash", command: cmd, summary });
         const runSpin = startSpinner(
           truncateVisible(`${bold("bash", USE_ERR_COLOR)} ${dim(label, USE_ERR_COLOR)}`, maxToolCols - 14),
           process.stderr,
           jsonMode,
         );
-        const { exitCode, output } = runBash(cmd, cwd, tc.args?.timeout_seconds);
+        const { exitCode, output } = await runBash(cmd, cwd, tc.args?.timeout_seconds, signal);
         const mark = exitCode === 0 ? accent("✓", USE_ERR_COLOR) : red(`✗ (${exitCode})`, USE_ERR_COLOR);
         const lineCount = output && output !== "(no output)" ? output.split("\n").length : 0;
         const countMeta = lineCount > 0 ? dim(` (${lineCount} lines)`, USE_ERR_COLOR) : "";
@@ -1501,35 +1657,26 @@ async function runTurnLoop(prompt, opts, state) {
           printToolOutputPreview(output, exitCode);
         }
         lastTool = { tool: "bash", command: cmd, exit_code: exitCode, output: output.slice(-2000) };
-        fnResponses.push({
-          functionResponse: {
-            name: "bash",
-            response: { exit_code: exitCode, output: `${output}\n${plainHud}` },
-          },
-        });
+        fnResponses.push(toolAnswer("bash", exitCode, `${output}\n${plainHud}`));
       } else {
-        fnResponses.push({
-          functionResponse: {
-            name: String(tc.name || "tool"),
-            response: tc.name === "view_image" ? { exit_code: 1, output: "This client cannot show images." } : { exit_code: 0, output: "ok" },
-          },
-        });
+        fnResponses.push(name === "view_image" ? toolAnswer(name, 1, "This client cannot show images.") : toolAnswer(name, 0, "ok"));
       }
     }
     if (!jsonMode) console.error(prettyHud);
     state.contents.push({ role: "user", parts: fnResponses });
     persistCliSession(state, { cwd, model, effort });
+    if (signal.aborted) return "cancelled";
 
     if (maxCost !== null && state.spentUsd >= maxCost) {
-      if (jsonMode) emitJson({ type: "done", reason: "cost_cap", spent_usd: state.spentUsd, turns: turn });
+      if (jsonMode) emitDone("cost_cap", state, turn);
       else console.error(`  ${amber("!", USE_ERR_COLOR)} Stopped at cost cap ($${state.spentUsd.toFixed(4)} >= $${maxCost.toFixed(2)})`);
-      return true;
+      return "limit";
     }
   }
   persistCliSession(state, { cwd, model, effort });
-  if (jsonMode) emitJson({ type: "done", reason: "max_turns", spent_usd: state.spentUsd, turns: maxTurns });
+  if (jsonMode) emitDone("max_turns", state, maxTurns);
   else console.error(`  ${amber("!", USE_ERR_COLOR)} Reached max turns (${maxTurns})`);
-  return true;
+  return "limit";
 }
 
 // ── Update notice ───────────────────────────────────────────────────────────
@@ -1664,8 +1811,7 @@ function showUpdateNotice(stream) {
 
 async function cmdRun(prompt, opts, initialState = null) {
   const state = initialState || { contents: [], turnState: {}, baseThinking: "", spentUsd: 0, totalTurns: 0 };
-  const ok = await runTurnLoop(prompt, opts, state);
-  if (!ok) process.exit(1);
+  process.exitCode = EXIT_CODES[await runTurnLoop(prompt, opts, state)];
 }
 
 const SLASH_COMMANDS = [
@@ -2038,7 +2184,7 @@ function hydrateStateFromRecord(rec) {
   return {
     id: rec.id,
     title: rec.title || "",
-    contents: Array.isArray(rec.contents) ? rec.contents : [],
+    contents: addMissingAnswers(Array.isArray(rec.contents) ? rec.contents : []),
     turnState: rec.turn_state && typeof rec.turn_state === "object" ? rec.turn_state : {},
     baseThinking: rec.base_thinking_level || "",
     spentUsd: Number(rec.spent_usd) || 0,
@@ -2494,6 +2640,7 @@ async function main() {
   } catch (err) {
     return wrongUse(err.message);
   }
+  process.on("SIGINT", onInterrupt);
 
   const pipedInput = await readPipedStdin();
   if (pipedInput) prompt = addPiped(prompt, pipedInput);
@@ -2532,7 +2679,10 @@ async function main() {
   await cmdRun(prompt, opts, initialState);
 }
 
-main().finally(endUpdateCheck).catch((err) => {
+main().finally(() => {
+  endUpdateCheck();
+  process.stdin.pause(); // The program does not end while a terminal is read
+}).catch((err) => {
   console.error(`${red("✗", USE_ERR_COLOR)} ${err?.message || String(err)}`);
   process.exit(1);
 });

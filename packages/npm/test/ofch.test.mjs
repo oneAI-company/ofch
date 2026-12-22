@@ -13,7 +13,31 @@ import { fileURLToPath } from "node:url";
 const CLIENT = fileURLToPath(new URL("../bin/ofch.mjs", import.meta.url));
 const test = (name, run) => nodeTest(name, { timeout: 60_000 }, run);
 
+const bash = (command) => ({ name: "bash", args: { command } });
 const answer = (text, more = {}) => ({ text, tool_calls: [], raw_model_content: { role: "model", parts: [{ text }] }, cost_usd: 0.01, ...more });
+
+/** A step where the model makes `calls` and the server allows `allowed`. */
+const step = (calls, allowed = calls, more = {}) => ({
+  text: "",
+  tool_calls: allowed,
+  raw_model_content: { role: "model", parts: calls.map((functionCall) => ({ functionCall })) },
+  cost_usd: 0.01,
+  ...more,
+});
+
+/** `[name, exit code, output]` of every answer in the last entry of a chat. */
+const answers = ({ contents }) =>
+  contents.at(-1).parts.map(({ functionResponse: r }) => [r?.name, r?.response.exit_code, r?.response.output]);
+
+const events = (out) => out.stdout.trim().split("\n").map((line) => JSON.parse(line));
+
+async function until(what, ready) {
+  const deadline = Date.now() + 20_000;
+  while (!ready()) {
+    assert.ok(Date.now() < deadline, `waited too long for ${what}`);
+    await new Promise((done) => setTimeout(done, 20));
+  }
+}
 
 /**
  * A home folder of its own, a project folder, and the server. `steps` are its answers, one per request. The last one
@@ -56,7 +80,8 @@ async function setup(t, steps) {
     fs.rmSync(dir, { recursive: true, force: true });
   });
   const start = (args, input = "") => {
-    const child = spawn(process.execPath, [CLIENT, ...args], { cwd: at("project"), env });
+    // In a process group of its own, so that a test can send Ctrl+C the way a terminal does
+    const child = spawn(process.execPath, [CLIENT, ...args], { cwd: at("project"), env, detached: true });
     children.push(child);
     const out = { stdout: "", stderr: "" };
     for (const name of ["stdout", "stderr"]) child[name].setEncoding("utf8").on("data", (text) => (out[name] += text));
@@ -80,6 +105,88 @@ async function setup(t, steps) {
     savedSessions: () => fs.readdirSync(at("data/cli-sessions")).map((f) => JSON.parse(fs.readFileSync(at("data/cli-sessions", f), "utf8"))),
   };
 }
+
+test("every call gets one answer in order", async (t) => {
+  const steps = { name: "update_steps", args: { steps: [] } };
+  const blocked = step([bash("echo first"), steps, bash("echo second")], [steps, bash("echo second")], { safety_notice: "Not in this project" });
+  const s = await setup(t, [blocked, answer("Done.")]);
+  const out = await s.run(["exec", "go"]);
+  assert.equal(out.code, 0, out.stderr);
+  const [first, second, third] = answers(s.requests[1]);
+  assert.deepEqual(first, ["bash", 126, "[Not run: blocked by a safety policy. Not in this project]"]);
+  assert.equal(second[0], "update_steps");
+  assert.ok(third[0] === "bash" && third[1] === 0 && third[2].startsWith("second"), String(third));
+  assert.match(out.stderr, /Not in this project/);
+});
+
+test("a run goes on when every call was blocked", async (t) => {
+  const s = await setup(t, [step([bash("echo no")], [], { safety_notice: "Not in this project" }), answer("Done another way.")]);
+  const out = await s.run(["exec", "go"]);
+  assert.equal(answers(s.requests[1])[0][1], 126);
+  assert.match(out.stdout, /Done another way\./);
+  assert.match(out.stderr, /Not in this project/);
+});
+
+test("a call left out without a notice names no policy", async (t) => {
+  const s = await setup(t, [step([bash("true"), bash("cut off")], [bash("true")]), answer("Done.")]);
+  assert.equal((await s.run(["exec", "go"])).code, 0);
+  assert.deepEqual(answers(s.requests[1])[1], ["bash", 126, "[Not run]"]);
+});
+
+test("a saved session with missing answers works again", async (t) => {
+  const s = await setup(t, [answer("Fine.")]);
+  const reply = (name) => ({ functionResponse: { name, response: { exit_code: 0, output: "kept" } } });
+  s.saveSession("cli-1", s.at("project"), 5, [
+    { role: "user", parts: [{ text: "one" }] },
+    { role: "model", parts: [{ functionCall: bash("a") }, { functionCall: { name: "update_steps", args: {} } }] },
+    { role: "user", parts: [reply("update_steps"), { text: "hint" }] },
+    { role: "model", parts: [{ functionCall: bash("b") }] },
+  ]);
+  assert.equal((await s.run(["exec", "-c", "go on"])).code, 0);
+  const sent = s.requests[0].contents;
+  const missing = { functionResponse: { name: "bash", response: { exit_code: 126, output: "[Not run]" } } };
+  assert.deepEqual(sent[2].parts, [missing, reply("update_steps"), { text: "hint" }]);
+  assert.deepEqual(sent.slice(4), [{ role: "user", parts: [missing] }, { role: "user", parts: [{ text: "go on" }] }]);
+});
+
+test("the exit code says how a run ended", async (t) => {
+  for (const [steps, args, code, reason] of [
+    [[answer("Done.")], [], 0, "finished"],
+    [[answer("")], [], 1, "empty_answer"],
+    [[step([bash("true")])], ["--max-cost", "0.02"], 3, "cost_cap"],
+    [[step([bash("true")])], ["--max-turns", "2"], 3, "max_turns"],
+  ]) {
+    const s = await setup(t, steps);
+    const out = await s.run(["exec", ...args, "go"]);
+    assert.equal(out.code, code, `${reason}: ${out.stderr}`);
+    if (reason === "empty_answer") assert.match(out.stderr, /The model sent an empty answer\./);
+
+    const json = await s.run(["exec", "--json", ...args, "go"]);
+    const done = events(json).at(-1);
+    assert.deepEqual([json.code, done.type, done.reason], [code, "done", reason]);
+    assert.ok(done.session_id && done.turns > 0 && done.spent_usd > 0, JSON.stringify(done));
+  }
+});
+
+test("an incomplete answer is shown but not finished", async (t) => {
+  const cut = (reason, more) => answer("It got too long. Say continue.", { stop_reason: reason, ...more });
+  const withCall = { raw_model_content: step([bash("echo x > made")]).raw_model_content };
+  const s = await setup(t, [cut("output_limit"), answer("The rest."), cut("a_new_reason", withCall)]);
+  let out = await s.run(["exec", "--json", "go"]);
+  const [message, done] = events(out).slice(-2);
+  assert.deepEqual([message.type, message.text], ["message", "It got too long. Say continue."]);
+  assert.deepEqual([done.type, done.reason, out.code], ["done", "output_limit", 1]);
+
+  // The answer is part of the session, so it can go on
+  assert.equal((await s.run(["exec", "-c", "continue"])).code, 0);
+  assert.deepEqual(s.requests[1].contents.map((c) => c.role), ["user", "model", "user"]);
+
+  // A call in such an answer does not run, but it gets an answer too
+  out = await s.run(["exec", "go"]);
+  assert.deepEqual([out.code, s.requests.length, fs.existsSync(s.at("project/made"))], [1, 3, false]);
+  assert.match(out.stdout, /It got too long\./);
+  assert.equal(answers(s.savedSessions().find((r) => r.contents.length === 3))[0][1], 126);
+});
 
 test("-c stays in this folder", async (t) => {
   const s = await setup(t, [answer("Fine.")]);
@@ -126,6 +233,45 @@ test("wrong flags stop before anything runs", async (t) => {
   assert.equal(sent.workspace_meta.workspace_dir, s.at("project/sub"));
   assert.equal((await s.run(["exec", "- one\n- two"])).code, 0);
   assert.equal(s.requests[1].prompt, "- one\n- two");
+});
+
+test("Ctrl+C stops the command and keeps the session", async (t) => {
+  const s = await setup(t, [step([bash("echo $$ > pid; echo begun; (trap '' INT; sleep 40); echo late > late"), bash("echo two > two")])]);
+  const { child, ended } = s.start(["exec", "--json", "go"]);
+  await until("the command", () => fs.existsSync(s.at("project/pid")) && fs.readFileSync(s.at("project/pid"), "utf8").endsWith("\n"));
+  const begun = Date.now();
+  process.kill(-child.pid, "SIGINT");
+  const out = await ended;
+  assert.ok(Date.now() - begun < 10_000);
+  assert.deepEqual([out.code, events(out).at(-1).reason], [130, "cancelled"], out.stderr);
+  assert.throws(() => process.kill(Number(fs.readFileSync(s.at("project/pid"), "utf8")), 0), "the command still runs");
+  assert.ok(!fs.existsSync(s.at("project/two")) && !fs.existsSync(s.at("project/late")) && s.requests.length === 1);
+
+  // Both calls have an answer, so the session can go on
+  const [first, second] = answers(s.savedSessions()[0]);
+  assert.ok(first[1] === 130 && first[2].includes("begun") && first[2].includes("[cancelled]"), String(first));
+  assert.deepEqual(second, ["bash", 130, "[cancelled]"]);
+});
+
+test("Ctrl+C while the model thinks keeps the session", async (t) => {
+  const s = await setup(t, [null]);
+  const { child, ended } = s.start(["exec", "remember this"]);
+  await until("the request", () => s.requests.length > 0);
+  // npx passes on the signal that the terminal has sent already
+  process.kill(-child.pid, "SIGINT");
+  process.kill(child.pid, "SIGINT");
+  const out = await ended;
+  assert.equal(out.code, 130, out.stderr);
+  assert.match(out.stderr, /Cancelled\. The session is kept\./);
+  assert.equal(s.savedSessions()[0].contents[0].parts[0].text, "remember this");
+});
+
+test("a command that leaves a server running does not block the turn", async (t) => {
+  const s = await setup(t, [step([bash("(sleep 30; echo late) & echo started")]), answer("Done.")]);
+  const begun = Date.now();
+  assert.equal((await s.run(["exec", "go"])).code, 0);
+  assert.ok(Date.now() - begun < 15_000);
+  assert.match(answers(s.requests[1])[0][2], /^started\n\[a background process is still running/);
 });
 
 test("long piped input is saved to a file", async (t) => {
