@@ -2,7 +2,7 @@
 // Start it with `node --test` in packages/npm.
 
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -11,7 +11,8 @@ import nodeTest from "node:test";
 import { fileURLToPath } from "node:url";
 
 const CLIENT = fileURLToPath(new URL("../bin/ofch.mjs", import.meta.url));
-const test = (name, run) => nodeTest(name, { timeout: 60_000 }, run);
+const noTerminal = spawnSync("python3", ["-c", "import pty"]).status !== 0 && "needs python3 for a terminal";
+const test = (name, run, skip = false) => nodeTest(name, { skip, timeout: 60_000 }, run);
 
 const bash = (command) => ({ name: "bash", args: { command } });
 const answer = (text, more = {}) => ({ text, tool_calls: [], raw_model_content: { role: "model", parts: [{ text }] }, cost_usd: 0.01, ...more });
@@ -79,15 +80,19 @@ async function setup(t, steps) {
     server.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
-  const start = (args, input = "") => {
+  const launch = (command, args) => {
     // In a process group of its own, so that a test can send Ctrl+C the way a terminal does
-    const child = spawn(process.execPath, [CLIENT, ...args], { cwd: at("project"), env, detached: true });
+    const child = spawn(command, args, { cwd: at("project"), env, detached: true });
     children.push(child);
     const out = { stdout: "", stderr: "" };
     for (const name of ["stdout", "stderr"]) child[name].setEncoding("utf8").on("data", (text) => (out[name] += text));
     const ended = new Promise((done) => child.on("close", (code) => done({ code, ...out })));
-    child.stdin.end(input);
-    return { child, ended };
+    return { child, ended, out };
+  };
+  const start = (args, input = "") => {
+    const started = launch(process.execPath, [CLIENT, ...args]);
+    started.child.stdin.end(input);
+    return started;
   };
 
   return {
@@ -95,6 +100,18 @@ async function setup(t, steps) {
     requests,
     start,
     run: (args, input) => start(args, input).ended,
+    /** Runs the client in a real terminal. `keys` are pairs: what has to show up, and what is typed then. */
+    async inTerminal(args, keys = []) {
+      const python = "import os, pty, sys; sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))";
+      const { child, ended, out } = launch("python3", ["-c", python, process.execPath, CLIENT, ...args]);
+      let from = 0;
+      for (const [text, typed] of keys) {
+        await until(`"${text}" on the screen: ${out.stdout}`, () => out.stdout.includes(text, from));
+        from = out.stdout.length;
+        child.stdin.write(typed);
+      }
+      return { ...(await ended), screen: out.stdout };
+    },
     /** Saves a session as an earlier run would have, `age` seconds ago. */
     saveSession(id, cwd, age, contents) {
       const file = at("data/cli-sessions", `${id}.json`);
@@ -292,3 +309,60 @@ test("long piped input is saved to a file", async (t) => {
   assert.ok(out.stderr.includes(file), out.stderr);
   assert.ok(!fs.existsSync(old), "piped text must not stay forever");
 });
+
+test("in a terminal a command only runs after a yes", async (t) => {
+  const asked = "approve rest of session";
+  const s = await setup(t, [step([bash("echo no > no\u202e")]), step([bash("echo yes > yes")]), answer("Done.")]);
+  const out = await s.inTerminal(["go"], [[asked, "n"], [asked, "y"]]);
+  assert.equal(out.code, 0, out.screen);
+  assert.deepEqual(answers(s.requests[1])[0], ["bash", 1, "Command skipped by user confirmation."]);
+  assert.deepEqual([fs.readdirSync(s.at("project")), answers(s.requests[2])[0][1]], [["yes"], 0]);
+  assert.ok(out.screen.includes("$ echo no > no\\u{202e}"), "hidden characters have to be visible");
+
+  const all = await setup(t, [step([bash("echo 1 >> made"), bash("echo 2 >> made")]), answer("Done.")]);
+  assert.equal((await all.inTerminal(["go"], [[asked, "a"]])).code, 0);
+  assert.equal(fs.readFileSync(all.at("project/made"), "utf8"), "1\n2\n");
+}, noTerminal);
+
+test("a command can ask something in the terminal", async (t) => {
+  const s = await setup(t, [step([bash("printf 'Name? ' > /dev/tty; read -r name < /dev/tty; echo \"got $name\"")]), answer("Done.")]);
+  const out = await s.inTerminal([], [["(auto)", "go\r"], ["approve rest of session", "y"], ["Name? ", "Kim\r"], ["(auto)", "/exit\r"]]);
+  assert.equal(out.code, 0, out.screen);
+  assert.match(answers(s.requests[1])[0][2], /^got Kim\n/);
+}, noTerminal);
+
+test("the question can be turned off", async (t) => {
+  const run = step([bash("true")]);
+  const s = await setup(t, [run, answer("Done.")]);
+  assert.equal((await s.inTerminal(["--trust", "go"])).code, 0);
+  assert.equal(answers(s.requests[1])[0][1], 0);
+
+  const saved = await setup(t, [run, answer("Done.")]);
+  fs.writeFileSync(saved.at("config/ofch/config.json"), '{ "confirm": false }');
+  assert.equal((await saved.inTerminal(["go"])).code, 0);
+  assert.equal(answers(saved.requests[1])[0][1], 0);
+
+  // `--confirm` counts more than what is saved
+  const asks = await setup(t, [run, answer("Done.")]);
+  fs.writeFileSync(asks.at("config/ofch/config.json"), '{ "confirm": false }');
+  assert.equal((await asks.inTerminal(["--confirm", "go"], [["approve rest of session", "n"]])).code, 0);
+  assert.equal(answers(asks.requests[1])[0][1], 1);
+}, noTerminal);
+
+test("--confirm needs a terminal", async (t) => {
+  const s = await setup(t, [step([bash("echo x > made")]), answer("Done.")]);
+  for (const args of [["exec", "--confirm", "go"], ["exec", "--confirm", "--json", "go"]]) {
+    const out = await s.run(args);
+    assert.deepEqual([out.code, s.requests.length], [2, 0]);
+    assert.match(out.stderr, /--confirm needs a terminal/);
+  }
+});
+
+test("Ctrl+C in the question stops the turn, and at the prompt it ends the program", async (t) => {
+  const s = await setup(t, [step([bash("echo x > made"), bash("echo y > made")])]);
+  const out = await s.inTerminal(["-c"], [["gemini-4-neon (auto)", "go\r"], ["approve rest of session", "\x03"], ["The session is kept", ""], ["gemini-4-neon (auto)", "\x03"]]);
+  assert.equal(out.code, 0, out.screen);
+  assert.match(out.screen, /No saved session in this folder yet\. This is a new one\./);
+  assert.deepEqual([s.requests.length, fs.existsSync(s.at("project/made"))], [1, false]);
+  assert.deepEqual(answers(s.savedSessions()[0]).map((a) => a[1]), [130, 130]);
+}, noTerminal);

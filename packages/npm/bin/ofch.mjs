@@ -1638,6 +1638,14 @@ async function runTurns(prompt, opts, state, signal) {
       } else if (signal.aborted) {
         fnResponses.push(toolAnswer(name, 130, "[cancelled]"));
       } else if (name === "bash") {
+        if (opts.confirm) {
+          const choice = await confirmCommand(label, cmd);
+          if (choice === "all") opts.confirm = false;
+          if (choice === "skip") {
+            fnResponses.push(signal.aborted ? toolAnswer(name, 130, "[cancelled]") : toolAnswer(name, 1, "Command skipped by user confirmation."));
+            continue;
+          }
+        }
         const maxToolCols = Math.max(50, (process.stderr.columns || 88) - 4);
         if (jsonMode) emitJson({ type: "tool_start", tool: "bash", command: cmd, summary });
         const runSpin = startSpinner(
@@ -1823,6 +1831,7 @@ const SLASH_COMMANDS = [
   { cmd: "/diff", desc: "Show colorized git diff in current workspace" },
   { cmd: "/resume", desc: "Resume a previous saved OFCH session" },
   { cmd: "/theme", desc: "Switch halftone theme (pine | ice | amber | wine)" },
+  { cmd: "/confirm", desc: "Ask before every command (saved)" },
   { cmd: "/doctor", desc: "Run environment, auth, and cloud health check" },
   { cmd: "/status", desc: "Show active session, org, and API endpoint" },
   { cmd: "/login", desc: "Sign in to One AI Cloud via browser" },
@@ -1942,6 +1951,44 @@ async function selectMenu(title, items, currentValue) {
     render();
     process.stdin.on("keypress", onKey);
   });
+}
+
+/** Make invisible characters visible, so a command cannot hide or rewrite part of itself on screen. */
+function visibleText(text) {
+  const hidden = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
+  return String(text).replace(hidden, (ch) => `\\u{${ch.codePointAt(0).toString(16)}}`);
+}
+
+/**
+ * Asks before a command runs. Shows the whole command: anything left out would be approved without being seen.
+ * Returns "run", "all" or "skip". Ctrl+C means no, and stops the whole turn.
+ */
+async function confirmCommand(title, command) {
+  const c = USE_ERR_COLOR;
+  readline.emitKeypressEvents(process.stdin);
+  process.stdin.setRawMode(true);
+  process.stdin.resume();
+  // Keys typed before the question appears are not an answer to it
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  console.error(`  ${amber("?", c)} ${bold(visibleText(title || "Approve command?"), c)}`);
+  for (const [i, line] of visibleText(command).split("\n").entries()) console.error(`    ${dim(i === 0 ? "$" : " ", c)} ${line}`);
+  process.stderr.write(`  ${accent("›", c)} [${bold("y", c)}] run · [${bold("n", c)}] skip · [${bold("a", c)}] approve rest of session: `);
+  const choice = await new Promise((resolve) => {
+    const answers = { y: "run", return: "run", enter: "run", n: "skip", escape: "skip", a: "all" };
+    const onKey = (_, key = {}) => {
+      const stop = key.ctrl && key.name === "c";
+      if (stop) runningTurn?.abort();
+      const picked = stop ? "skip" : !key.ctrl && !key.meta && answers[key.name];
+      if (!picked) return;
+      process.stdin.removeListener("keypress", onKey);
+      resolve(picked);
+    };
+    process.stdin.on("keypress", onKey);
+  });
+  process.stdin.setRawMode(false);
+  process.stderr.write("\n");
+  return choice;
 }
 
 /**
@@ -2357,6 +2404,12 @@ async function cmdInteractive(opts, initialRecord = null) {
       printGitDiff(cwd);
       continue;
     }
+    if (line === "/confirm") {
+      opts.confirm = !opts.confirm;
+      saveConfig({ confirm: opts.confirm });
+      console.log(`${accent("✓")} Bash command confirmation ${opts.confirm ? bold("enabled") : dim("disabled")}.\n`);
+      continue;
+    }
     if (line === "/doctor") {
       await cmdDoctor();
       continue;
@@ -2533,6 +2586,8 @@ ${bold("Options")}
   ${dim("-c, --continue")}                     Continue the last session in this folder
   ${dim("--resume")}                           Choose a saved session interactively
   ${dim("--json")}                             Emit newline-delimited JSON events
+  ${dim("--confirm")}                          Ask before every command ${dim("(default in a terminal)")}
+  ${dim("--trust")}                            Don't ask before commands
   ${dim("--theme <name>")}                     Halftone theme: pine | ice | amber | wine
   ${dim("--max-turns <n>")}                    Maximum turns ${dim(`(default: ${DEFAULT_MAX_TURNS})`)}
   ${dim("--max-cost <usd>")}                   Optional hard USD spend ceiling
@@ -2585,6 +2640,8 @@ function readFlags(args, opts) {
     } else if (arg === "-c" || arg === "--continue") opts.continueSession = true;
     else if (arg === "--resume") opts.resumeSession = true;
     else if (arg === "--json") opts.json = true;
+    else if (arg === "--confirm") opts.confirm = true;
+    else if (arg === "--trust") opts.trust = true;
     else if (arg === "--no-browser") opts.noBrowser = true;
     else throw new Error(`Unknown option ${arg}. If it belongs to the prompt, put -- in front of the prompt.`);
   }
@@ -2639,6 +2696,14 @@ async function main() {
     prompt = readFlags(args.slice(opts.exec ? 1 : 0), opts);
   } catch (err) {
     return wrongUse(err.message);
+  }
+  if (opts.confirm && (opts.json || !process.stdin.isTTY)) {
+    return wrongUse("--confirm needs a terminal to ask in, so it can't be used with --json or piped input.");
+  }
+  if (!opts.exec && !opts.json && process.stdin.isTTY && IS_ERR_TTY) {
+    // There is no sandbox here, so asking is the only protection
+    const saved = loadConfig();
+    opts.confirm ||= saved.confirm ?? !(opts.trust || saved.trust === true);
   }
   process.on("SIGINT", onInterrupt);
 
