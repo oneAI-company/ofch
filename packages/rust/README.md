@@ -1,6 +1,6 @@
 # OFCH: One Fucking Cheap Harness
 
-Thin Rust CLI for [One AI Company](https://oneai.company)'s lean server-side agent harness ([ofch.dev](https://ofch.dev) / [onefuckingcheapharness.com](https://onefuckingcheapharness.com)).
+Thin Rust CLI for [One AI Company](https://oneai.company)'s lean server-side agent harness ([oneai.company/harness](https://oneai.company/harness)).
 
 ```bash
 cargo install ofch

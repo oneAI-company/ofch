@@ -1,6 +1,6 @@
 [package]
 name = "ofch"
-version = "0.2.0"
+version = "0.2.2"
 edition = "2021"
 description = "OFCH: One Fucking Cheap Harness - thin CLI for One AI Company's lean server-side agent harness"
 license = "MIT"
