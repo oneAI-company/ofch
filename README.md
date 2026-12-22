@@ -123,6 +123,99 @@ ofch "fix the race condition in src/worker.rs and add a regression test"
 
 ---
 
+## Customize
+
+Make the harness feel like your own editor again — **12 built-in themes** (including our two signature One AI Company palettes and the top developer classics), a live **Custom Theme Studio**, **Typography & Density** controls (*Plus Jakarta Sans / Inter / SF Pro / Newsreader*, *IBM Plex Mono / JetBrains Mono / Fira Code / Geist Mono / Berkeley Mono*, *Compact / Default / Comfortable*), drop-in dotfiles JSON themes in `~/.one-ai-company-ofch/themes/*.json`, and **two-way Desktop ↔ Rust CLI theme sync** (`ofch --theme <id>` or `/theme`).
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/themes/theme-light.webp" alt="OFCH Light theme — signature Alabaster Linen and Botanical Pine" width="100%" />
+      <br/>
+      <strong>OFCH Light</strong> <em>(Signature)</em> — Warm Alabaster Linen &amp; Botanical Pine
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/themes/theme-dark.webp" alt="OFCH Dark theme — signature Deep Pine Slate and Sage Mint" width="100%" />
+      <br/>
+      <strong>OFCH Dark</strong> <em>(Signature)</em> — Deep Pine Slate &amp; Sage Mint
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/themes/theme-dracula.webp" alt="Dracula theme in OFCH Desktop" width="100%" />
+      <br/>
+      <strong>Dracula</strong> — Iconic midnight charcoal &amp; vibrant violet
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/themes/theme-catppuccin-mocha.webp" alt="Catppuccin Mocha theme in OFCH Desktop" width="100%" />
+      <br/>
+      <strong>Catppuccin Mocha</strong> — Soothing pastel mocha &amp; lavender mauve
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/themes/theme-one-dark-pro.webp" alt="One Dark Pro theme in OFCH Desktop" width="100%" />
+      <br/>
+      <strong>One Dark Pro</strong> — Atom &amp; VS Code charcoal &amp; electric blue
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/themes/theme-tokyo-night.webp" alt="Tokyo Night theme in OFCH Desktop" width="100%" />
+      <br/>
+      <strong>Tokyo Night</strong> — Deep Tokyo indigo &amp; crisp periwinkle
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/themes/theme-gruvbox-dark.webp" alt="Gruvbox Dark theme in OFCH Desktop" width="100%" />
+      <br/>
+      <strong>Gruvbox Dark</strong> — Retro roasted umber &amp; warm ochre gold
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/themes/theme-nord-frost.webp" alt="Nord theme in OFCH Desktop" width="100%" />
+      <br/>
+      <strong>Nord</strong> — Arctic polar slate &amp; glacier frost blue
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/themes/theme-rose-pine.webp" alt="Rosé Pine theme in OFCH Desktop" width="100%" />
+      <br/>
+      <strong>Rosé Pine</strong> — Velvet plum charcoal &amp; dusty rose
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/themes/theme-solarized-linen.webp" alt="Solarized Light theme in OFCH Desktop" width="100%" />
+      <br/>
+      <strong>Solarized Light</strong> — Classic warm cream &amp; ocean cyan
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/themes/theme-paper-sepia.webp" alt="Archival Sepia theme in OFCH Desktop" width="100%" />
+      <br/>
+      <strong>Archival Sepia</strong> — Warm book parchment &amp; burnt sienna
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/themes/theme-swiss-editorial.webp" alt="Swiss Editorial theme in OFCH Desktop" width="100%" />
+      <br/>
+      <strong>Swiss Editorial</strong> — Crisp gallery white &amp; cobalt ink
+    </td>
+  </tr>
+</table>
+
+<details>
+  <summary><strong>Custom Theme Studio, Typography &amp; Dotfiles Sync</strong> (click to preview)</summary>
+  <br/>
+  <img src="docs/screenshots/themes/theme-studio.webp" alt="OFCH Appearance and Custom Themes Studio with Typography and Density controls" width="100%" />
+  <br/>
+  <ul>
+    <li><strong>Live Theme Builder:</strong> Open <strong>Settings (<code>⌘,</code>) → Appearance &amp; Themes</strong> or the top-right <strong>Palette</strong> switcher to edit any palette live with WCAG contrast grades and 1-click <em>Harmonize</em>.</li>
+    <li><strong>Dotfiles Drop-In Folder:</strong> Drop any <code>*.json</code> theme into <code>~/.one-ai-company-ofch/themes/</code> — both the Desktop app and the Rust CLI load it automatically.</li>
+    <li><strong>CLI Sync:</strong> Switching themes in Desktop (or via <code>/theme</code> in the CLI) automatically syncs your truecolor halftone emblem and accents across both clients.</li>
+  </ul>
+</details>
+
+---
+
 ## Two Ways to Cut Token Spend (Both Included in One Seat)
 
 | | **One AI Company Gateway** *(2-min drop-in)* | **One Fucking Cheap Harness** *(Native App & CLI)* |
