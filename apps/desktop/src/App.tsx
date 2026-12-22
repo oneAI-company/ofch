@@ -2120,7 +2120,7 @@ export default function App() {
               <div className="thread-header">
                 <div className="thread-header-top">
                   <div className="thread-kicker" style={{ minWidth: 0 }}>
-                    <span className="badge-pine">{activeThread.status}</span>
+                    <span className="badge-pine">{activeThread.status.replace(/_/g, " ")}</span>
                     {activeThread.archived && (
                       <button
                         type="button"
