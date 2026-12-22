@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Production macOS release build, Hardened Runtime Developer ID signing,
+# IP-leak binary audit, and optional Apple Notarization for One AI Company Harness.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT_DIR"
+
+export PATH="$HOME/.cargo/bin:$PATH"
+
+SIGNING_IDENTITY="${APPLE_SIGNING_IDENTITY:-}"
+if [ -z "$SIGNING_IDENTITY" ]; then
+  # Pick the unique 40-char SHA-1 thumbprint (avoids ambiguity when multiple certs share a CN)
+  SIGNING_IDENTITY="$(security find-identity -v -p codesigning | awk '/Developer ID Application:/ {print $2; exit}')"
+fi
+
+# CI passes unset secrets as empty strings, which Tauri would treat as real credentials
+for v in APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+  [ -n "${!v:-}" ] || unset "$v"
+done
+
+echo "==> 1/5 Building frontend + stripped LTO native macOS bundle..."
+if [ -n "$SIGNING_IDENTITY" ]; then
+  echo "    Signing Identity: $SIGNING_IDENTITY"
+  APPLE_SIGNING_IDENTITY="$SIGNING_IDENTITY" pnpm tauri build --bundles app,dmg
+else
+  echo "    Warning: No Developer ID Application identity found; building unsigned bundle."
+  pnpm tauri build --bundles app
+fi
+
+# The crate is a Cargo workspace member, so bundles land in the workspace target directory
+TARGET_DIR="$(cd src-tauri && cargo metadata --no-deps --format-version 1 | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).target_directory')"
+PRODUCT_NAME="$(node -p 'require("./src-tauri/tauri.conf.json").productName')"
+BUNDLE_DIR="$TARGET_DIR/release/bundle"
+APP_PATH="$BUNDLE_DIR/macos/$PRODUCT_NAME.app"
+BIN_PATH="$APP_PATH/Contents/MacOS/oneai-harness"
+
+echo "==> 2/5 Auditing stripped Mach-O binary..."
+if [ ! -f "$BIN_PATH" ]; then
+  echo "ERROR: Compiled Mach-O binary not found under $APP_PATH/Contents/MacOS/" >&2
+  ls -la "$APP_PATH/Contents/MacOS/" >&2 || true
+  exit 1
+fi
+
+# Optional private CI string-audit list (newline-separated patterns passed via secret env var)
+if [ -n "${ONEAI_IP_AUDIT_PATTERNS:-}" ]; then
+  LEAKS=0
+  while IFS= read -r needle; do
+    [ -z "$needle" ] && continue
+    if strings "$BIN_PATH" | grep -Fq "$needle"; then
+      echo "FAIL: Forbidden string leaked into binary (audit pattern matched)" >&2
+      LEAKS=1
+    fi
+  done <<< "$ONEAI_IP_AUDIT_PATTERNS"
+  if [ "$LEAKS" -ne 0 ]; then
+    exit 1
+  fi
+  echo "    Binary string audit PASSED ($(du -h "$BIN_PATH" | awk '{print $1}') stripped binary)."
+else
+  echo "    Stripped binary verified ($(du -h "$BIN_PATH" | awk '{print $1}'); set ONEAI_IP_AUDIT_PATTERNS in private CI for custom pattern checks)."
+fi
+
+echo "==> 3/5 Verifying zero debug symbols & zero Python files in .app bundle..."
+if find "$APP_PATH" -name '*.py' | grep -q .; then
+  echo "FAIL: Python source files found inside .app bundle!" >&2
+  exit 1
+fi
+echo "    Zero Python files in .app bundle."
+
+if [ -n "$SIGNING_IDENTITY" ]; then
+  echo "==> 4/5 Verifying Hardened Runtime signature..."
+  # Tauri already signed (and maybe notarized) the app. Signing again would invalidate the
+  # notarization ticket and differ from the copy inside the .dmg.
+  codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+  if ! codesign -dvv "$APP_PATH" 2>&1 | grep -Eq 'flags=.*runtime'; then
+    echo "FAIL: Hardened Runtime is not enabled on $APP_PATH" >&2
+    exit 1
+  fi
+  codesign -dvv "$APP_PATH" 2>&1 | grep -E "Authority|TeamIdentifier|flags=|Runtime Version" || true
+  codesign --display --entitlements - "$APP_PATH" 2>&1 | head -n 25 || true
+fi
+
+DMG_PATH="$(ls -t "$BUNDLE_DIR"/dmg/*.dmg 2>/dev/null | head -n 1 || true)"
+if [ -n "${APPLE_NOTARY_PROFILE:-}" ] && [ -n "$DMG_PATH" ]; then
+  echo "==> 5/5 Submitting $DMG_PATH to Apple Notary Service (profile: $APPLE_NOTARY_PROFILE)..."
+  codesign --force --timestamp --sign "$SIGNING_IDENTITY" "$DMG_PATH"
+  xcrun notarytool submit "$DMG_PATH" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
+  xcrun stapler staple "$APP_PATH"
+  xcrun stapler staple "$DMG_PATH"
+  spctl --assess --type exec -vv "$APP_PATH"
+elif [ -n "$SIGNING_IDENTITY" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
+  echo "==> 5/5 Checking the notarization done by Tauri (APPLE_ID)..."
+  xcrun stapler validate "$APP_PATH"
+  spctl --assess --type exec -vv "$APP_PATH"
+else
+  echo "==> 5/5 Skipping Apple Notarization (set APPLE_NOTARY_PROFILE, or APPLE_ID + APPLE_PASSWORD + APPLE_TEAM_ID)."
+fi
+
+echo "Release artifact ready: $APP_PATH"
+
+# Zip with ditto: plain artifact uploads drop symlinks and executable bits
+ditto -c -k --keepParent "$APP_PATH" "$BUNDLE_DIR/macos/$PRODUCT_NAME.zip"

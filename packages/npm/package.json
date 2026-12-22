@@ -1,0 +1,38 @@
+{
+  "name": "@oneai-company/ofch",
+  "version": "0.2.0",
+  "description": "OFCH: One Fucking Cheap Harness - thin CLI for One AI Company's lean server-side agent harness",
+  "keywords": [
+    "ai",
+    "agent",
+    "harness",
+    "cli",
+    "coding-agent",
+    "llm",
+    "tokenomics",
+    "oneai"
+  ],
+  "homepage": "https://ofch.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/oneAI-company/ofch.git",
+    "directory": "packages/npm"
+  },
+  "bugs": {
+    "url": "https://github.com/oneAI-company/ofch/issues"
+  },
+  "license": "MIT",
+  "author": "One AI Company <hello@oneai.company>",
+  "type": "module",
+  "bin": {
+    "ofch": "bin/ofch.mjs"
+  },
+  "files": [
+    "bin/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

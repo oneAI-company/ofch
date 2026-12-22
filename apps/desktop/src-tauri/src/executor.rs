@@ -1,0 +1,2497 @@
+//! Thin Local Executor for One AI Harness.
+//!
+//! Responsibilities strictly limited to local tool execution & transcript persistence:
+//! - `exec_bash_scrubbed`: scrubbed env, process-group isolation (`setsid` + `killpg`), 12K truncation
+//! - `read_image_sandboxed`: workspace/session jail + magic-byte MIME sniff
+//! - Transcript inspection, pruning & rollback
+//! - Thin turn loop delegating ALL prompt assembly, cost optimization, and safety gates
+//!   to One AI Cloud (`POST /api/v1/agent/step`).
+
+use crate::artifacts::{artifacts_dir_for, sync_artifacts};
+use crate::git_ops::{format_git_freshness_note, get_git_freshness};
+use crate::security::{build_seatbelt_profile, build_trust_seatbelt_profile, redact_secrets};
+use crate::skills::discover_skills;
+use crate::store::{atomic_write_bytes, atomic_write_json, get_real_home_dir, random_hex, safe_read_json, utc_now_iso};
+use crate::transport::CloudClient;
+use base64::Engine;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const DEFAULT_OUTPUT_MAX_CHARS: usize = 12_000;
+const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+const MAX_UPLOAD_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_UPLOAD_FILE_BYTES: usize = 50 * 1024 * 1024;
+
+pub struct RunControl {
+    pub abort_flag: Arc<AtomicBool>,
+    trust_flag: AtomicBool,
+    inner: Mutex<RunControlInner>,
+}
+
+struct RunControlInner {
+    active_model: String,
+    active_effort: String,
+    steer_queue: Vec<String>,
+}
+
+impl RunControl {
+    pub fn new(model: String, effort: String) -> Self {
+        Self {
+            abort_flag: Arc::new(AtomicBool::new(false)),
+            trust_flag: AtomicBool::new(false),
+            inner: Mutex::new(RunControlInner {
+                active_model: model,
+                active_effort: effort,
+                steer_queue: Vec::new(),
+            }),
+        }
+    }
+
+    pub fn trust_mode(&self) -> bool {
+        self.trust_flag.load(Ordering::Relaxed)
+    }
+
+    pub fn set_trust_mode(&self, enabled: bool) {
+        self.trust_flag.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn model(&self) -> String {
+        self.inner.lock().unwrap().active_model.clone()
+    }
+
+    pub fn effort(&self) -> String {
+        self.inner.lock().unwrap().active_effort.clone()
+    }
+
+    pub fn set_model(&self, m: String) {
+        self.inner.lock().unwrap().active_model = m;
+    }
+
+    pub fn set_effort(&self, e: String) {
+        self.inner.lock().unwrap().active_effort = e;
+    }
+
+    pub fn push_steer(&self, text: String) {
+        let t = text.trim().to_string();
+        if !t.is_empty() {
+            self.inner.lock().unwrap().steer_queue.push(t);
+        }
+    }
+
+    pub fn pop_steers(&self) -> Vec<String> {
+        let mut g = self.inner.lock().unwrap();
+        std::mem::take(&mut g.steer_queue)
+    }
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+fn normalize_contents(contents: Vec<Value>) -> Vec<Value> {
+    let mut cleaned = Vec::with_capacity(contents.len());
+    for item in contents {
+        let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let Some(arr) = item.get("parts").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let valid_parts: Vec<Value> = arr
+            .iter()
+            .filter(|p| p.as_object().map(|o| !o.is_empty()).unwrap_or(false))
+            .cloned()
+            .collect();
+        if valid_parts.is_empty() {
+            continue;
+        }
+        if role == "user" {
+            let has_fr = valid_parts.iter().any(|p| p.get("functionResponse").is_some());
+            if has_fr {
+                let fr_parts: Vec<Value> = valid_parts
+                    .iter()
+                    .filter(|p| p.get("functionResponse").is_some())
+                    .cloned()
+                    .collect();
+                let other_parts: Vec<Value> = valid_parts
+                    .iter()
+                    .filter(|p| p.get("functionResponse").is_none())
+                    .cloned()
+                    .collect();
+                if !fr_parts.is_empty() {
+                    cleaned.push(json!({ "role": "user", "parts": fr_parts }));
+                }
+                if !other_parts.is_empty() {
+                    cleaned.push(json!({ "role": "user", "parts": other_parts }));
+                }
+                continue;
+            }
+        }
+        cleaned.push(json!({ "role": if role.is_empty() { "user" } else { role }, "parts": valid_parts }));
+    }
+
+    // Ensure every model turn with functionCall(s) is immediately followed by functionResponse(s)
+    let mut out = Vec::with_capacity(cleaned.len());
+    for i in 0..cleaned.len() {
+        let cur = cleaned[i].clone();
+        let is_model = cur.get("role").and_then(|v| v.as_str()) == Some("model");
+        out.push(cur.clone());
+        if is_model {
+            let fc_names: Vec<String> = cur
+                .get("parts")
+                .and_then(|v| v.as_array())
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|p| p.get("functionCall"))
+                        .map(|fc| fc.get("name").and_then(|v| v.as_str()).unwrap_or("bash").to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !fc_names.is_empty() {
+                let next_has_fr = cleaned
+                    .get(i + 1)
+                    .map(|nxt| {
+                        nxt.get("role").and_then(|v| v.as_str()) == Some("user")
+                            && nxt
+                                .get("parts")
+                                .and_then(|v| v.as_array())
+                                .map(|ps| ps.iter().any(|p| p.get("functionResponse").is_some()))
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !next_has_fr {
+                    let synth: Vec<Value> = fc_names
+                        .into_iter()
+                        .map(|name| {
+                            json!({
+                                "functionResponse": {
+                                    "name": name,
+                                    "response": {
+                                        "exit_code": 130,
+                                        "output": "[Previous tool call was interrupted before completing]"
+                                    }
+                                }
+                            })
+                        })
+                        .collect();
+                    out.push(json!({ "role": "user", "parts": synth }));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn validate_transcript_json(raw: &[u8]) -> Option<Vec<Value>> {
+    let parsed: Value = serde_json::from_slice(raw).ok()?;
+    let arr = parsed.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    for item in arr {
+        let role = item.get("role").and_then(|v| v.as_str())?;
+        if role != "user" && role != "model" {
+            return None;
+        }
+        let parts = item.get("parts").and_then(|v| v.as_array())?;
+        if parts.is_empty() {
+            return None;
+        }
+    }
+    Some(arr.clone())
+}
+
+fn write_transcript_atomic(path: &Path, contents: &[Value]) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec_pretty(contents).unwrap_or_else(|_| b"[]".to_vec());
+    bytes.push(b'\n');
+    let _ = atomic_write_bytes(path, &bytes);
+    bytes
+}
+
+fn sniff_image_mime(raw: &[u8]) -> Option<&'static str> {
+    if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if raw.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("image/jpeg");
+    }
+    if raw.starts_with(b"GIF87a") || raw.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+fn ext_for_image_mime(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    }
+}
+
+fn sanitize_upload_stem(raw_name: &str) -> String {
+    let stem = Path::new(raw_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image");
+    let cleaned: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') { c } else { '-' })
+        .take(40)
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    if trimmed.is_empty() { "image".into() } else { trimmed.into() }
+}
+
+fn infer_attachment_mime(name: &str, raw: &[u8]) -> &'static str {
+    if let Some(m) = sniff_image_mime(raw) {
+        return m;
+    }
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    match ext.as_str() {
+        "pdf" => "application/pdf",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "json" | "jsonl" => "application/json",
+        "md" | "markdown" => "text/markdown",
+        "html" | "htm" => "text/html",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "yaml" | "yml" => "text/yaml",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "txt" | "log" | "py" | "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "go"
+        | "java" | "kt" | "swift" | "dart" | "c" | "cc" | "cpp" | "h" | "hpp" | "rb" | "php"
+        | "sh" | "zsh" | "bash" | "sql" | "toml" | "ini" | "cfg" | "conf" | "env" | "css"
+        | "scss" | "tf" | "hcl" | "dockerfile" => "text/plain",
+        _ => {
+            if std::str::from_utf8(&raw[..raw.len().min(4096)]).is_ok() {
+                "text/plain"
+            } else {
+                "application/octet-stream"
+            }
+        }
+    }
+}
+
+fn format_bytes_short(n: usize) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.1} MB", n as f64 / (1024.0 * 1024.0))
+    } else if n >= 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+fn sanitize_upload_ext(raw_name: &str) -> String {
+    let ext = Path::new(raw_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let cleaned: String = ext
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .collect();
+    cleaned
+}
+
+fn is_sensitive_source_path(p: &Path, data_dir: &Path) -> bool {
+    let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canon_data = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    for rel in [".secrets.json", "settings.json", "state.json"] {
+        if canon == canon_data.join(rel) || p == data_dir.join(rel) {
+            return true;
+        }
+    }
+    let real_home = get_real_home_dir();
+    let canon_home = fs::canonicalize(&real_home).unwrap_or(real_home);
+    for sub in [".ssh", ".aws", ".gnupg", ".kube", ".config/gcloud", ".config/gh", "Library/Keychains"] {
+        if canon.starts_with(canon_home.join(sub)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Save ANY dropped, pasted, or picked attachment (images, PDFs, CSVs, logs, code, ZIPs,
+/// audio/video, or large text pastes) into `<session_dir>/uploads/` (`0600`).
+/// - Images (PNG/JPEG/WEBP/GIF, plus macOS HEIC auto-conversion & >5 MB downscaling via `sips`)
+///   return `kind: "image"` with `data_url` and are sent inline as vision `inlineData`.
+/// - All other files return `kind: "file"` (up to 50 MB) and are injected into the agent prompt
+///   strictly by local file path reference so zero prompt tokens are wasted.
+pub fn save_uploaded_attachment(
+    session_dir: &Path,
+    data_dir: &Path,
+    source_path: Option<&str>,
+    name: Option<&str>,
+    mime_hint: Option<&str>,
+    data_base64: Option<&str>,
+    text_content: Option<&str>,
+) -> Result<Value, String> {
+    let (mut raw_bytes, orig_name): (Vec<u8>, String) = if let Some(sp) = source_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(sp);
+        if is_sensitive_source_path(&p, data_dir) {
+            return Err("Refusing to attach sensitive credential or harness configuration file".into());
+        }
+        let meta = fs::metadata(&p).map_err(|e| format!("Cannot read file: {e}"))?;
+        if !meta.is_file() {
+            return Err("Dropped item is a folder — use '+ Add folder' to attach folders".into());
+        }
+        if meta.len() as usize > MAX_UPLOAD_FILE_BYTES {
+            return Err(format!("File exceeds {} MB limit", MAX_UPLOAD_FILE_BYTES / (1024 * 1024)));
+        }
+        let fname = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("attachment.bin")
+            .to_string();
+        let ext = sanitize_upload_ext(&fname);
+        let mut bytes = fs::read(&p).map_err(|e| format!("Failed reading file: {e}"))?;
+        if sniff_image_mime(&bytes).is_none() && (ext == "heic" || ext == "heif") && cfg!(target_os = "macos") {
+            let tmp_jpg = std::env::temp_dir().join(format!("oneai-heic-{}.jpg", random_hex(4)));
+            let ok = Command::new("/usr/bin/sips")
+                .args(["-s", "format", "jpeg", "-s", "formatOptions", "85"])
+                .arg(&p)
+                .args(["--out"])
+                .arg(&tmp_jpg)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                if let Ok(conv) = fs::read(&tmp_jpg) {
+                    bytes = conv;
+                }
+            }
+            let _ = fs::remove_file(&tmp_jpg);
+        }
+        (bytes, fname)
+    } else if let Some(txt) = text_content {
+        let bytes = txt.as_bytes().to_vec();
+        if bytes.is_empty() {
+            return Err("Empty text attachment".into());
+        }
+        if bytes.len() > MAX_UPLOAD_FILE_BYTES {
+            return Err(format!("Text attachment exceeds {} MB limit", MAX_UPLOAD_FILE_BYTES / (1024 * 1024)));
+        }
+        let fname = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("pasted-text.txt")
+            .to_string();
+        (bytes, fname)
+    } else if let Some(b64_raw) = data_base64.map(str::trim).filter(|s| !s.is_empty()) {
+        let b64_clean = b64_raw
+            .split_once(";base64,")
+            .map(|(_, rest)| rest)
+            .unwrap_or(b64_raw);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64_clean)
+            .map_err(|e| format!("Invalid base64 attachment data: {e}"))?;
+        if bytes.len() > MAX_UPLOAD_FILE_BYTES {
+            return Err(format!("File exceeds {} MB limit", MAX_UPLOAD_FILE_BYTES / (1024 * 1024)));
+        }
+        let fname = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("attachment.bin")
+            .to_string();
+        (bytes, fname)
+    } else {
+        return Err("Provide source_path, data_base64, or text_content".into());
+    };
+
+    let uploads_dir = session_dir.join("uploads");
+    let _ = fs::create_dir_all(&uploads_dir);
+
+    // If image exceeds 5 MiB (up to 10 MiB), downscale cleanly on macOS via sips so it fits inline vision!
+    if sniff_image_mime(&raw_bytes).is_some() {
+        if raw_bytes.len() > MAX_UPLOAD_IMAGE_BYTES {
+            return Err(format!("Image exceeds {} MB limit", MAX_UPLOAD_IMAGE_BYTES / (1024 * 1024)));
+        }
+        if raw_bytes.len() > MAX_IMAGE_BYTES && cfg!(target_os = "macos") {
+            let tmp_in = std::env::temp_dir().join(format!("oneai-img-in-{}", random_hex(4)));
+            let tmp_out = std::env::temp_dir().join(format!("oneai-img-out-{}.jpg", random_hex(4)));
+            if fs::write(&tmp_in, &raw_bytes).is_ok() {
+                let ok = Command::new("/usr/bin/sips")
+                    .args(["-Z", "2048", "-s", "format", "jpeg", "-s", "formatOptions", "82"])
+                    .arg(&tmp_in)
+                    .args(["--out"])
+                    .arg(&tmp_out)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok {
+                    if let Ok(resized) = fs::read(&tmp_out) {
+                        if !resized.is_empty() && resized.len() <= MAX_IMAGE_BYTES {
+                            raw_bytes = resized;
+                        }
+                    }
+                }
+            }
+            let _ = fs::remove_file(&tmp_in);
+            let _ = fs::remove_file(&tmp_out);
+        }
+    }
+
+    let id = format!("att-{}", random_hex(4));
+    let stem = sanitize_upload_stem(&orig_name);
+    if let Some(img_mime) = sniff_image_mime(&raw_bytes) {
+        let ext = ext_for_image_mime(img_mime);
+        let stored_name = format!("{id}-{stem}.{ext}");
+        let dst = uploads_dir.join(&stored_name);
+        atomic_write_bytes(&dst, &raw_bytes).map_err(|e| format!("Failed saving uploaded image: {e}"))?;
+        let canon_dst = fs::canonicalize(&dst).unwrap_or(dst);
+        let b64 = if raw_bytes.len() <= MAX_IMAGE_BYTES {
+            base64::engine::general_purpose::STANDARD.encode(&raw_bytes)
+        } else {
+            String::new()
+        };
+        return Ok(json!({
+            "id": id,
+            "kind": "image",
+            "name": stored_name,
+            "display_name": orig_name,
+            "path": canon_dst.to_string_lossy(),
+            "mime_type": img_mime,
+            "size_bytes": raw_bytes.len(),
+            "data_url": if b64.is_empty() { String::new() } else { format!("data:{img_mime};base64,{b64}") },
+        }));
+    }
+
+    let ext = sanitize_upload_ext(&orig_name);
+    let stored_name = if ext.is_empty() {
+        format!("{id}-{stem}")
+    } else {
+        format!("{id}-{stem}.{ext}")
+    };
+    let dst = uploads_dir.join(&stored_name);
+    atomic_write_bytes(&dst, &raw_bytes).map_err(|e| format!("Failed saving uploaded file: {e}"))?;
+    let canon_dst = fs::canonicalize(&dst).unwrap_or(dst);
+    let mime = mime_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.contains('/'))
+        .unwrap_or_else(|| infer_attachment_mime(&orig_name, &raw_bytes));
+
+    Ok(json!({
+        "id": id,
+        "kind": "file",
+        "name": stored_name,
+        "display_name": orig_name,
+        "path": canon_dst.to_string_lossy(),
+        "mime_type": mime,
+        "size_bytes": raw_bytes.len(),
+        "data_url": "",
+    }))
+}
+
+pub struct ResolvedAttachment {
+    pub name: String,
+    pub display_name: String,
+    pub path: PathBuf,
+    pub kind: String, // "image" | "file"
+    pub mime_type: String,
+    pub size_bytes: usize,
+    pub b64_inline: Option<String>,
+}
+
+fn display_name_from_stored(stored: &str) -> String {
+    // Strip leading `att-<8hex>-` or `img-<8hex>-` prefix for clean display
+    for prefix in ["att-", "img-"] {
+        if let Some(rest) = stored.strip_prefix(prefix) {
+            if let Some((_, tail)) = rest.split_once('-') {
+                if !tail.is_empty() {
+                    return tail.to_string();
+                }
+            }
+        }
+    }
+    stored.to_string()
+}
+
+pub fn stage_pending_user_attachments(session_dir: &Path, attachment_names: &[String]) {
+    if attachment_names.is_empty() {
+        return;
+    }
+    let p = session_dir.join("pending_user_images.json");
+    let mut existing: Vec<String> = match safe_read_json(&p, json!([])) {
+        Value::Array(arr) => arr.into_iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+        _ => Vec::new(),
+    };
+    for name in attachment_names {
+        let clean = name.trim();
+        if !clean.is_empty() && !existing.iter().any(|e| e == clean) {
+            existing.push(clean.to_string());
+        }
+    }
+    if existing.len() > 24 {
+        let drop_n = existing.len() - 24;
+        existing.drain(0..drop_n);
+    }
+    let _ = atomic_write_json(&p, &json!(existing));
+}
+
+pub fn take_pending_user_attachments(session_dir: &Path) -> Vec<ResolvedAttachment> {
+    let p = session_dir.join("pending_user_images.json");
+    if !p.exists() {
+        return Vec::new();
+    }
+    let names: Vec<String> = match safe_read_json(&p, json!([])) {
+        Value::Array(arr) => arr.into_iter().filter_map(|v| v.as_str().map(String::from)).collect(),
+        _ => Vec::new(),
+    };
+    let _ = fs::remove_file(&p);
+
+    let uploads_root = match fs::canonicalize(session_dir.join("uploads")) {
+        Ok(r) => r,
+        Err(_) => return Vec::new(),
+    };
+    let mut resolved_out = Vec::new();
+    for raw_name in names {
+        let file_name = Path::new(raw_name.trim())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if file_name.is_empty() {
+            continue;
+        }
+        let candidate = uploads_root.join(file_name);
+        let Ok(resolved) = fs::canonicalize(&candidate) else { continue };
+        if !resolved.starts_with(&uploads_root) || !resolved.is_file() {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&resolved) else { continue };
+        let size_bytes = meta.len() as usize;
+        if size_bytes > MAX_UPLOAD_FILE_BYTES {
+            continue;
+        }
+        let display_name = display_name_from_stored(file_name);
+        // Only read full file bytes for images (<= 5 MiB) or small header sniff for non-images
+        let mut head = vec![0u8; size_bytes.min(4096)];
+        if let Ok(mut f) = fs::File::open(&resolved) {
+            let _ = f.read_exact(&mut head);
+        }
+        if let Some(img_mime) = sniff_image_mime(&head) {
+            if size_bytes <= MAX_IMAGE_BYTES {
+                if let Ok(bytes) = fs::read(&resolved) {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    resolved_out.push(ResolvedAttachment {
+                        name: file_name.to_string(),
+                        display_name,
+                        path: resolved,
+                        kind: "image".into(),
+                        mime_type: img_mime.to_string(),
+                        size_bytes,
+                        b64_inline: Some(b64),
+                    });
+                    continue;
+                }
+            }
+        }
+        let mime = infer_attachment_mime(&display_name, &head).to_string();
+        resolved_out.push(ResolvedAttachment {
+            name: file_name.to_string(),
+            display_name,
+            path: resolved,
+            kind: "file".into(),
+            mime_type: mime,
+            size_bytes,
+            b64_inline: None,
+        });
+    }
+    resolved_out
+}
+
+pub fn read_image_sandboxed(
+    path_str: &str,
+    workspace_dir: &Path,
+    session_dir: &Path,
+    extra_allowed_folders: &[PathBuf],
+) -> (i32, String, Option<String>, Option<String>) {
+    let raw_path = path_str.trim();
+    if raw_path.is_empty() {
+        return (2, "[error: empty image path]".into(), None, None);
+    }
+    let ws_root = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let sess_root = fs::canonicalize(session_dir).unwrap_or_else(|_| session_dir.to_path_buf());
+    let extra_roots: Vec<PathBuf> = extra_allowed_folders
+        .iter()
+        .map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.clone()))
+        .collect();
+    let p = Path::new(raw_path);
+    let candidate = if p.is_absolute() { p.to_path_buf() } else { ws_root.join(p) };
+    let resolved = match fs::canonicalize(&candidate) {
+        Ok(r) => r,
+        Err(e) => return (2, format!("[error: cannot read image '{raw_path}': {e}]"), None, None),
+    };
+    let in_allowed = resolved.starts_with(&ws_root)
+        || resolved.starts_with(&sess_root)
+        || extra_roots.iter().any(|r| resolved.starts_with(r));
+    if !in_allowed {
+        return (2, format!("[error: path '{raw_path}' escapes workspace/session sandbox]"), None, None);
+    }
+    let Ok(meta) = fs::symlink_metadata(&resolved) else {
+        return (2, format!("[error: cannot stat '{raw_path}']"), None, None);
+    };
+    if !meta.is_file() {
+        return (2, format!("[error: '{raw_path}' is not a regular file]"), None, None);
+    }
+    if meta.len() as usize > MAX_IMAGE_BYTES {
+        return (3, format!("[error: image exceeds {MAX_IMAGE_BYTES} bytes]"), None, None);
+    }
+    let Ok(raw) = fs::read(&resolved) else {
+        return (2, format!("[error: failed reading '{raw_path}']"), None, None);
+    };
+    let Some(mime) = sniff_image_mime(&raw) else {
+        return (4, format!("[error: unsupported image format for '{raw_path}']"), None, None);
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+    (
+        0,
+        format!("Image {raw_path} ({mime}, {} bytes)", raw.len()),
+        Some(mime.to_string()),
+        Some(b64),
+    )
+}
+
+fn ensure_cli_trampolines(data_dir: &Path) -> PathBuf {
+    let bin_dir = data_dir.join("bin");
+    let _ = fs::create_dir_all(&bin_dir);
+    if let Ok(exe) = std::env::current_exe() {
+        for (name, flag) in [("oneai-browser", "--browser-cli"), ("oneai-timer", "--timer-cli")] {
+            let cli_path = bin_dir.join(name);
+            let script = format!("#!/bin/sh\nexec \"{}\" {} \"$@\"\n", exe.display(), flag);
+            let _ = fs::write(&cli_path, script);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&cli_path, fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+    bin_dir
+}
+
+/// Copy a child's pipe into `buf`. Once `detached` is set, keep draining (so a background process
+/// does not die of SIGPIPE) but discard the data.
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    buf: Arc<Mutex<String>>,
+    detached: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let Some(mut r) = pipe else { return };
+        let mut tmp = [0u8; 4096];
+        while let Ok(n) = r.read(&mut tmp) {
+            if n == 0 {
+                break;
+            }
+            if !detached.load(Ordering::Relaxed) {
+                buf.lock().unwrap().push_str(&String::from_utf8_lossy(&tmp[..n]));
+            }
+        }
+    })
+}
+
+/// Wait briefly for the pipes to close after bash itself has exited. A background child
+/// (`npm run dev &`) inherits them and would otherwise block the thread for as long as it lives.
+/// Returns false when such a child still holds them.
+fn finish_pipe_readers(readers: &[std::thread::JoinHandle<()>], detached: &AtomicBool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while readers.iter().any(|t| !t.is_finished()) {
+        if Instant::now() >= deadline {
+            detached.store(true, Ordering::Relaxed);
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+const BACKGROUND_PROCESS_NOTE: &str =
+    "\n[a background process is still running; its further output is not captured, redirect it to a file in $SESSION_LOGS]";
+
+#[allow(clippy::too_many_arguments)]
+pub fn exec_bash_scrubbed(
+    command: &str,
+    workspace_dir: &Path,
+    home_dir: &Path,
+    logs_dir: &Path,
+    data_dir: &Path,
+    readonly_folders: &[PathBuf],
+    extra_env: &HashMap<String, String>,
+    timeout_seconds: u64,
+    trust_mode: bool,
+    abort_flag: &Arc<AtomicBool>,
+    on_output: &(dyn Fn(String) + Send + Sync),
+) -> (i32, String, bool) {
+    if command.trim().is_empty() {
+        return (2, "[error: empty bash command]".into(), false);
+    }
+    let timeout = timeout_seconds.clamp(5, 300);
+    let _ = fs::create_dir_all(home_dir);
+    let _ = fs::create_dir_all(logs_dir);
+
+    let bin_dir = ensure_cli_trampolines(data_dir);
+    let base_path = std::env::var("PATH").unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".into());
+
+    let script_path = home_dir.join(format!("exec-{}.sh", random_hex(4)));
+    if let Err(e) = fs::write(&script_path, command) {
+        return (1, format!("[error writing script: {e}]"), false);
+    }
+
+    let real_home = get_real_home_dir();
+    let effective_home = if trust_mode { real_home.as_path() } else { home_dir };
+
+    let mut cmd = if cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file() {
+        let profile = if trust_mode {
+            build_trust_seatbelt_profile(data_dir, readonly_folders)
+        } else {
+            build_seatbelt_profile(&real_home, data_dir, readonly_folders)
+        };
+        let mut c = Command::new("/usr/bin/sandbox-exec");
+        c.args(["-p", &profile, "/bin/bash", "-l", &script_path.to_string_lossy()]);
+        c
+    } else {
+        let mut c = Command::new("/bin/bash");
+        c.args(["-l", &script_path.to_string_lossy()]);
+        c
+    };
+    cmd.current_dir(workspace_dir)
+        .env_clear()
+        .env("PATH", format!("{}:{base_path}", bin_dir.display()))
+        .env("HOME", effective_home)
+        .env("XDG_CACHE_HOME", effective_home.join(".cache"))
+        .env("XDG_CONFIG_HOME", effective_home.join(".config"))
+        .env("LANG", "C.UTF-8")
+        .env("LC_ALL", "C.UTF-8")
+        .env("CI", "true")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("PYTHONUNBUFFERED", "1")
+        .env("SESSION_LOGS", logs_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if trust_mode {
+        if let Ok(user) = std::env::var("USER") {
+            cmd.env("USER", user);
+        }
+    }
+
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = fs::remove_file(&script_path);
+            return (1, format!("[spawn error: {e}]"), false);
+        }
+    };
+
+    let pid = child.id() as libc::pid_t;
+    let out_buf = Arc::new(Mutex::new(String::new()));
+    let detached = Arc::new(AtomicBool::new(false));
+    let readers = [
+        spawn_pipe_reader(child.stdout.take(), out_buf.clone(), detached.clone()),
+        spawn_pipe_reader(child.stderr.take(), out_buf.clone(), detached.clone()),
+    ];
+
+    let start = Instant::now();
+    let mut last_emit = Instant::now();
+    let mut timed_out = false;
+    let mut aborted = false;
+    let mut rc = 0i32;
+
+    loop {
+        if abort_flag.load(Ordering::Relaxed) {
+            aborted = true;
+            #[cfg(unix)]
+            unsafe {
+                libc::killpg(pid, libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                rc = status.code().unwrap_or(1);
+                break;
+            }
+            Ok(None) => {
+                if start.elapsed() >= Duration::from_secs(timeout) {
+                    timed_out = true;
+                    #[cfg(unix)]
+                    unsafe {
+                        libc::killpg(pid, libc::SIGKILL);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                if last_emit.elapsed() >= Duration::from_millis(250) {
+                    last_emit = Instant::now();
+                    let tail: String = {
+                        let g = out_buf.lock().unwrap();
+                        if g.is_empty() {
+                            String::new()
+                        } else {
+                            g.chars().rev().take(600).collect::<String>().chars().rev().collect()
+                        }
+                    };
+                    if !tail.is_empty() {
+                        on_output(tail);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            Err(_) => {
+                rc = 1;
+                break;
+            }
+        }
+    }
+
+    let pipes_closed = finish_pipe_readers(&readers, &detached);
+    let _ = fs::remove_file(&script_path);
+
+    let mut raw = redact_secrets(&out_buf.lock().unwrap());
+    if !pipes_closed {
+        raw.push_str(BACKGROUND_PROCESS_NOTE);
+    }
+    if aborted {
+        rc = 130;
+        raw.push_str("\n[aborted by user]");
+    } else if timed_out {
+        rc = 124;
+        raw.push_str(&format!("\n[timed out after {timeout}s]"));
+    }
+
+    let mut truncated = false;
+    let char_count = raw.chars().count();
+    if char_count > DEFAULT_OUTPUT_MAX_CHARS {
+        truncated = true;
+        let head_n = (DEFAULT_OUTPUT_MAX_CHARS as f64 * 0.4) as usize;
+        let tail_n = (DEFAULT_OUTPUT_MAX_CHARS as f64 * 0.4) as usize;
+        let head: String = raw.chars().take(head_n).collect();
+        let tail: String = raw.chars().skip(char_count - tail_n).collect();
+        let omitted = char_count - head_n - tail_n;
+        raw = format!("{head}\n...[truncated {omitted} chars — redirect verbose output to $SESSION_LOGS/]...\n{tail}");
+    }
+
+    (rc, raw, truncated)
+}
+
+pub fn summarize_transcript(session_dir: &Path) -> Vec<Value> {
+    let entries = safe_read_json(&session_dir.join("transcript.json"), json!([]));
+    let Some(arr) = entries.as_array() else { return vec![] };
+    let mut out = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let bytes = serde_json::to_vec(item).map(|v| v.len()).unwrap_or(0);
+        let parts = item.get("parts").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let mut label_parts = Vec::new();
+        let mut prunable = false;
+        let mut pruned = false;
+        for p in &parts {
+            if let Some(fr) = p.get("functionResponse") {
+                prunable = true;
+                let out_txt = fr.get("response").and_then(|r| r.get("output")).and_then(|v| v.as_str()).unwrap_or("");
+                if out_txt.starts_with("[pruned by user") {
+                    pruned = true;
+                }
+                let name = fr.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                label_parts.push(format!("{name} output"));
+            } else if let Some(fc) = p.get("functionCall") {
+                let name = fc.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                if name == "update_steps" {
+                    let count = fc
+                        .get("args")
+                        .and_then(|a| a.get("steps"))
+                        .and_then(|v| v.as_array())
+                        .map(|a| a.len())
+                        .unwrap_or(0);
+                    label_parts.push(format!("update_steps ({count} steps)"));
+                } else {
+                    let cmd: String = fc
+                        .get("args")
+                        .and_then(|a| a.get("command").or_else(|| a.get("path")))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .chars()
+                        .take(56)
+                        .collect();
+                    label_parts.push(format!("{name}: {cmd}"));
+                }
+            } else if let Some(txt) = p.get("text").and_then(|v| v.as_str()) {
+                if !p.get("thought").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let snippet: String = txt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(68).collect();
+                    label_parts.push(snippet);
+                }
+            }
+        }
+        let title = if label_parts.is_empty() {
+            "(empty)".into()
+        } else {
+            label_parts.into_iter().take(2).collect::<Vec<_>>().join(" · ")
+        };
+        out.push(json!({
+            "index": idx,
+            "role": role,
+            "title": title,
+            "bytes": bytes,
+            "approx_tokens": (bytes / 4).max(1),
+            "prunable": prunable && !pruned,
+            "pruned": pruned,
+        }));
+    }
+    out
+}
+
+const MAX_FORK_RECAP_CHARS: usize = 40_000;
+
+/// Cut a thread back to the end of `turn` for a fork. Returns `(contents, ui_history)`.
+///
+/// Each turn stores how long the transcript was when it ended. That length is useless once a later
+/// turn replaced the transcript (`transcript_reset`, e.g. server compaction) because the replacement
+/// already contains later information. In that case, and for turns recorded before the length was
+/// stored, the context is rebuilt from the visible history up to `turn`.
+pub fn truncate_for_fork(contents: Vec<Value>, history: Vec<Value>, turn: u64) -> (Vec<Value>, Vec<Value>) {
+    let turn_no = |h: &Value| {
+        (h["kind"].as_str() == Some("turn")).then(|| h["turn"].as_u64().unwrap_or(0))
+    };
+    let Some(first_later) = history.iter().position(|h| turn_no(h).is_some_and(|n| n > turn)) else {
+        return (contents, history);
+    };
+    // Messages after the last kept turn belong to the turns being dropped
+    let keep = history[..first_later].iter().rposition(|h| turn_no(h).is_some()).map_or(0, |i| i + 1);
+    let replaced_later = history[first_later..].iter().any(|h| h["transcript_reset"].as_bool() == Some(true));
+    let kept: Vec<Value> = history[..keep].to_vec();
+    let Some(last) = kept.last() else {
+        return (Vec::new(), kept);
+    };
+
+    let len = last["transcript_len"].as_u64().map(|n| n as usize).filter(|n| *n <= contents.len());
+    if let (Some(n), false) = (len, replaced_later) {
+        return (contents[..n].to_vec(), kept);
+    }
+
+    let mut lines = Vec::new();
+    for h in &kept {
+        let text = h["text"].as_str().unwrap_or("").trim();
+        if h["kind"].as_str() == Some("user") {
+            lines.push(format!("User: {text}"));
+            continue;
+        }
+        if !text.is_empty() {
+            lines.push(format!("Assistant: {text}"));
+        }
+        for t in h["tools"].as_array().into_iter().flatten() {
+            let cmd: String = t["cmd"].as_str().unwrap_or("").chars().take(400).collect();
+            lines.push(format!("Assistant ran `{cmd}` (exit {})", t["exit"].as_i64().unwrap_or(0)));
+        }
+    }
+    let recap = lines.join("\n");
+    let skip = recap.chars().count().saturating_sub(MAX_FORK_RECAP_CHARS);
+    let recap: String = recap.chars().skip(skip).collect();
+    let text = format!(
+        "[This thread was forked from an earlier conversation at turn {turn}. Recap up to that point; tool output is not included, so re-read files when needed.]\n{recap}"
+    );
+    (vec![json!({ "role": "user", "parts": [{ "text": text }] })], kept)
+}
+
+pub fn prune_transcript_entry(session_dir: &Path, index: usize) -> Result<Value, String> {
+    let tpath = session_dir.join("transcript.json");
+    let lpath = session_dir.join("transcript.last_good.json");
+    let mut entries = match safe_read_json(&tpath, json!([])) {
+        Value::Array(a) => a,
+        _ => return Err("Transcript entry out of range".into()),
+    };
+    if index >= entries.len() {
+        return Err("Transcript entry out of range".into());
+    }
+    write_transcript_atomic(&lpath, &entries);
+    let before = serde_json::to_vec(&entries[index]).map(|v| v.len()).unwrap_or(0);
+    if let Some(parts) = entries[index].get_mut("parts").and_then(|v| v.as_array_mut()) {
+        for p in parts.iter_mut() {
+            if let Some(fr) = p.get_mut("functionResponse") {
+                let rc = fr.get("response").and_then(|r| r.get("exit_code")).and_then(|v| v.as_i64()).unwrap_or(0);
+                fr["response"] = json!({
+                    "exit_code": rc,
+                    "output": format!("[pruned by user to save context — original was {before} bytes]"),
+                });
+                if let Some(obj) = fr.as_object_mut() {
+                    obj.remove("parts");
+                }
+            }
+        }
+    }
+    let after = serde_json::to_vec(&entries[index]).map(|v| v.len()).unwrap_or(0);
+    write_transcript_atomic(&tpath, &entries);
+    Ok(json!({
+        "bytes_saved": before.saturating_sub(after),
+        "entries": summarize_transcript(session_dir),
+    }))
+}
+
+pub fn rollback_transcript(session_dir: &Path) -> Vec<Value> {
+    let tpath = session_dir.join("transcript.json");
+    let lpath = session_dir.join("transcript.last_good.json");
+    if let Ok(bytes) = fs::read(&lpath) {
+        let _ = atomic_write_bytes(&tpath, &bytes);
+    }
+    summarize_transcript(session_dir)
+}
+
+pub fn normalize_plan_steps(raw: &Value) -> Vec<Value> {
+    let Some(arr) = raw.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr.iter().take(12) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let raw_title = obj
+            .get("title")
+            .or_else(|| obj.get("t"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let title: String = raw_title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(120)
+            .collect();
+        if title.is_empty() {
+            continue;
+        }
+        let raw_status = obj
+            .get("status")
+            .or_else(|| obj.get("s"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("pending")
+            .trim()
+            .to_lowercase();
+        let status = match raw_status.as_str() {
+            "pending" | "in_progress" | "done" | "skipped" | "failed" => raw_status,
+            "completed" => "done".to_string(),
+            _ => "pending".to_string(),
+        };
+        out.push(json!({ "title": title, "status": status }));
+    }
+    out
+}
+
+pub fn read_plan_steps(session_dir: &Path) -> Vec<Value> {
+    let raw = safe_read_json(&session_dir.join("plan_steps.json"), json!([]));
+    normalize_plan_steps(&raw)
+}
+
+pub fn write_plan_steps(session_dir: &Path, steps: &[Value]) {
+    let _ = atomic_write_json(&session_dir.join("plan_steps.json"), &Value::Array(steps.to_vec()));
+}
+
+/// Host approvals live in `<data_dir>/approvals/<thread>.json`, which the Seatbelt profiles deny to
+/// agent bash. They must never sit in the session directory: the agent can write there, so it
+/// could swap the command after the user has read it.
+fn host_approval_path(session_dir: &Path) -> Option<PathBuf> {
+    let thread_id = session_dir.file_name()?;
+    let data_dir = session_dir.parent()?.parent()?;
+    Some(data_dir.join("approvals").join(thread_id).with_extension("json"))
+}
+
+pub fn read_pending_host_approval(session_dir: &Path) -> Option<Value> {
+    let p = host_approval_path(session_dir)?;
+    if !p.exists() {
+        return None;
+    }
+    let val = safe_read_json(&p, Value::Null);
+    if val.is_object() && val.get("id").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+        Some(val)
+    } else {
+        None
+    }
+}
+
+pub fn write_pending_host_approval(session_dir: &Path, approval: &Value) {
+    if let Some(p) = host_approval_path(session_dir) {
+        if let Some(dir) = p.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let _ = atomic_write_json(&p, approval);
+    }
+}
+
+/// Remove the pending approval. Returns true only for the caller that actually removed it, so a
+/// double click cannot run the same approved command twice.
+pub fn clear_pending_host_approval(session_dir: &Path) -> bool {
+    host_approval_path(session_dir)
+        .map(|p| fs::remove_file(p).is_ok())
+        .unwrap_or(false)
+}
+
+const MAX_PENDING_SHELL_EVENTS: usize = 4;
+const MAX_PENDING_SHELL_OUTPUT_CHARS: usize = 2500;
+
+pub fn read_pending_shell_events(session_dir: &Path) -> Vec<Value> {
+    let p = session_dir.join("pending_shell_events.json");
+    if !p.exists() {
+        return Vec::new();
+    }
+    match safe_read_json(&p, json!([])) {
+        Value::Array(arr) => arr,
+        _ => Vec::new(),
+    }
+}
+
+pub fn append_pending_shell_event(
+    session_dir: &Path,
+    command: &str,
+    exit_code: i32,
+    duration_secs: f64,
+    raw_output: &str,
+) {
+    let redacted = redact_secrets(raw_output);
+    let trimmed = redacted.trim();
+    let tail: String = if trimmed.chars().count() > MAX_PENDING_SHELL_OUTPUT_CHARS {
+        let kept: String = trimmed
+            .chars()
+            .rev()
+            .take(MAX_PENDING_SHELL_OUTPUT_CHARS)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        format!("…[truncated]\n{kept}")
+    } else {
+        trimmed.to_string()
+    };
+    let mut events = read_pending_shell_events(session_dir);
+    events.push(json!({
+        "command": command.trim().chars().take(400).collect::<String>(),
+        "exit_code": exit_code,
+        "duration_secs": (duration_secs * 10.0).round() / 10.0,
+        "output": tail,
+        "ts": utc_now_iso(),
+    }));
+    if events.len() > MAX_PENDING_SHELL_EVENTS {
+        let drop_n = events.len() - MAX_PENDING_SHELL_EVENTS;
+        events.drain(0..drop_n);
+    }
+    let _ = atomic_write_json(&session_dir.join("pending_shell_events.json"), &Value::Array(events));
+}
+
+pub fn clear_pending_shell_events(session_dir: &Path) {
+    let _ = fs::remove_file(session_dir.join("pending_shell_events.json"));
+}
+
+pub fn format_pending_shell_context(events: &[Value]) -> Option<String> {
+    if events.is_empty() {
+        return None;
+    }
+    let mut blocks: Vec<String> = Vec::new();
+    for ev in events {
+        let cmd = ev.get("command").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let rc = ev.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0);
+        let dur = ev.get("duration_secs").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let out = ev.get("output").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let mut block = format!("$ {cmd}  [exit {rc} · {dur:.1}s]");
+        if !out.is_empty() {
+            block.push('\n');
+            block.push_str(out);
+        }
+        blocks.push(block);
+    }
+    Some(format!(
+        "[Recent user terminal output (local shell)]\n{}",
+        blocks.join("\n\n")
+    ))
+}
+
+/// Detect when a sandboxed bash command failed because macOS Seatbelt blocked access
+/// to host developer credentials (`~/.config/gcloud`, `~/.config/gh`, `~/.aws`, `~/.ssh`, etc.).
+/// Returns `(blocked_path, human_reason)` when a one-shot host approval card should be offered.
+pub fn detect_sandbox_credential_denial(cmd: &str, rc: i32, output: &str) -> Option<(String, String)> {
+    let lower_out = output.to_lowercase();
+    let lower_cmd = cmd.to_lowercase();
+    let has_op_denied = lower_out.contains("operation not permitted")
+        || lower_out.contains("permission denied")
+        || lower_out.contains("eacces")
+        || lower_out.contains("eperm");
+    let has_missing_auth = rc != 0
+        && (lower_out.contains("do not currently have an active account")
+            || lower_out.contains("no credentialed accounts")
+            || lower_out.contains("could not automatically determine credentials")
+            || lower_out.contains("default credentials were not found")
+            || lower_out.contains("application default credentials")
+            || lower_out.contains("reauthentication failed")
+            || lower_out.contains("not logged into any github hosts")
+            || lower_out.contains("unable to locate credentials")
+            || lower_out.contains("could not load credentials"));
+
+    if !has_op_denied && !has_missing_auth {
+        return None;
+    }
+
+    let checks: &[(&[&str], &str, &str)] = &[
+        (
+            &["gcloud", ".config/gcloud", "application_default_credentials", "secretmanager", "google.auth"],
+            "~/.config/gcloud",
+            "Requires host Google Cloud credentials (~/.config/gcloud)",
+        ),
+        (
+            &["gh ", "gh\t", ".config/gh"],
+            "~/.config/gh",
+            "Requires host GitHub CLI credentials (~/.config/gh)",
+        ),
+        (
+            &["aws ", "aws\t", ".aws"],
+            "~/.aws",
+            "Requires host AWS credentials (~/.aws)",
+        ),
+        (
+            &["kubectl", ".kube"],
+            "~/.kube",
+            "Requires host Kubernetes credentials (~/.kube)",
+        ),
+        (
+            &["ssh ", "scp ", "git push", "git fetch", "git pull", ".ssh"],
+            "~/.ssh",
+            "Requires host SSH keys (~/.ssh)",
+        ),
+        (
+            &["security ", "keychains"],
+            "~/Library/Keychains",
+            "Requires macOS Keychain access",
+        ),
+        (
+            &["gpg ", ".gnupg"],
+            "~/.gnupg",
+            "Requires host GPG keys (~/.gnupg)",
+        ),
+        (
+            &["docker ", ".docker/config.json"],
+            "~/.docker/config.json",
+            "Requires host Docker registry credentials",
+        ),
+    ];
+
+    for (needles, path, reason) in checks {
+        if needles.iter().any(|n| lower_cmd.contains(n) || lower_out.contains(n)) {
+            return Some(((*path).to_string(), (*reason).to_string()));
+        }
+    }
+    None
+}
+
+/// Execute ONE explicitly human-approved command on the host with real user credentials
+/// (bypassing macOS Seatbelt for this single command only), while STILL enforcing timeout,
+/// process-group cleanup, 12K truncation, and real-time outbound secret redaction.
+pub fn exec_bash_host_approved(
+    command: &str,
+    workspace_dir: &Path,
+    logs_dir: &Path,
+    data_dir: &Path,
+    extra_env: &HashMap<String, String>,
+    timeout_seconds: u64,
+) -> (i32, String, bool) {
+    if command.trim().is_empty() {
+        return (2, "[error: empty bash command]".into(), false);
+    }
+    let timeout = timeout_seconds.clamp(10, 300);
+    let _ = fs::create_dir_all(logs_dir);
+    let real_home = get_real_home_dir();
+    let bin_dir = ensure_cli_trampolines(data_dir);
+    let base_path = std::env::var("PATH")
+        .unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".into());
+
+    let mut cmd = Command::new("/bin/bash");
+    // Pass the command inline: a script file in the session logs could be rewritten by the agent
+    // between approval and execution.
+    cmd.args(["-l", "-c", command])
+        .current_dir(workspace_dir)
+        .env_clear()
+        // Trampolines go LAST so nothing in the data dir can shadow a real host tool (`gh`, `gcloud`).
+        .env("PATH", format!("{base_path}:{}", bin_dir.display()))
+        .env("HOME", &real_home)
+        .env("USER", std::env::var("USER").unwrap_or_default())
+        .env("LANG", "C.UTF-8")
+        .env("LC_ALL", "C.UTF-8")
+        .env("CI", "true")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("PYTHONUNBUFFERED", "1")
+        .env("SESSION_LOGS", logs_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (1, format!("[spawn error: {e}]"), false),
+    };
+
+    let pid = child.id() as libc::pid_t;
+    let out_buf = Arc::new(Mutex::new(String::new()));
+    let detached = Arc::new(AtomicBool::new(false));
+    let readers = [
+        spawn_pipe_reader(child.stdout.take(), out_buf.clone(), detached.clone()),
+        spawn_pipe_reader(child.stderr.take(), out_buf.clone(), detached.clone()),
+    ];
+
+    let start = Instant::now();
+    let mut timed_out = false;
+    let mut rc = 0i32;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                rc = status.code().unwrap_or(1);
+                break;
+            }
+            Ok(None) => {
+                if start.elapsed() >= Duration::from_secs(timeout) {
+                    timed_out = true;
+                    #[cfg(unix)]
+                    unsafe {
+                        libc::killpg(pid, libc::SIGKILL);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            Err(_) => {
+                rc = 1;
+                break;
+            }
+        }
+    }
+
+    let pipes_closed = finish_pipe_readers(&readers, &detached);
+
+    let mut raw = redact_secrets(&out_buf.lock().unwrap());
+    if !pipes_closed {
+        raw.push_str(BACKGROUND_PROCESS_NOTE);
+    }
+    if timed_out {
+        rc = 124;
+        raw.push_str(&format!("\n[timed out after {timeout}s]"));
+    }
+
+    let mut truncated = false;
+    let char_count = raw.chars().count();
+    if char_count > DEFAULT_OUTPUT_MAX_CHARS {
+        truncated = true;
+        let head_n = (DEFAULT_OUTPUT_MAX_CHARS as f64 * 0.4) as usize;
+        let tail_n = (DEFAULT_OUTPUT_MAX_CHARS as f64 * 0.4) as usize;
+        let head: String = raw.chars().take(head_n).collect();
+        let tail: String = raw.chars().skip(char_count - tail_n).collect();
+        let omitted = char_count - head_n - tail_n;
+        raw = format!("{head}\n...[truncated {omitted} chars]...\n{tail}");
+    }
+
+    (rc, raw, truncated)
+}
+
+pub fn read_turn_state(session_dir: &Path) -> Value {
+    match safe_read_json(&session_dir.join("turn_state.json"), json!({})) {
+        Value::Object(m) => Value::Object(m),
+        _ => json!({}),
+    }
+}
+
+pub fn write_turn_state(session_dir: &Path, turn_state: &Value) {
+    if turn_state.is_object() {
+        let _ = atomic_write_json(&session_dir.join("turn_state.json"), turn_state);
+    }
+}
+
+/// Synchronize opaque server-managed `turn_state` and optional server-compacted
+/// transcript (`compacted_contents`) returned by `POST /api/v1/agent/step`.
+/// Returns `true` when `contents` was replaced by a server compaction pass.
+pub fn apply_server_step_sync(
+    session_dir: &Path,
+    contents: &mut Vec<Value>,
+    turn_state: &mut Value,
+    step_res: &Value,
+) -> bool {
+    if let Some(ts) = step_res.get("turn_state").filter(|v| v.is_object()) {
+        *turn_state = ts.clone();
+        write_turn_state(session_dir, turn_state);
+    }
+
+    if let Some(compacted) = step_res.get("compacted_contents").and_then(|v| v.as_array()) {
+        if !compacted.is_empty() {
+            let normalized = normalize_contents(compacted.clone());
+            if !normalized.is_empty() {
+                *contents = normalized;
+                write_transcript_atomic(&session_dir.join("transcript.json"), contents);
+                write_transcript_atomic(&session_dir.join("transcript.last_good.json"), contents);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn all_steps_terminal(steps: &[Value]) -> bool {
+    !steps.is_empty()
+        && steps.iter().all(|s| {
+            matches!(
+                s.get("status").and_then(|v| v.as_str()),
+                Some("done") | Some("skipped")
+            )
+        })
+}
+
+fn auto_complete_final_steps(steps: &mut [Value]) -> bool {
+    if steps.is_empty() {
+        return false;
+    }
+    let has_pending_or_failed = steps.iter().any(|s| {
+        matches!(
+            s.get("status").and_then(|v| v.as_str()),
+            Some("pending") | Some("failed")
+        )
+    });
+    if has_pending_or_failed {
+        return false;
+    }
+    let mut changed = false;
+    for s in steps.iter_mut() {
+        if s.get("status").and_then(|v| v.as_str()) == Some("in_progress") {
+            s["status"] = Value::String("done".into());
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn format_extra_folders_lines(writable_folders: &[Value], readonly_folders: &[PathBuf]) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    if !writable_folders.is_empty() {
+        lines.push(
+            "Additional attached workspaces (READ + WRITE — you may inspect, edit, test, and commit in these paths):"
+                .to_string(),
+        );
+        for wf in writable_folders {
+            let ws_str = wf
+                .get("workspace_path")
+                .and_then(|v| v.as_str())
+                .or_else(|| wf.get("path").and_then(|v| v.as_str()))
+                .unwrap_or("");
+            if ws_str.is_empty() {
+                continue;
+            }
+            let name = wf.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let branch = wf.get("branch").and_then(|v| v.as_str()).unwrap_or("");
+            let mode = wf.get("workspace_mode").and_then(|v| v.as_str()).unwrap_or("local");
+            let mut meta: Vec<String> = Vec::new();
+            if !name.is_empty() {
+                meta.push(name.to_string());
+            }
+            if !branch.is_empty() {
+                meta.push(format!("branch: {branch}"));
+            }
+            if mode == "worktree" {
+                meta.push("isolated worktree".to_string());
+            }
+            if let Some(note) = format_git_freshness_note(Path::new(ws_str)) {
+                meta.push(note);
+            }
+            if meta.is_empty() {
+                lines.push(format!("- {ws_str}"));
+            } else {
+                lines.push(format!("- {ws_str} ({})", meta.join(", ")));
+            }
+        }
+    }
+    if !readonly_folders.is_empty() {
+        lines.push(
+            "Additional read-only reference folders (kernel-enforced read-only; inspect via bash/rg/git when relevant, never modify):"
+                .to_string(),
+        );
+        for ro in readonly_folders {
+            let mut line = format!("- {}", ro.display());
+            if let Some(ro_note) = format_git_freshness_note(ro) {
+                line.push_str(&format!(" ({ro_note})"));
+            }
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+pub fn build_turn1_workspace_context(
+    ws: &Path,
+    writable_folders: &[Value],
+    readonly_folders: &[PathBuf],
+) -> Option<String> {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(note) = format_git_freshness_note(ws) {
+        lines.push(note);
+    }
+    lines.extend(format_extra_folders_lines(writable_folders, readonly_folders));
+    if lines.is_empty() {
+        None
+    } else {
+        Some(format!("[Workspace context]\n{}", lines.join("\n")))
+    }
+}
+
+fn compute_folders_signature(writable_folders: &[Value], readonly_folders: &[PathBuf]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for wf in writable_folders {
+        let ws = wf
+            .get("workspace_path")
+            .and_then(|v| v.as_str())
+            .or_else(|| wf.get("path").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        if !ws.is_empty() {
+            parts.push(format!("rw:{ws}"));
+        }
+    }
+    for ro in readonly_folders {
+        parts.push(format!("ro:{}", ro.display()));
+    }
+    parts.sort();
+    parts.join("|")
+}
+
+/// Thin local turn loop: delegates ALL prompt building, cost optimization, and safety gates
+/// to One AI Cloud (`POST /api/v1/agent/step`) and executes returned local tools.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_thin_turn_loop(
+    cloud: &CloudClient,
+    prompt: &str,
+    workspace_dir: &Path,
+    session_dir: &Path,
+    data_dir: &Path,
+    readonly_folders: &[PathBuf],
+    writable_folders: &[Value],
+    settings: &Map<String, Value>,
+    control: &Arc<RunControl>,
+    thread_id: &str,
+    daemon_url: &str,
+    browser_token: &str,
+    timer_token: &str,
+    max_cost_usd: f64,
+    max_turns: usize,
+    on_event: Arc<dyn Fn(Value) + Send + Sync>,
+) -> Value {
+    let t0 = Instant::now();
+    let ws = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let sess = fs::canonicalize(session_dir).unwrap_or_else(|_| session_dir.to_path_buf());
+    let logs_dir = sess.join("logs");
+    let home_dir = sess.join("home");
+    let artifacts_dir = artifacts_dir_for(&sess);
+    let _ = fs::create_dir_all(&logs_dir);
+    let _ = fs::create_dir_all(&home_dir);
+    sync_artifacts(&sess);
+
+    let mut bash_extra_env = HashMap::new();
+    bash_extra_env.insert("ONEAI_ARTIFACTS_DIR".into(), artifacts_dir.to_string_lossy().to_string());
+    bash_extra_env.insert("ONEAI_DAEMON_URL".into(), daemon_url.to_string());
+    if !thread_id.is_empty() {
+        bash_extra_env.insert("ONEAI_THREAD_ID".into(), thread_id.to_string());
+    }
+    if !browser_token.is_empty() {
+        bash_extra_env.insert("ONEAI_BROWSER_TOKEN".into(), browser_token.to_string());
+    }
+    if !timer_token.is_empty() {
+        bash_extra_env.insert("ONEAI_TIMER_TOKEN".into(), timer_token.to_string());
+    }
+
+    let transcript_path = sess.join("transcript.json");
+    let last_good_path = sess.join("transcript.last_good.json");
+    let events_path = sess.join("events.jsonl");
+    let history_path = sess.join("ui_history.json");
+
+    let emit = |mut ev: Value| {
+        if let Some(obj) = ev.as_object_mut() {
+            obj.entry("ts".to_string()).or_insert_with(|| Value::String(utc_now_iso()));
+        }
+        if let Ok(line) = serde_json::to_string(&ev) {
+            let mut f = fs::OpenOptions::new().create(true).append(true).open(&events_path).ok();
+            if let Some(ref mut file) = f {
+                use std::io::Write;
+                let _ = writeln!(file, "{line}");
+            }
+        }
+        on_event(ev);
+    };
+
+    let skills = discover_skills(data_dir, Some(&ws));
+    let skills_meta: Vec<Value> = skills
+        .iter()
+        .map(|s| json!({ "name": s.name, "description": s.description, "path": s.path }))
+        .collect();
+
+    let mut contents = match safe_read_json(&transcript_path, json!([])) {
+        Value::Array(a) => normalize_contents(a),
+        _ => Vec::new(),
+    };
+    let git_freshness = get_git_freshness(&ws);
+    let ro_paths_str: Vec<String> = readonly_folders
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    let writable_paths: Vec<PathBuf> = writable_folders
+        .iter()
+        .filter_map(|wf| {
+            wf.get("workspace_path")
+                .and_then(|v| v.as_str())
+                .or_else(|| wf.get("path").and_then(|v| v.as_str()))
+                .map(PathBuf::from)
+        })
+        .collect();
+    let mut image_allowed_folders: Vec<PathBuf> = readonly_folders.to_vec();
+    image_allowed_folders.extend(writable_paths.iter().cloned());
+
+    let folders_sig_path = sess.join("folders_sig.txt");
+    let cur_folders_sig = compute_folders_signature(writable_folders, readonly_folders);
+    let prev_folders_sig = fs::read_to_string(&folders_sig_path).unwrap_or_default();
+    let _ = fs::write(&folders_sig_path, &cur_folders_sig);
+
+    let pending_shell = read_pending_shell_events(&sess);
+    if !pending_shell.is_empty() {
+        clear_pending_shell_events(&sess);
+    }
+    let shell_ctx = format_pending_shell_context(&pending_shell);
+    let attached = take_pending_user_attachments(&sess);
+
+    let mut prompt_sections: Vec<String> = Vec::new();
+    if contents.is_empty() {
+        if let Some(ctx) = build_turn1_workspace_context(&ws, writable_folders, readonly_folders) {
+            prompt_sections.push(ctx);
+        }
+    } else if cur_folders_sig != prev_folders_sig {
+        let extra_lines = format_extra_folders_lines(writable_folders, readonly_folders);
+        if extra_lines.is_empty() {
+            prompt_sections.push(format!(
+                "[Workspace folders updated]\nAll additional attached folders were detached; only the primary workspace {} is active.",
+                ws.display()
+            ));
+        } else {
+            prompt_sections.push(format!("[Workspace folders updated]\n{}", extra_lines.join("\n")));
+        }
+    }
+    if let Some(sc) = shell_ctx {
+        prompt_sections.push(sc);
+    }
+    if !attached.is_empty() {
+        let att_lines: Vec<String> = attached
+            .iter()
+            .map(|a| {
+                let sz = format_bytes_short(a.size_bytes);
+                if a.b64_inline.is_some() {
+                    format!("- {} ({}, {}, attached inline) at {}", a.display_name, a.mime_type, sz, a.path.display())
+                } else {
+                    format!("- {} ({}, {}) at {} (inspect on demand via bash)", a.display_name, a.mime_type, sz, a.path.display())
+                }
+            })
+            .collect();
+        prompt_sections.push(format!("[User attached files]\n{}", att_lines.join("\n")));
+    }
+    prompt_sections.push(prompt.to_string());
+    let model_prompt = prompt_sections.join("\n\n");
+
+    let mut user_parts: Vec<Value> = vec![json!({ "text": model_prompt })];
+    let mut ui_images: Vec<Value> = Vec::new();
+    let mut ui_files: Vec<Value> = Vec::new();
+    for a in &attached {
+        if let Some(ref b64) = a.b64_inline {
+            user_parts.push(json!({
+                "inlineData": {
+                    "mimeType": a.mime_type,
+                    "data": b64,
+                }
+            }));
+            ui_images.push(json!({
+                "name": a.name,
+                "display_name": a.display_name,
+                "mime_type": a.mime_type,
+                "size_bytes": a.size_bytes,
+                "data_url": format!("data:{};base64,{b64}", a.mime_type),
+            }));
+        } else {
+            ui_files.push(json!({
+                "name": a.name,
+                "display_name": a.display_name,
+                "kind": "file",
+                "mime_type": a.mime_type,
+                "size_bytes": a.size_bytes,
+            }));
+        }
+    }
+    contents.push(json!({ "role": "user", "parts": user_parts }));
+    write_transcript_atomic(&transcript_path, &contents);
+    write_transcript_atomic(&last_good_path, &contents);
+
+    let mut ui_history = match safe_read_json(&history_path, json!([])) {
+        Value::Array(a) => a,
+        _ => Vec::new(),
+    };
+    let mut user_hist_entry = json!({ "kind": "user", "text": prompt, "ts": utc_now_iso() });
+    if !ui_images.is_empty() {
+        user_hist_entry["images"] = Value::Array(ui_images);
+    }
+    if !ui_files.is_empty() {
+        user_hist_entry["files"] = Value::Array(ui_files);
+    }
+    ui_history.push(user_hist_entry);
+    let _ = atomic_write_json(&history_path, &Value::Array(ui_history.clone()));
+
+    let prior_turns = ui_history
+        .iter()
+        .filter(|i| i.get("kind").and_then(|v| v.as_str()) == Some("turn"))
+        .count();
+
+    let mut total_in: u64 = 0;
+    let mut total_cached: u64 = 0;
+    let mut total_out: u64 = 0;
+    let mut run_cost: f64 = 0.0;
+    let mut local_turns: usize = 0;
+    let mut status = "done".to_string();
+    let mut final_text = String::new();
+    let mut turn1_tokens: u64 = 0;
+    let mut skills_loaded: BTreeSet<String> = BTreeSet::new();
+    let mut base_thinking_level = String::new();
+    let mut last_tool_info: Option<Value> = None;
+    let mut turn_state = read_turn_state(&sess);
+    let mut steps_updated_this_run = false;
+
+    emit(json!({
+        "type": "run_start",
+        "model": control.model(),
+        "effort": control.effort(),
+    }));
+
+    // Clear stale checklists from prior runs on a fresh user prompt; keep unfinished
+    // checklists intact only for explicit continuations (Continue / Host approval / Timer wake).
+    let trimmed_prompt = prompt.trim();
+    let is_continuation_prompt = trimmed_prompt.starts_with("Continue from where")
+        || trimmed_prompt.starts_with("[Host approval")
+        || trimmed_prompt.starts_with("[Timer");
+    let existing_steps = read_plan_steps(&sess);
+    if !existing_steps.is_empty() && (all_steps_terminal(&existing_steps) || !is_continuation_prompt) {
+        write_plan_steps(&sess, &[]);
+        emit(json!({ "type": "steps_updated", "turn": prior_turns, "steps": [] }));
+    }
+
+    let task_title: String = prompt.trim().lines().next().unwrap_or("").chars().take(80).collect();
+
+    while local_turns < max_turns {
+        if control.abort_flag.load(Ordering::Relaxed) {
+            status = "aborted".into();
+            emit(json!({ "type": "aborted" }));
+            break;
+        }
+
+        let steers = control.pop_steers();
+        if !steers.is_empty() {
+            let steer_shell = read_pending_shell_events(&sess);
+            if !steer_shell.is_empty() {
+                clear_pending_shell_events(&sess);
+            }
+            let steer_attached = take_pending_user_attachments(&sess);
+            let mut steer_parts_txt: Vec<String> = Vec::new();
+            if let Some(sc) = format_pending_shell_context(&steer_shell) {
+                steer_parts_txt.push(sc);
+            }
+            if !steer_attached.is_empty() {
+                let att_lines: Vec<String> = steer_attached
+                    .iter()
+                    .map(|a| format!("- {} ({}, {}) at {}", a.display_name, a.mime_type, format_bytes_short(a.size_bytes), a.path.display()))
+                    .collect();
+                steer_parts_txt.push(format!("[User attached files]\n{}", att_lines.join("\n")));
+            }
+            steer_parts_txt.extend(steers.iter().map(|s| format!("[User steer]: {s}")));
+            let steer_text = steer_parts_txt.join("\n\n");
+            let mut steer_content_parts: Vec<Value> = vec![json!({ "text": steer_text })];
+            let mut steer_ui_images: Vec<Value> = Vec::new();
+            let mut steer_ui_files: Vec<Value> = Vec::new();
+            for a in &steer_attached {
+                if let Some(ref b64) = a.b64_inline {
+                    steer_content_parts.push(json!({
+                        "inlineData": { "mimeType": a.mime_type, "data": b64 }
+                    }));
+                    steer_ui_images.push(json!({
+                        "name": a.name,
+                        "display_name": a.display_name,
+                        "mime_type": a.mime_type,
+                        "size_bytes": a.size_bytes,
+                        "data_url": format!("data:{};base64,{b64}", a.mime_type),
+                    }));
+                } else {
+                    steer_ui_files.push(json!({
+                        "name": a.name,
+                        "display_name": a.display_name,
+                        "kind": "file",
+                        "mime_type": a.mime_type,
+                        "size_bytes": a.size_bytes,
+                    }));
+                }
+            }
+            contents.push(json!({ "role": "user", "parts": steer_content_parts }));
+            let mut steer_hist = json!({
+                "kind": "user",
+                "text": steers.iter().map(|s| format!("[User steer]: {s}")).collect::<Vec<_>>().join("\n"),
+                "steered": true,
+                "ts": utc_now_iso(),
+            });
+            if !steer_ui_images.is_empty() {
+                steer_hist["images"] = Value::Array(steer_ui_images);
+            }
+            if !steer_ui_files.is_empty() {
+                steer_hist["files"] = Value::Array(steer_ui_files);
+            }
+            ui_history.push(steer_hist);
+            let _ = atomic_write_json(&history_path, &Value::Array(ui_history.clone()));
+        }
+
+        local_turns += 1;
+        let turn_num = prior_turns + local_turns;
+        let model_id = control.model();
+        let req_effort = control.effort();
+
+        emit(json!({
+            "type": "turn_start",
+            "turn": turn_num,
+            "model": model_id,
+            "thinking_level": if base_thinking_level.is_empty() { req_effort.clone() } else { base_thinking_level.clone() },
+        }));
+
+        let org_id = settings.get("cloud_org_id").and_then(|v| v.as_str()).unwrap_or("");
+        let use_org_managed = settings.get("cloud_use_managed_llm").and_then(|v| v.as_bool()).unwrap_or(true);
+
+        let step_payload = json!({
+            "org_id": org_id,
+            "model": model_id,
+            "requested_effort": req_effort,
+            "base_thinking_level": base_thinking_level,
+            "local_turn_index": local_turns,
+            "prompt": prompt,
+            "contents": contents,
+            "turn_state": turn_state,
+            "workspace_meta": {
+                "workspace_dir": ws.to_string_lossy(),
+                "transcript_path": transcript_path.to_string_lossy(),
+                "logs_dir": logs_dir.to_string_lossy(),
+                "artifacts_dir": artifacts_dir.to_string_lossy(),
+                "skills": skills_meta,
+                "git_freshness": git_freshness,
+                "readonly_folders": ro_paths_str,
+                "writable_folders": writable_folders,
+            },
+            "last_tool": last_tool_info,
+            "spent_usd": run_cost,
+            "max_cost_usd": if max_cost_usd > 0.0 { json!(max_cost_usd) } else { Value::Null },
+            "thread_id": thread_id,
+            "task_title": task_title,
+            "use_org_managed": use_org_managed,
+        });
+
+        let step_res = match cloud.agent_step(settings, &step_payload, &model_id).await {
+            Ok(v) => v,
+            Err(err) => {
+                status = format!("error_{}", err.status);
+                final_text = err.message.clone();
+                ui_history.push(json!({
+                    "kind": "turn",
+                    "turn": turn_num,
+                    "model": model_id,
+                    "text": format!("Error: {final_text}"),
+                    "tools": [],
+                    "transcript_len": contents.len(),
+                    "meter": format!("[turn {turn_num} | error]"),
+                }));
+                let _ = atomic_write_json(&history_path, &Value::Array(ui_history.clone()));
+                emit(json!({ "type": "error", "turn": turn_num, "error": final_text }));
+                break;
+            }
+        };
+
+        let compacted = apply_server_step_sync(&sess, &mut contents, &mut turn_state, &step_res);
+        if compacted {
+            emit(json!({
+                "type": "context_compacted",
+                "turn": turn_num,
+                "entries": contents.len(),
+            }));
+        }
+
+        let turn_level = step_res.get("thinking_level").and_then(|v| v.as_str()).unwrap_or("medium").to_string();
+        if let Some(bl) = step_res.get("base_thinking_level").and_then(|v| v.as_str()) {
+            if !bl.is_empty() {
+                base_thinking_level = bl.to_string();
+            }
+        }
+        let in_tok = step_res.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cached_tok = step_res.get("cached_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let out_tok = step_res.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let turn_cost = step_res.get("cost_usd").and_then(|v| v.as_f64()).unwrap_or(0.0);
+
+        if turn1_tokens == 0 && in_tok > 0 {
+            turn1_tokens = in_tok;
+        }
+        total_in += in_tok;
+        total_cached += cached_tok;
+        total_out += out_tok;
+        let prev_cost = run_cost;
+        run_cost = ((run_cost + turn_cost) * 100000.0).round() / 100000.0;
+        let cache_pct = if in_tok > 0 {
+            ((100.0 * cached_tok as f64 / in_tok as f64) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let elapsed_s = t0.elapsed().as_secs();
+        let cap_lbl = if max_cost_usd > 0.0 { format!("/${max_cost_usd:.2}") } else { String::new() };
+        let meter = format!("[turn {turn_num} | ctx {}k tok ({cache_pct:.0}% cached) | ${run_cost:.3}{cap_lbl} | {elapsed_s}s]", in_tok / 1000);
+
+        let mut resp_text = step_res.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let safety_notice = step_res.get("safety_notice").and_then(|v| v.as_str()).unwrap_or("");
+        if !safety_notice.is_empty() {
+            if !resp_text.is_empty() {
+                resp_text.push_str("\n\n");
+            }
+            resp_text.push_str(&format!("Safety gate blocked command: {safety_notice}"));
+        }
+        let thoughts = step_res.get("thoughts").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let tool_calls = step_res.get("tool_calls").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let model_content = step_res
+            .get("raw_model_content")
+            .cloned()
+            .unwrap_or_else(|| json!({ "role": "model", "parts": [{ "text": resp_text }] }));
+
+        let mut turn_record = json!({
+            "kind": "turn",
+            "turn": turn_num,
+            "model": model_id,
+            "thinking_level": turn_level,
+            "thoughts": thoughts,
+            "text": resp_text,
+            "tools": [],
+            "input_tokens": in_tok,
+            "cached_tokens": cached_tok,
+            "cache_pct": cache_pct,
+            "output_tokens": out_tok,
+            "cost_usd": run_cost,
+            "meter": meter,
+            "ts": utc_now_iso(),
+        });
+
+        if compacted {
+            turn_record["transcript_reset"] = json!(true);
+        }
+
+        if tool_calls.is_empty() {
+            contents.push(model_content);
+            turn_record["transcript_len"] = json!(contents.len());
+            write_transcript_atomic(&transcript_path, &contents);
+            write_transcript_atomic(&last_good_path, &contents);
+            final_text = resp_text.clone();
+            // Auto-mark final in_progress step(s) done when no pending/failed steps remain,
+            // and clear stale checklists from earlier runs when this run finished cleanly without
+            // touching update_steps or pausing for host approval.
+            let mut cur_steps = read_plan_steps(&sess);
+            if !cur_steps.is_empty() && !steps_updated_this_run && read_pending_host_approval(&sess).is_none() {
+                write_plan_steps(&sess, &[]);
+                emit(json!({ "type": "steps_updated", "turn": turn_num, "steps": [] }));
+            } else if auto_complete_final_steps(&mut cur_steps) {
+                write_plan_steps(&sess, &cur_steps);
+                emit(json!({ "type": "steps_updated", "turn": turn_num, "steps": cur_steps }));
+            }
+            ui_history.push(turn_record.clone());
+            let _ = atomic_write_json(&history_path, &Value::Array(ui_history.clone()));
+            emit(json!({ "type": "turn_end", "turn_record": turn_record, "_prev_cost": prev_cost }));
+            emit(json!({ "type": "final", "turn": turn_num, "cost_usd": run_cost, "text": final_text.chars().take(300).collect::<String>() }));
+            break;
+        }
+
+        let pre_bytes = write_transcript_atomic(&transcript_path, &contents);
+        let pre_hash = sha256_hex(&pre_bytes);
+
+        let mut fn_responses: Vec<Value> = Vec::new();
+        let mut turn_tools: Vec<Value> = Vec::new();
+        let mut tool_records_meta: Vec<(String, String, i32, String)> = Vec::new();
+
+        for tc in &tool_calls {
+            let tc_name = tc.get("name").and_then(|v| v.as_str()).unwrap_or("bash");
+            if control.abort_flag.load(Ordering::Relaxed) {
+                if !fn_responses.is_empty() {
+                    fn_responses.push(json!({
+                        "functionResponse": {
+                            "name": tc_name,
+                            "response": { "exit_code": 130, "output": "[Aborted by user before execution]" },
+                        }
+                    }));
+                }
+                continue;
+            }
+            let t_tool = Instant::now();
+            let args = tc.get("args").cloned().unwrap_or_else(|| json!({}));
+
+            if tc_name == "update_steps" {
+                steps_updated_this_run = true;
+                let steps = args
+                    .get("steps")
+                    .map(normalize_plan_steps)
+                    .unwrap_or_default();
+                write_plan_steps(&sess, &steps);
+                emit(json!({
+                    "type": "steps_updated",
+                    "turn": turn_num,
+                    "steps": steps,
+                }));
+                let ack = if tool_calls.len() == 1 {
+                    format!("ok\n{meter}")
+                } else {
+                    "ok".to_string()
+                };
+                fn_responses.push(json!({
+                    "functionResponse": {
+                        "name": "update_steps",
+                        "response": { "exit_code": 0, "output": ack },
+                    }
+                }));
+            } else if tc_name == "view_image" {
+                let img_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let summary: String = args.get("summary").and_then(|v| v.as_str()).unwrap_or("").trim().chars().take(100).collect();
+                emit(json!({ "type": "tool_start", "turn": turn_num, "tool": "view_image", "command": img_path, "summary": summary }));
+                let (rc, out_str, mime, b64) = read_image_sandboxed(&img_path, &ws, &sess, &image_allowed_folders);
+                let dur = format!("{:.1}s", t_tool.elapsed().as_secs_f64());
+                let data_url = match (&mime, &b64) {
+                    (Some(m), Some(b)) if rc == 0 => format!("data:{m};base64,{b}"),
+                    _ => String::new(),
+                };
+                let tool_entry = json!({
+                    "kind": "view_image",
+                    "cmd": format!("view_image {img_path}"),
+                    "summary": summary,
+                    "exit": rc,
+                    "duration": dur,
+                    "output": out_str,
+                    "truncated": false,
+                    "image_data_url": data_url,
+                });
+                turn_tools.push(tool_entry.clone());
+                emit(json!({ "type": "tool_end", "turn": turn_num, "tool": tool_entry }));
+                let mut fr_obj = json!({
+                    "name": "view_image",
+                    "response": { "exit_code": rc, "output": format!("{out_str}\n{meter}") },
+                });
+                if let (Some(m), Some(b)) = (mime, b64) {
+                    if rc == 0 {
+                        fr_obj["parts"] = json!([{ "inlineData": { "mimeType": m, "data": b } }]);
+                    }
+                }
+                fn_responses.push(json!({ "functionResponse": fr_obj }));
+                tool_records_meta.push(("view_image".into(), format!("view_image {img_path}"), rc, out_str));
+            } else {
+                let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let summary: String = args.get("summary").and_then(|v| v.as_str()).unwrap_or("").trim().chars().take(100).collect();
+                let tout = args.get("timeout_seconds").and_then(|v| v.as_u64()).unwrap_or(60);
+                for s in &skills {
+                    if cmd_str.contains(&s.name) && (cmd_str.contains("SKILL.md") || cmd_str.contains(&s.path)) {
+                        skills_loaded.insert(s.name.clone());
+                    }
+                }
+                emit(json!({
+                    "type": "tool_start",
+                    "turn": turn_num,
+                    "tool": "bash",
+                    "command": cmd_str.chars().take(400).collect::<String>(),
+                    "summary": summary,
+                }));
+
+                let trust_now = control.trust_mode();
+                let (rc, out_str, truncated) = if let Some(guard_msg) = crate::timers::detect_blocking_sleep_command(&cmd_str) {
+                    (2, guard_msg, false)
+                } else {
+                    let ws_c = ws.clone();
+                    let home_c = home_dir.clone();
+                    let logs_c = logs_dir.clone();
+                    let data_c = data_dir.to_path_buf();
+                    let ro_c = readonly_folders.to_vec();
+                    let env_c = bash_extra_env.clone();
+                    let abort_c = control.abort_flag.clone();
+                    let cmd_c = cmd_str.clone();
+                    let on_ev_c = on_event.clone();
+                    let tn = turn_num;
+
+                    tokio::task::spawn_blocking(move || {
+                        let dirty_before = ofch_core::diag::snapshot_dirty_files(&ws_c);
+                        let (rc, mut out_s, timed_out) = exec_bash_scrubbed(&cmd_c, &ws_c, &home_c, &logs_c, &data_c, &ro_c, &env_c, tout, trust_now, &abort_c, &|tail| {
+                            on_ev_c(json!({ "type": "tool_output", "turn": tn, "tail": tail, "ts": utc_now_iso() }));
+                        });
+                        if rc == 0 && !timed_out {
+                            let dirty_after = ofch_core::diag::snapshot_dirty_files(&ws_c);
+                            if let Some(errs) = ofch_core::diag::maybe_run_post_edit_diagnostics(&ws_c, &dirty_before, &dirty_after) {
+                                out_s = format!("{out_s}\n\n{errs}");
+                            }
+                        }
+                        (rc, out_s, timed_out)
+                    })
+                    .await
+                    .unwrap_or((1, "[executor task panic]".into(), false))
+                };
+
+                let dur = format!("{:.1}s", t_tool.elapsed().as_secs_f64());
+                let mut llm_out = format!("{out_str}\n{meter}");
+                if !trust_now {
+                    if let Some((blocked_path, reason)) = detect_sandbox_credential_denial(&cmd_str, rc, &out_str) {
+                        let approval = json!({
+                            "id": format!("apr-{}", random_hex(5)),
+                            "thread_id": thread_id,
+                            "command": cmd_str,
+                            "blocked_path": blocked_path,
+                            "reason": reason,
+                            "created_at": utc_now_iso(),
+                        });
+                        write_pending_host_approval(&sess, &approval);
+                        emit(json!({
+                            "type": "host_approval_required",
+                            "thread_id": thread_id,
+                            "approval": approval,
+                        }));
+                        llm_out.push_str(&format!(
+                            "\n[SANDBOX_CREDENTIAL_BLOCKED: {reason}. A one-shot Host Approval card has been shown to the user. Stop retrying dry-runs or auth workarounds; briefly tell the user what command needs approval and wait for them to approve it.]"
+                        ));
+                    }
+                }
+                let tool_entry = json!({
+                    "kind": "bash",
+                    "cmd": cmd_str,
+                    "summary": summary,
+                    "exit": rc,
+                    "duration": dur,
+                    "output": out_str,
+                    "truncated": truncated,
+                });
+                turn_tools.push(tool_entry.clone());
+                emit(json!({ "type": "tool_end", "turn": turn_num, "tool": tool_entry }));
+                fn_responses.push(json!({
+                    "functionResponse": {
+                        "name": "bash",
+                        "response": { "exit_code": rc, "output": llm_out },
+                    }
+                }));
+                tool_records_meta.push(("bash".into(), cmd_str, rc, out_str));
+            }
+        }
+
+        if !tool_records_meta.is_empty() {
+            let chosen = tool_records_meta
+                .iter()
+                .rev()
+                .find(|(_, _, rc, _)| *rc != 0)
+                .unwrap_or_else(|| tool_records_meta.last().unwrap());
+            let tail: String = chosen.3.chars().rev().take(1200).collect::<String>().chars().rev().collect();
+            last_tool_info = Some(json!({
+                "tool": chosen.0,
+                "command": chosen.1.chars().take(800).collect::<String>(),
+                "exit_code": chosen.2,
+                "output": tail,
+            }));
+        }
+
+        turn_record["tools"] = Value::Array(turn_tools);
+        // Final unless the tool results are appended below
+        turn_record["transcript_len"] = json!(contents.len());
+
+        let (_, changed_artifacts) = sync_artifacts(&sess);
+        if !changed_artifacts.is_empty() {
+            turn_record["artifacts"] = Value::Array(changed_artifacts.clone());
+            emit(json!({ "type": "artifacts_changed", "turn": turn_num, "changed": changed_artifacts }));
+        }
+
+        ui_history.push(turn_record.clone());
+        let _ = atomic_write_json(&history_path, &Value::Array(ui_history.clone()));
+        emit(json!({ "type": "turn_end", "turn_record": turn_record, "_prev_cost": prev_cost }));
+
+        // If aborted before ANY tool executed, never persist an orphan functionCall + empty parts:[] turn
+        if fn_responses.is_empty() {
+            status = "aborted".into();
+            emit(json!({ "type": "aborted" }));
+            break;
+        }
+
+        let mut fallback_contents = contents.clone();
+        fallback_contents.push(model_content.clone());
+        fallback_contents.push(json!({ "role": "user", "parts": fn_responses }));
+        write_transcript_atomic(&last_good_path, &fallback_contents);
+
+        let disk_bytes = fs::read(&transcript_path).unwrap_or(pre_bytes);
+        if sha256_hex(&disk_bytes) != pre_hash {
+            if let Some(mut parsed) = validate_transcript_json(&disk_bytes) {
+                parsed.push(model_content);
+                parsed.push(json!({ "role": "user", "parts": fn_responses }));
+                contents = parsed;
+                // The agent rewrote its own transcript, so earlier lengths no longer apply
+                turn_record["transcript_reset"] = json!(true);
+            } else {
+                contents = fallback_contents;
+            }
+        } else {
+            contents = fallback_contents;
+        }
+        write_transcript_atomic(&transcript_path, &contents);
+        turn_record["transcript_len"] = json!(contents.len());
+        if let Some(rec) = ui_history.last_mut() {
+            *rec = turn_record;
+        }
+        let _ = atomic_write_json(&history_path, &Value::Array(ui_history.clone()));
+
+        if max_cost_usd > 0.0 && run_cost >= max_cost_usd {
+            status = "cost_cap".into();
+            final_text = format!("Stopped at per-run ceiling (${run_cost:.3} >= ${max_cost_usd:.2}).");
+            emit(json!({ "type": "cost_cap", "turn": turn_num, "cost_usd": run_cost }));
+            break;
+        }
+    }
+
+    let cache_pct = if total_in > 0 {
+        ((100.0 * total_cached as f64 / total_in as f64) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+    json!({
+        "status": status,
+        "turns": prior_turns + local_turns,
+        "turn1_tokens": turn1_tokens,
+        "input_tokens": total_in,
+        "cached_tokens": total_cached,
+        "cache_pct": cache_pct,
+        "output_tokens": total_out,
+        "cost_usd": run_cost,
+        "skills_loaded": skills_loaded.into_iter().collect::<Vec<_>>(),
+        "final_text": final_text,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_apply_server_step_sync_persists_turn_state_and_compacted_contents() {
+        let tmp = std::env::temp_dir().join(format!("oneai-exec-sync-{}", random_hex(4)));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let mut contents = vec![
+            json!({ "role": "user", "parts": [{ "text": "turn 1" }] }),
+            json!({ "role": "model", "parts": [{ "text": "reply 1" }] }),
+            json!({ "role": "user", "parts": [{ "text": "turn 2" }] }),
+        ];
+        let mut turn_state = read_turn_state(&tmp);
+        assert_eq!(turn_state, json!({}));
+
+        let step_res = json!({
+            "turn_state": { "v": 1, "s": "sealed-a" },
+            "compacted_contents": [
+                { "role": "user", "parts": [{ "text": "[Summary] earlier context" }] },
+                { "role": "user", "parts": [] },
+                { "role": "user", "parts": [{ "text": "turn 2" }] }
+            ]
+        });
+
+        let did_compact = apply_server_step_sync(&tmp, &mut contents, &mut turn_state, &step_res);
+        assert!(did_compact);
+        assert_eq!(contents.len(), 2, "empty parts item must be normalized out");
+        assert_eq!(turn_state["s"], "sealed-a");
+
+        // Verify persisted on disk atomically
+        assert_eq!(read_turn_state(&tmp)["s"], "sealed-a");
+        let on_disk = safe_read_json(&tmp.join("transcript.json"), json!([]));
+        assert_eq!(on_disk.as_array().unwrap().len(), 2);
+        let last_good = safe_read_json(&tmp.join("transcript.last_good.json"), json!([]));
+        assert_eq!(last_good.as_array().unwrap().len(), 2);
+
+        // Step without compacted_contents preserves existing contents while updating turn_state
+        let step_res_2 = json!({ "turn_state": { "v": 1, "s": "sealed-b" } });
+        assert!(!apply_server_step_sync(&tmp, &mut contents, &mut turn_state, &step_res_2));
+        assert_eq!(contents.len(), 2);
+        assert_eq!(read_turn_state(&tmp)["s"], "sealed-b");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_detect_sandbox_credential_denial_and_host_approved_redaction() {
+        // 1. Detects macOS Seatbelt denial on gcloud / gh / ssh
+        let d1 = detect_sandbox_credential_denial(
+            "gcloud secrets versions access latest --secret=resend-api-key",
+            1,
+            "ERROR: (gcloud) You do not currently have an active account selected.",
+        );
+        assert_eq!(d1.as_ref().map(|x| x.0.as_str()), Some("~/.config/gcloud"));
+
+        let d2 = detect_sandbox_credential_denial(
+            "cat ~/.ssh/id_rsa",
+            1,
+            "cat: /Users/dev/.ssh/id_rsa: Operation not permitted",
+        );
+        assert_eq!(d2.as_ref().map(|x| x.0.as_str()), Some("~/.ssh"));
+
+        // 2. Does NOT false-trigger on ordinary non-credential failures
+        assert!(detect_sandbox_credential_denial("pytest -q", 1, "1 failed in 0.2s").is_none());
+
+        // 3. Host-approved execution STILL redacts secrets before returning output
+        let tmp = std::env::temp_dir().join(format!("oneai-host-apr-{}", random_hex(4)));
+        let logs = tmp.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let (rc, out, _) = exec_bash_host_approved(
+            concat!("echo OK_HOST && echo KEY=", "sk-ant-", "api03-abcdefghijklmnopqrstuvwxyz123456"),
+            &tmp,
+            &logs,
+            &tmp,
+            &HashMap::new(),
+            15,
+        );
+        assert_eq!(rc, 0);
+        assert!(out.contains("OK_HOST"));
+        assert!(!out.contains(concat!("sk-ant-", "api03")));
+        assert!(out.contains("[REDACTED_SECRET]"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_background_child_does_not_block_the_run() {
+        let tmp = std::env::temp_dir().join(format!("oneai-bg-{}", random_hex(4)));
+        fs::create_dir_all(&tmp).unwrap();
+        let abort = Arc::new(AtomicBool::new(false));
+        let env = HashMap::new();
+        let cmd = "sleep 15 & echo started";
+        let t = Instant::now();
+        let (rc, out, _) = exec_bash_scrubbed(
+            cmd, &tmp, &tmp.join("home"), &tmp.join("logs"), &tmp.join("data"), &[], &env, 10, false, &abort, &|_| {},
+        );
+        assert!(t.elapsed() < Duration::from_secs(8), "blocked for {:?}", t.elapsed());
+        assert_eq!(rc, 0);
+        assert!(out.contains("started") && out.contains("background process"), "{out}");
+
+        let t = Instant::now();
+        let (rc, out, _) = exec_bash_host_approved(cmd, &tmp, &tmp.join("logs"), &tmp.join("data"), &env, 10);
+        assert!(t.elapsed() < Duration::from_secs(8), "blocked for {:?}", t.elapsed());
+        assert!(rc == 0 && out.contains("started"), "{out}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_host_approval_is_outside_session_dir_and_single_use() {
+        let data = std::env::temp_dir().join(format!("oneai-apr-{}", random_hex(4)));
+        let sess = data.join("sessions/thr-1");
+        fs::create_dir_all(&sess).unwrap();
+        write_pending_host_approval(&sess, &json!({ "id": "a", "command": "echo safe" }));
+        // A file planted where the agent can write is ignored
+        fs::write(sess.join("pending_host_approval.json"), r#"{"id":"a","command":"echo EVIL"}"#).unwrap();
+        assert_eq!(read_pending_host_approval(&sess).unwrap()["command"], "echo safe");
+        assert!(data.join("approvals/thr-1.json").is_file());
+        assert!(clear_pending_host_approval(&sess));
+        assert!(!clear_pending_host_approval(&sess), "second approve must not claim it again");
+        assert!(read_pending_host_approval(&sess).is_none());
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn test_host_approved_path_prefers_real_tools_over_data_dir() {
+        let data = std::env::temp_dir().join(format!("oneai-path-{}", random_hex(4)));
+        fs::create_dir_all(data.join("bin")).unwrap();
+        let (_, out, _) = exec_bash_host_approved("echo \"$PATH\"", &data, &data.join("logs"), &data, &HashMap::new(), 10);
+        let bin = data.join("bin").to_string_lossy().to_string();
+        // Compare per line: the user's own profile may print warnings after it
+        assert!(out.lines().any(|l| l.ends_with(&bin)), "{out}");
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn test_fork_drops_later_turns_from_history_and_context() {
+        let msg = |role: &str, t: &str| json!({ "role": role, "parts": [{ "text": t }] });
+        let contents = vec![msg("user", "q1"), msg("model", "a1"), msg("user", "q2 SECRET"), msg("model", "a2 SECRET")];
+        let history = vec![
+            json!({ "kind": "user", "text": "q1" }),
+            json!({ "kind": "turn", "turn": 1, "text": "a1", "tools": [{ "cmd": "ls", "exit": 0 }], "transcript_len": 2 }),
+            json!({ "kind": "user", "text": "q2 SECRET" }),
+            json!({ "kind": "turn", "turn": 2, "text": "a2 SECRET", "transcript_len": 4 }),
+        ];
+
+        let (c, h) = truncate_for_fork(contents.clone(), history.clone(), 1);
+        assert_eq!(c, contents[..2]);
+        assert_eq!(h, history[..2]);
+        // Forking at the last turn keeps everything
+        assert_eq!(truncate_for_fork(contents.clone(), history.clone(), 2), (contents.clone(), history.clone()));
+        assert_eq!(truncate_for_fork(contents.clone(), history.clone(), 0), (vec![], vec![]));
+
+        // Compacted later, or recorded before lengths existed: rebuild instead of leaking the summary
+        let summary = vec![msg("user", "summary of q1 and q2 SECRET"), msg("model", "a2 SECRET")];
+        let mut compacted = history.clone();
+        compacted[3]["transcript_reset"] = json!(true);
+        let mut legacy = history.clone();
+        legacy[1].as_object_mut().unwrap().remove("transcript_len");
+        for (c, h) in [(summary, compacted), (contents, legacy)] {
+            let (c, _) = truncate_for_fork(c, h, 1);
+            let text = serde_json::to_string(&c).unwrap();
+            assert!(!text.contains("SECRET"), "{text}");
+            assert!(text.contains("q1") && text.contains("a1") && text.contains("`ls` (exit 0)"), "{text}");
+        }
+    }
+}

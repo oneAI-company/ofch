@@ -1,0 +1,313 @@
+import { useState } from "react";
+import { openExternalUrl } from "../lib/api";
+import type { CloudStatus, DeskSettings, ModelSpec } from "../lib/types";
+import { FlatSelect } from "./FlatSelect";
+
+interface SettingsModalProps {
+  settings: DeskSettings;
+  models: ModelSpec[];
+  cloudStatus: CloudStatus | null;
+  onSave: (patch: Partial<DeskSettings>) => Promise<void>;
+  onOpenCloudLogin: () => void;
+  onCloudSignOut: () => Promise<void>;
+  onSyncCloudSkills: () => Promise<void>;
+  onClose: () => void;
+}
+
+export function SettingsModal({
+  settings,
+  models,
+  cloudStatus,
+  onSave,
+  onOpenCloudLogin,
+  onCloudSignOut,
+  onSyncCloudSkills,
+  onClose,
+}: SettingsModalProps) {
+  const [form, setForm] = useState<DeskSettings>({ ...settings });
+  const [saving, setSaving] = useState(false);
+
+  async function handleSave() {
+    setSaving(true);
+    try {
+      await onSave(form);
+      onClose();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="settings-page">
+      <div className="settings-page-dragbar" data-tauri-drag-region />
+      <div className="settings-page-scroll">
+        <div className="settings-page-col">
+          <div className="settings-page-header">
+            <div>
+              <div style={{ fontFamily: "var(--font-mono)", fontSize: 12.5, color: "var(--accent-pine)", fontWeight: 600, letterSpacing: "0.05em" }}>
+                DIRECT API PROVIDERS &amp; BUDGETS
+              </div>
+              <h1 style={{ margin: "6px 0 0", fontFamily: "var(--font-serif)", fontWeight: 400, fontSize: 34, lineHeight: 1.15 }}>
+                Settings
+              </h1>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+              <button type="button" className="ghost-btn" style={{ whiteSpace: "nowrap" }} onClick={onClose}>
+                ← Back
+              </button>
+              <button type="button" className="send-btn" style={{ whiteSpace: "nowrap" }} disabled={saving} onClick={handleSave}>
+                {saving ? "Saving…" : "Save settings"}
+              </button>
+            </div>
+          </div>
+
+          {/* One AI Company Cloud (SSO & Zero-Secret Teams Mode) */}
+          <div
+            style={{
+              padding: "18px 0",
+              borderTop: "1px solid var(--border-secondary)",
+              borderBottom: "1px solid var(--border-secondary)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 20, flexWrap: "wrap" }}>
+              <div style={{ minWidth: 0, flex: "1 1 320px" }}>
+                <div style={{ fontFamily: "var(--font-mono)", fontSize: 12, fontWeight: 600, color: "var(--accent-pine)", letterSpacing: "0.04em" }}>
+                  ONE AI COMPANY CLOUD · SSO &amp; TEAMS
+                </div>
+                <div style={{ fontSize: 14.5, color: "var(--ink-secondary)", marginTop: 4, lineHeight: 1.5 }}>
+                  {cloudStatus?.signed_in
+                    ? `${cloudStatus.org?.name || "Connected"} · ${cloudStatus.user?.email || ""} (${cloudStatus.user?.role || "member"})`
+                    : "Sign in for Corporate SSO, Zero-Secret Team Billing, Company SKILL.md sync & 24/7 Autopilot."}
+                </div>
+              </div>
+              {cloudStatus?.signed_in ? (
+                <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
+                  <button type="button" className="ghost-btn" style={{ whiteSpace: "nowrap" }} onClick={() => openExternalUrl(cloudStatus.admin_url)}>
+                    Admin ↗
+                  </button>
+                  <button type="button" className="ghost-btn" style={{ whiteSpace: "nowrap" }} onClick={onSyncCloudSkills}>
+                    Sync skills
+                  </button>
+                  <button type="button" className="ghost-btn" style={{ whiteSpace: "nowrap" }} onClick={onCloudSignOut}>
+                    Sign out
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="send-btn"
+                  style={{ whiteSpace: "nowrap", flexShrink: 0, height: 38, padding: "0 18px" }}
+                  onClick={() => {
+                    onClose();
+                    onOpenCloudLogin();
+                  }}
+                >
+                  Sign in →
+                </button>
+              )}
+            </div>
+
+          {cloudStatus?.signed_in && (
+            <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 13.5 }}>
+              <span>Use Organization Secret Vault (zero raw provider keys stored on this Mac)</span>
+              <input
+                type="checkbox"
+                checked={Boolean(form.cloud_use_managed_llm)}
+                onChange={(e) => setForm({ ...form, cloud_use_managed_llm: e.target.checked })}
+              />
+            </label>
+          )}
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 12 }}>
+          <label className="field-label">
+            <span>GCP Vertex Project ID (ADC)</span>
+            <input
+              className="field-input"
+              value={form.vertex_project || ""}
+              onChange={(e) => setForm({ ...form, vertex_project: e.target.value })}
+              placeholder="my-gcp-project"
+            />
+          </label>
+          <div className="field-label">
+            <span>Vertex Location</span>
+            <FlatSelect
+              variant="field"
+              direction="down"
+              minMenuWidth={220}
+              value={form.vertex_location || "global"}
+              options={[
+                { value: "global", label: "global (Recommended)", meta: "all Gemini models" },
+                { value: "us-central1", label: "us-central1", meta: "Iowa" },
+                { value: "europe-west4", label: "europe-west4", meta: "Netherlands" },
+                { value: "europe-west1", label: "europe-west1", meta: "Belgium" },
+                { value: "us-east5", label: "us-east5", meta: "Ohio" },
+                { value: "asia-northeast1", label: "asia-northeast1", meta: "Tokyo" },
+              ]}
+              onChange={(val) => setForm({ ...form, vertex_location: val })}
+            />
+          </div>
+        </div>
+
+        <label className="field-label">
+          <span>Anthropic API Key {settings.anthropic_api_key_set ? "(configured)" : ""}</span>
+          <input
+            type="password"
+            className="field-input"
+            value={form.anthropic_api_key || ""}
+            onChange={(e) => setForm({ ...form, anthropic_api_key: e.target.value })}
+            placeholder="sk-ant-…"
+          />
+        </label>
+
+        <label className="field-label">
+          <span>OpenAI API Key {settings.openai_api_key_set ? "(configured)" : ""}</span>
+          <input
+            type="password"
+            className="field-input"
+            value={form.openai_api_key || ""}
+            onChange={(e) => setForm({ ...form, openai_api_key: e.target.value })}
+            placeholder="sk-…"
+          />
+        </label>
+
+        <label className="field-label">
+          <span>Gemini AI Studio Key {settings.gemini_api_key_set ? "(configured)" : ""}</span>
+          <input
+            type="password"
+            className="field-input"
+            value={form.gemini_api_key || ""}
+            onChange={(e) => setForm({ ...form, gemini_api_key: e.target.value })}
+            placeholder="AIza…"
+          />
+        </label>
+
+        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.4fr) minmax(0, 0.85fr)", gap: 12 }}>
+          <label className="field-label">
+            <span>AWS Bedrock API Key {settings.bedrock_api_key_set ? "(configured)" : ""}</span>
+            <input
+              type="password"
+              className="field-input"
+              value={form.bedrock_api_key || ""}
+              onChange={(e) => setForm({ ...form, bedrock_api_key: e.target.value })}
+              placeholder="ABSK…"
+            />
+          </label>
+          <div className="field-label">
+            <span>AWS Region</span>
+            <FlatSelect
+              variant="field"
+              direction="up"
+              minMenuWidth={200}
+              value={form.bedrock_region || "us-east-1"}
+              options={[
+                { value: "us-east-1", label: "us-east-1", meta: "N. Virginia" },
+                { value: "us-west-2", label: "us-west-2", meta: "Oregon" },
+                { value: "eu-central-1", label: "eu-central-1", meta: "Frankfurt" },
+                { value: "eu-west-1", label: "eu-west-1", meta: "Ireland" },
+                { value: "ap-southeast-1", label: "ap-southeast-1", meta: "Singapore" },
+                { value: "ap-northeast-1", label: "ap-northeast-1", meta: "Tokyo" },
+              ]}
+              onChange={(val) => setForm({ ...form, bedrock_region: val })}
+            />
+          </div>
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.5fr) minmax(0, 0.85fr) minmax(0, 0.85fr)", gap: 12 }}>
+          <div className="field-label">
+            <span>Default Model</span>
+            <FlatSelect
+              variant="field"
+              direction="up"
+              minMenuWidth={256}
+              value={form.default_model}
+              options={models.map((m) => ({ value: m.id, label: m.label, meta: m.provider }))}
+              onChange={(val) => setForm({ ...form, default_model: val })}
+            />
+          </div>
+          <label className="field-label">
+            <span>Per-Run Cap (USD)</span>
+            <input
+              type="number"
+              step="0.25"
+              className="field-input"
+              value={form.default_max_cost_usd}
+              onChange={(e) => setForm({ ...form, default_max_cost_usd: Number(e.target.value) })}
+            />
+          </label>
+          <label className="field-label">
+            <span>Daily Cap (USD)</span>
+            <input
+              type="number"
+              step="1"
+              className="field-input"
+              value={form.daily_cost_cap_usd}
+              onChange={(e) => setForm({ ...form, daily_cost_cap_usd: Number(e.target.value) })}
+            />
+          </label>
+        </div>
+
+        <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "8px 0" }}>
+          <span>Show model reasoning traces (default: off)</span>
+          <input
+            type="checkbox"
+            checked={Boolean(form.show_reasoning)}
+            onChange={(e) => setForm({ ...form, show_reasoning: e.target.checked })}
+          />
+        </label>
+
+        <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "8px 0" }}>
+          <span>Show intermediate tool &amp; turn logs (default: off)</span>
+          <input
+            type="checkbox"
+            checked={Boolean(form.show_tool_turns)}
+            onChange={(e) => setForm({ ...form, show_tool_turns: e.target.checked })}
+          />
+        </label>
+
+        <label
+          style={{
+            display: "flex",
+            alignItems: "flex-start",
+            justifyContent: "space-between",
+            gap: 14,
+            padding: "10px 0",
+            borderTop: "1px solid var(--border-secondary)",
+            cursor: "pointer",
+          }}
+        >
+          <div>
+            <div style={{ fontSize: 13.5, fontWeight: 500 }}>Trust / Bypass Sandbox Mode</div>
+            <div style={{ fontSize: 12, color: "var(--ink-muted)", lineHeight: 1.45, marginTop: 2 }}>
+              Let agent bash use your Mac&apos;s{" "}
+              <code style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}>gh</code>,{" "}
+              <code style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}>gcloud</code>,{" "}
+              <code style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}>aws</code>,{" "}
+              <code style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}>ssh</code>, and Keychain credentials
+              without per-command approval prompts. Read-only folders and outbound secret redaction stay enforced.
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            style={{ marginTop: 3 }}
+            checked={Boolean(form.trust_mode)}
+            onChange={(e) => setForm({ ...form, trust_mode: e.target.checked })}
+          />
+        </label>
+
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: 14, borderTop: "1px solid var(--border-secondary)" }}>
+          <span style={{ fontFamily: "var(--font-mono)", fontSize: 12.5, color: "var(--accent-pine)" }}>
+            Zero telemetry · stored locally in ~/.one-ai-company-ofch/
+          </span>
+          <button type="button" className="send-btn" style={{ whiteSpace: "nowrap" }} disabled={saving} onClick={handleSave}>
+            {saving ? "Saving…" : "Save settings"}
+          </button>
+        </div>
+        </div>
+      </div>
+    </div>
+  );
+}

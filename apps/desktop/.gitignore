@@ -1,0 +1,13 @@
+node_modules/
+dist/
+public/vad/
+src-tauri/target/
+src-tauri/gen/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+.env.*
+.DS_Store
+*.log

@@ -1,0 +1,1500 @@
+//! Native Rust Chrome DevTools Protocol (CDP) browser controller & `--browser-cli` mode.
+//! Zero Electron bloat and zero Python runtime required.
+
+use base64::Engine;
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
+use tokio_tungstenite::tungstenite::Message;
+
+const VIEWPORT_W: i64 = 1280;
+const VIEWPORT_H: i64 = 840;
+
+const SNAPSHOT_JS: &str = r#"
+(() => {
+  const MAX_REFS = 45;
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    const st = window.getComputedStyle(el);
+    return st.visibility !== 'hidden' && st.display !== 'none' && parseFloat(st.opacity || '1') > 0.05;
+  };
+  document.querySelectorAll('[data-oneai-ref]').forEach((n) => n.removeAttribute('data-oneai-ref'));
+  const sel = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="tab"],[contenteditable="true"],summary';
+  const nodes = Array.from(document.querySelectorAll(sel));
+  const refs = [];
+  let idx = 0;
+  for (const el of nodes) {
+    if (idx >= MAX_REFS) break;
+    if (!visible(el)) continue;
+    idx += 1;
+    const ref = 'e' + idx;
+    el.setAttribute('data-oneai-ref', ref);
+    const tag = el.tagName.toLowerCase();
+    const role = el.getAttribute('role') || '';
+    const type = el.getAttribute('type') || '';
+    const label = (
+      el.getAttribute('aria-label') ||
+      el.innerText ||
+      el.getAttribute('placeholder') ||
+      el.getAttribute('title') ||
+      el.getAttribute('name') ||
+      el.getAttribute('value') ||
+      ''
+    ).replace(/\s+/g, ' ').trim().slice(0, 72);
+    const href = tag === 'a' ? (el.getAttribute('href') || '').slice(0, 64) : '';
+    const kind = role || (type ? `${tag}[${type}]` : tag);
+    refs.push(`[${ref}] ${kind}${label ? ` "${label}"` : ''}${href ? ` -> ${href}` : ''}`);
+  }
+  const headings = Array.from(document.querySelectorAll('h1,h2,h3'))
+    .filter(visible)
+    .map((h) => h.innerText.replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .slice(0, 8);
+  const bodyText = (document.body ? document.body.innerText : '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 1200);
+  return {
+    url: window.location.href,
+    title: document.title || '',
+    headings,
+    refs,
+    text_excerpt: bodyText,
+  };
+})()
+"#;
+
+pub fn find_chrome_binary() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(env_bin) = std::env::var("ONEAI_CHROME_BIN") {
+        if !env_bin.trim().is_empty() {
+            candidates.push(PathBuf::from(env_bin.trim()));
+        }
+    }
+    for p in [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ] {
+        candidates.push(PathBuf::from(p));
+    }
+    for c in candidates {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let pw = home.join("Library/Caches/ms-playwright");
+        if let Ok(entries) = fs::read_dir(&pw) {
+            let mut dirs_list: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+            dirs_list.sort();
+            dirs_list.reverse();
+            for d in dirs_list {
+                let name = d.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !name.starts_with("chromium-") {
+                    continue;
+                }
+                for sub in [
+                    "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+                    "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+                    "chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+                ] {
+                    let cand = d.join(sub);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn pick_free_port() -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+    Ok(listener.local_addr().map_err(|e| e.to_string())?.port())
+}
+
+/// Strictly validate and normalize browser navigation targets so the unsandboxed Chrome
+/// process can NEVER be used as a Seatbelt escape (blocks `file://`, `chrome://`, `data:`,
+/// `javascript:`, cloud metadata endpoints, and the Harness's own local daemon port).
+pub fn validate_navigation_url(raw: &str, blocked_daemon_port: Option<u16>) -> Result<String, String> {
+    let u = raw.trim();
+    if u.is_empty() || u.eq_ignore_ascii_case("about:blank") {
+        return Ok("about:blank".into());
+    }
+
+    let lower = u.to_lowercase();
+    for forbidden in [
+        "file:",
+        "chrome:",
+        "chrome-extension:",
+        "chrome-untrusted:",
+        "devtools:",
+        "javascript:",
+        "data:",
+        "blob:",
+        "view-source:",
+        "ftp:",
+        "filesystem:",
+    ] {
+        if lower.starts_with(forbidden) {
+            return Err(format!(
+                "Blocked unsafe browser URL scheme `{forbidden}` — only http:// and https:// URLs are permitted."
+            ));
+        }
+    }
+
+    let candidate = if u.contains("://") {
+        u.to_string()
+    } else if lower.starts_with("localhost")
+        || lower.starts_with("127.0.0.1")
+        || lower.starts_with("[::1]")
+    {
+        format!("http://{u}")
+    } else {
+        format!("https://{u}")
+    };
+
+    let parsed = reqwest::Url::parse(&candidate)
+        .map_err(|e| format!("Invalid browser URL `{raw}`: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "Blocked unsupported browser URL scheme `{}` — only http:// and https:// are permitted.",
+            parsed.scheme()
+        ));
+    }
+
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| format!("Browser URL missing host: `{raw}`"))?
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_lowercase();
+
+    if host == "169.254.169.254"
+        || host == "169.254.170.2"
+        || host.starts_with("169.254.")
+        || host == "metadata.google.internal"
+        || host == "metadata.goog"
+        || host == "fd00:ec2::254"
+    {
+        return Err("Blocked navigation to cloud metadata / link-local address.".into());
+    }
+
+    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0")
+        || host.starts_with("127.");
+    if is_loopback {
+        if let Some(daemon_port) = blocked_daemon_port {
+            if parsed.port_or_known_default() == Some(daemon_port) {
+                return Err(
+                    "Blocked navigation to the internal Harness daemon loopback port.".into(),
+                );
+            }
+        }
+    }
+
+    Ok(parsed.to_string())
+}
+
+fn key_params(key: &str) -> serde_json::Map<String, Value> {
+    let mut m = serde_json::Map::new();
+    let special: Option<(&str, i64, &str)> = match key {
+        "Enter" | "Return" => Some(("Enter", 13, "\r")),
+        "Tab" => Some(("Tab", 9, "")),
+        "Backspace" => Some(("Backspace", 8, "")),
+        "Delete" => Some(("Delete", 46, "")),
+        "Escape" => Some(("Escape", 27, "")),
+        "ArrowUp" => Some(("ArrowUp", 38, "")),
+        "ArrowDown" => Some(("ArrowDown", 40, "")),
+        "ArrowLeft" => Some(("ArrowLeft", 37, "")),
+        "ArrowRight" => Some(("ArrowRight", 39, "")),
+        "Home" => Some(("Home", 36, "")),
+        "End" => Some(("End", 35, "")),
+        "PageUp" => Some(("PageUp", 33, "")),
+        "PageDown" => Some(("PageDown", 34, "")),
+        "Space" | " " => Some(("Space", 32, " ")),
+        _ => None,
+    };
+    if let Some((code, vk, txt)) = special {
+        m.insert("key".into(), Value::String(if key == "Space" { " ".into() } else { key.into() }));
+        m.insert("code".into(), Value::String(code.into()));
+        m.insert("windowsVirtualKeyCode".into(), json!(vk));
+        m.insert("nativeVirtualKeyCode".into(), json!(vk));
+        if !txt.is_empty() {
+            m.insert("text".into(), Value::String(txt.into()));
+        }
+    } else {
+        m.insert("key".into(), Value::String(key.into()));
+        if key.chars().count() == 1 {
+            m.insert("text".into(), Value::String(key.into()));
+        }
+    }
+    m
+}
+
+fn is_auth_host_url(raw: &str) -> bool {
+    let u = raw.trim().to_lowercase();
+    if u.is_empty() || u == "about:blank" {
+        return false;
+    }
+    [
+        "accounts.google.com",
+        "login.microsoftonline.com",
+        "login.live.com",
+        "appleid.apple.com",
+        "idmsa.apple.com",
+        ".okta.com",
+        ".auth0.com",
+        "/v3/signin/rejected",
+    ]
+    .iter()
+    .any(|needle| u.contains(needle))
+}
+
+fn find_macos_app_bundle(bin: &Path) -> Option<PathBuf> {
+    for anc in bin.ancestors() {
+        if anc.extension().and_then(|e| e.to_str()) == Some("app") {
+            return Some(anc.to_path_buf());
+        }
+    }
+    None
+}
+
+fn chrome_profile_flag(profile_dir: &Path) -> String {
+    format!("--user-data-dir={}", profile_dir.display())
+}
+
+fn stop_external_chrome_for_profile(profile_dir: &Path) {
+    let flag = chrome_profile_flag(profile_dir);
+    #[cfg(unix)]
+    {
+        // Ask ONLY the Chrome instance using our dedicated isolated profile dir to quit gracefully
+        // so SQLite Cookies & Local Storage flush cleanly to disk. Never touches user's personal Chrome.
+        let _ = Command::new("pkill").args(["-TERM", "-f", &flag]).status();
+        let lock_file = profile_dir.join("SingletonLock");
+        let deadline = Instant::now() + Duration::from_millis(3500);
+        while Instant::now() < deadline {
+            if !lock_file.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        // If lock still lingers after graceful SIGTERM, check whether process is still alive
+        let alive = Command::new("pgrep")
+            .args(["-f", &flag])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if alive {
+            let _ = Command::new("pkill").args(["-KILL", "-f", &flag]).status();
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+struct SessionInner {
+    url: String,
+    title: String,
+    headed: bool,
+    manual_auth: bool,
+    pre_auth_url: String,
+    latest_frame: String,
+    console_logs: VecDeque<Value>,
+    network_errors: VecDeque<Value>,
+}
+
+pub struct BrowserSession {
+    thread_id: String,
+    profile_dir: PathBuf,
+    logs_dir: PathBuf,
+    blocked_daemon_port: Option<u16>,
+    state: Arc<Mutex<SessionInner>>,
+    alive: Arc<AtomicBool>,
+    child: Mutex<Option<Child>>,
+    cmd_tx: AsyncMutex<Option<mpsc::UnboundedSender<String>>>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    cmd_id: AtomicU64,
+    ws_tx: broadcast::Sender<Value>,
+    sse_tx: broadcast::Sender<Value>,
+    start_lock: AsyncMutex<()>,
+}
+
+impl BrowserSession {
+    pub fn new(
+        thread_id: String,
+        session_dir: PathBuf,
+        profile_dir: PathBuf,
+        blocked_daemon_port: Option<u16>,
+        sse_tx: broadcast::Sender<Value>,
+    ) -> Self {
+        let (ws_tx, _) = broadcast::channel(32);
+        Self {
+            thread_id,
+            profile_dir,
+            logs_dir: session_dir.join("logs"),
+            blocked_daemon_port,
+            state: Arc::new(Mutex::new(SessionInner {
+                url: "about:blank".into(),
+                title: String::new(),
+                headed: false,
+                manual_auth: false,
+                pre_auth_url: String::new(),
+                latest_frame: String::new(),
+                console_logs: VecDeque::with_capacity(80),
+                network_errors: VecDeque::with_capacity(50),
+            })),
+            alive: Arc::new(AtomicBool::new(false)),
+            child: Mutex::new(None),
+            cmd_tx: AsyncMutex::new(None),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            cmd_id: AtomicU64::new(1),
+            ws_tx,
+            sse_tx,
+            start_lock: AsyncMutex::new(()),
+        }
+    }
+
+    pub fn subscribe_ws(&self) -> broadcast::Receiver<Value> {
+        self.ws_tx.subscribe()
+    }
+
+    pub fn is_running(&self) -> bool {
+        if !self.alive.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut guard = self.child.lock().unwrap();
+        if let Some(ref mut ch) = *guard {
+            return matches!(ch.try_wait(), Ok(None));
+        }
+        false
+    }
+
+    pub fn status_payload(&self) -> Value {
+        let running = self.is_running();
+        let st = self.state.lock().unwrap();
+        let err_count = st
+            .console_logs
+            .iter()
+            .filter(|c| matches!(c.get("level").and_then(|v| v.as_str()), Some("error" | "assert")))
+            .count()
+            + st.network_errors.len();
+        let console: Vec<Value> = st.console_logs.iter().rev().take(40).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+        let net: Vec<Value> = st.network_errors.iter().rev().take(30).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+        json!({
+            "type": "status",
+            "running": running,
+            "headed": st.headed,
+            "manual_auth": st.manual_auth,
+            "pre_auth_url": st.pre_auth_url,
+            "url": st.url,
+            "title": st.title,
+            "viewport": { "width": VIEWPORT_W, "height": VIEWPORT_H },
+            "frame": st.latest_frame,
+            "console": console,
+            "network_errors": net,
+            "error_count": err_count,
+        })
+    }
+
+    pub async fn ensure_started(&self, headed: Option<bool>) -> Result<(), String> {
+        let _guard = self.start_lock.lock().await;
+        let cur_headed = self.state.lock().unwrap().headed;
+        if let Some(h) = headed {
+            if self.is_running() && h != cur_headed {
+                let prev_url = self.state.lock().unwrap().url.clone();
+                self.stop_unlocked().await;
+                self.state.lock().unwrap().headed = h;
+                self.start_unlocked().await?;
+                if !prev_url.is_empty() && prev_url != "about:blank" {
+                    let _ = self.navigate(&prev_url).await;
+                }
+                return Ok(());
+            }
+            if !self.is_running() {
+                self.state.lock().unwrap().headed = h;
+            }
+        }
+        if self.is_running() {
+            return Ok(());
+        }
+        self.start_unlocked().await
+    }
+
+    async fn start_unlocked(&self) -> Result<(), String> {
+        let chrome_bin = find_chrome_binary().ok_or_else(|| {
+            "No Chrome or Chromium binary found. Install Google Chrome or set ONEAI_CHROME_BIN.".to_string()
+        })?;
+        let _ = fs::create_dir_all(&self.profile_dir);
+        let _ = fs::create_dir_all(&self.logs_dir);
+        let port = pick_free_port()?;
+        let headed = self.state.lock().unwrap().headed;
+
+        let mut args: Vec<String> = vec![
+            format!("--remote-debugging-port={port}"),
+            format!("--user-data-dir={}", self.profile_dir.display()),
+            format!("--window-size={VIEWPORT_W},{VIEWPORT_H}"),
+            "--no-first-run".into(),
+            "--no-default-browser-check".into(),
+            "--disable-background-networking".into(),
+            "--disable-component-update".into(),
+            "--simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT".into(),
+            "--no-service-autorun".into(),
+            "--disable-default-apps".into(),
+            "--disable-extensions".into(),
+            "--metrics-recording-only".into(),
+            "--disable-client-side-phishing-detection".into(),
+            "--disable-features=MediaRouter,OptimizationHints,Translate".into(),
+            "--disable-sync".into(),
+            "--disable-popup-blocking".into(),
+            "--mute-audio".into(),
+            "about:blank".into(),
+        ];
+        if !headed {
+            args.insert(0, "--headless=new".into());
+        }
+
+        let mut cmd = Command::new(&chrome_bin);
+        cmd.args(&args)
+            .env("GOOGLE_UPDATE_DISABLE", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+        }
+        let child = cmd.spawn().map_err(|e| format!("Failed to spawn Chrome: {e}"))?;
+        *self.child.lock().unwrap() = Some(child);
+
+        let http = crate::transport::build_standard_local_client(2);
+        let mut ws_url = String::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            {
+                let mut cg = self.child.lock().unwrap();
+                if let Some(ref mut ch) = *cg {
+                    if let Ok(Some(_)) = ch.try_wait() {
+                        return Err("Chrome exited unexpectedly during startup.".into());
+                    }
+                }
+            }
+            if let Ok(resp) = http.get(format!("http://127.0.0.1:{port}/json/list")).send().await {
+                if let Ok(targets) = resp.json::<Vec<Value>>().await {
+                    for t in targets {
+                        if t.get("type").and_then(|v| v.as_str()) == Some("page") {
+                            if let Some(u) = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
+                                ws_url = u.to_string();
+                                break;
+                            }
+                        }
+                    }
+                    if !ws_url.is_empty() {
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+
+        if ws_url.is_empty() {
+            self.stop_unlocked().await;
+            return Err("Timed out waiting for Chrome DevTools Protocol endpoint.".into());
+        }
+
+        let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+            .await
+            .map_err(|e| format!("CDP WebSocket connect failed: {e}"))?;
+        let (mut sink, mut stream) = ws_stream.split();
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        *self.cmd_tx.lock().await = Some(tx.clone());
+        self.alive.store(true, Ordering::Relaxed);
+
+        let alive_w = self.alive.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                if sink.send(Message::Text(msg)).await.is_err() {
+                    break;
+                }
+            }
+            alive_w.store(false, Ordering::Relaxed);
+        });
+
+        let pending_r = self.pending.clone();
+        let state_r = self.state.clone();
+        let ws_tx_r = self.ws_tx.clone();
+        let alive_r = self.alive.clone();
+        let ack_tx = tx.clone();
+
+        tokio::spawn(async move {
+            while let Some(Ok(msg)) = stream.next().await {
+                let Message::Text(text) = msg else { continue };
+                let Ok(data) = serde_json::from_str::<Value>(&text) else { continue };
+                if let Some(id) = data.get("id").and_then(|v| v.as_u64()) {
+                    if let Some(waiter) = pending_r.lock().unwrap().remove(&id) {
+                        if let Some(err) = data.get("error") {
+                            let _ = waiter.send(Err(err.to_string()));
+                        } else {
+                            let _ = waiter.send(Ok(data.get("result").cloned().unwrap_or_else(|| json!({}))));
+                        }
+                    }
+                    continue;
+                }
+                let method = data.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let params = data.get("params").cloned().unwrap_or_else(|| json!({}));
+                match method {
+                    "Page.screencastFrame" => {
+                        let sid = params.get("sessionId").and_then(|v| v.as_i64());
+                        let b64 = params.get("data").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        if !b64.is_empty() {
+                            let (u, t) = {
+                                let mut st = state_r.lock().unwrap();
+                                st.latest_frame = b64.clone();
+                                (st.url.clone(), st.title.clone())
+                            };
+                            let _ = ws_tx_r.send(json!({ "type": "frame", "data": b64, "url": u, "title": t }));
+                        }
+                        if let Some(s) = sid {
+                            let ack = json!({
+                                "id": 900_000_000 + (s.unsigned_abs() % 100_000),
+                                "method": "Page.screencastFrameAck",
+                                "params": { "sessionId": s },
+                            });
+                            let _ = ack_tx.send(ack.to_string());
+                        }
+                    }
+                    "Page.frameNavigated" => {
+                        let frame = params.get("frame").cloned().unwrap_or_else(|| json!({}));
+                        if frame.get("parentId").is_none() {
+                            if let Some(u) = frame.get("url").and_then(|v| v.as_str()) {
+                                let title = {
+                                    let mut st = state_r.lock().unwrap();
+                                    st.url = u.to_string();
+                                    st.title.clone()
+                                };
+                                let _ = ws_tx_r.send(json!({ "type": "meta", "url": u, "title": title }));
+                            }
+                        }
+                    }
+                    "Page.navigatedWithinDocument" => {
+                        if let Some(u) = params.get("url").and_then(|v| v.as_str()) {
+                            let title = {
+                                let mut st = state_r.lock().unwrap();
+                                st.url = u.to_string();
+                                st.title.clone()
+                            };
+                            let _ = ws_tx_r.send(json!({ "type": "meta", "url": u, "title": title }));
+                        }
+                    }
+                    "Runtime.consoleAPICalled" => {
+                        let ctype = params.get("type").and_then(|v| v.as_str()).unwrap_or("log");
+                        let parts: Vec<String> = params
+                            .get("args")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|a| {
+                                        a.get("value")
+                                            .map(|v| v.to_string().trim_matches('"').to_string())
+                                            .or_else(|| a.get("description").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let txt: String = parts.join(" ").trim().chars().take(500).collect();
+                        if !txt.is_empty() {
+                            let entry = json!({
+                                "level": ctype,
+                                "text": txt,
+                                "ts": Utc::now().format("%H:%M:%S").to_string(),
+                            });
+                            {
+                                let mut st = state_r.lock().unwrap();
+                                if st.console_logs.len() >= 80 {
+                                    st.console_logs.pop_front();
+                                }
+                                st.console_logs.push_back(entry.clone());
+                            }
+                            let _ = ws_tx_r.send(json!({ "type": "console", "entry": entry }));
+                        }
+                    }
+                    "Runtime.exceptionThrown" => {
+                        let det = params.get("exceptionDetails").cloned().unwrap_or_else(|| json!({}));
+                        let txt: String = det
+                            .get("exception")
+                            .and_then(|e| e.get("description"))
+                            .and_then(|v| v.as_str())
+                            .or_else(|| det.get("text").and_then(|v| v.as_str()))
+                            .unwrap_or("Uncaught exception")
+                            .chars()
+                            .take(500)
+                            .collect();
+                        let entry = json!({
+                            "level": "error",
+                            "text": txt,
+                            "ts": Utc::now().format("%H:%M:%S").to_string(),
+                        });
+                        {
+                            let mut st = state_r.lock().unwrap();
+                            if st.console_logs.len() >= 80 {
+                                st.console_logs.pop_front();
+                            }
+                            st.console_logs.push_back(entry.clone());
+                        }
+                        let _ = ws_tx_r.send(json!({ "type": "console", "entry": entry }));
+                    }
+                    "Network.loadingFailed" => {
+                        let err_text = params.get("errorText").and_then(|v| v.as_str()).unwrap_or("Network failed");
+                        if err_text != "net::ERR_ABORTED" {
+                            let entry = json!({
+                                "kind": "failed",
+                                "error": err_text,
+                                "type": params.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+                                "ts": Utc::now().format("%H:%M:%S").to_string(),
+                            });
+                            {
+                                let mut st = state_r.lock().unwrap();
+                                if st.network_errors.len() >= 50 {
+                                    st.network_errors.pop_front();
+                                }
+                                st.network_errors.push_back(entry.clone());
+                            }
+                            let _ = ws_tx_r.send(json!({ "type": "network_error", "entry": entry }));
+                        }
+                    }
+                    "Network.responseReceived" => {
+                        let resp = params.get("response").cloned().unwrap_or_else(|| json!({}));
+                        let status = resp.get("status").and_then(|v| v.as_i64()).unwrap_or(0);
+                        if status >= 400 {
+                            let u: String = resp.get("url").and_then(|v| v.as_str()).unwrap_or("").chars().take(200).collect();
+                            let entry = json!({
+                                "kind": "http",
+                                "status": status,
+                                "url": u,
+                                "ts": Utc::now().format("%H:%M:%S").to_string(),
+                            });
+                            {
+                                let mut st = state_r.lock().unwrap();
+                                if st.network_errors.len() >= 50 {
+                                    st.network_errors.pop_front();
+                                }
+                                st.network_errors.push_back(entry.clone());
+                            }
+                            let _ = ws_tx_r.send(json!({ "type": "network_error", "entry": entry }));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            alive_r.store(false, Ordering::Relaxed);
+            for (_, waiter) in pending_r.lock().unwrap().drain() {
+                let _ = waiter.send(Err("Browser CDP connection closed".into()));
+            }
+        });
+
+        self.send_cdp("Page.enable", None, 10).await?;
+        self.send_cdp("Runtime.enable", None, 10).await?;
+        self.send_cdp("Network.enable", None, 10).await?;
+        self.send_cdp("DOM.enable", None, 10).await?;
+        self.send_cdp(
+            "Emulation.setDeviceMetricsOverride",
+            Some(json!({ "width": VIEWPORT_W, "height": VIEWPORT_H, "deviceScaleFactor": 1, "mobile": false })),
+            10,
+        )
+        .await?;
+        self.send_cdp(
+            "Page.startScreencast",
+            Some(json!({ "format": "jpeg", "quality": 76, "maxWidth": VIEWPORT_W, "maxHeight": VIEWPORT_H, "everyNthFrame": 1 })),
+            10,
+        )
+        .await?;
+
+        let _ = self.ws_tx.send(self.status_payload());
+        let _ = self.sse_tx.send(json!({
+            "type": "browser_updated",
+            "thread_id": self.thread_id,
+            "url": self.state.lock().unwrap().url,
+        }));
+        Ok(())
+    }
+
+    async fn send_cdp(&self, method: &str, params: Option<Value>, timeout_secs: u64) -> Result<Value, String> {
+        let tx = self
+            .cmd_tx
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "Browser CDP socket is not connected.".to_string())?;
+        let cid = self.cmd_id.fetch_add(1, Ordering::Relaxed);
+        let (res_tx, res_rx) = oneshot::channel();
+        self.pending.lock().unwrap().insert(cid, res_tx);
+        let mut msg = json!({ "id": cid, "method": method });
+        if let Some(p) = params {
+            msg["params"] = p;
+        }
+        tx.send(msg.to_string()).map_err(|_| "CDP send channel closed".to_string())?;
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), res_rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("CDP command cancelled".into()),
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&cid);
+                Err(format!("CDP command `{method}` timed out"))
+            }
+        }
+    }
+
+    async fn refresh_meta(&self) {
+        if let Ok(res) = self
+            .send_cdp(
+                "Runtime.evaluate",
+                Some(json!({ "expression": "({url: location.href, title: document.title})", "returnByValue": true })),
+                5,
+            )
+            .await
+        {
+            if let Some(val) = res.get("result").and_then(|r| r.get("value")) {
+                let mut st = self.state.lock().unwrap();
+                if let Some(u) = val.get("url").and_then(|v| v.as_str()) {
+                    if !u.is_empty() {
+                        st.url = u.to_string();
+                        if u != "about:blank" && !is_auth_host_url(u) {
+                            st.pre_auth_url = u.to_string();
+                        }
+                    }
+                }
+                if let Some(t) = val.get("title").and_then(|v| v.as_str()) {
+                    st.title = t.to_string();
+                }
+            }
+        }
+    }
+
+    async fn capture_frame_fallback(&self) {
+        if let Ok(shot) = self
+            .send_cdp("Page.captureScreenshot", Some(json!({ "format": "jpeg", "quality": 78 })), 10)
+            .await
+        {
+            if let Some(b64) = shot.get("data").and_then(|v| v.as_str()) {
+                if !b64.is_empty() {
+                    let (u, t) = {
+                        let mut st = self.state.lock().unwrap();
+                        st.latest_frame = b64.to_string();
+                        (st.url.clone(), st.title.clone())
+                    };
+                    let _ = self.ws_tx.send(json!({ "type": "frame", "data": b64, "url": u, "title": t }));
+                }
+            }
+        }
+    }
+
+    async fn snapshot(&self) -> Result<Value, String> {
+        let res = self
+            .send_cdp("Runtime.evaluate", Some(json!({ "expression": SNAPSHOT_JS, "returnByValue": true })), 10)
+            .await?;
+        let val = res.get("result").and_then(|r| r.get("value")).cloned().unwrap_or_else(|| json!({}));
+        if val.is_object() {
+            let mut st = self.state.lock().unwrap();
+            if let Some(u) = val.get("url").and_then(|v| v.as_str()) {
+                st.url = u.to_string();
+            }
+            if let Some(t) = val.get("title").and_then(|v| v.as_str()) {
+                st.title = t.to_string();
+            }
+            return Ok(val);
+        }
+        let st = self.state.lock().unwrap();
+        Ok(json!({ "url": st.url, "title": st.title, "headings": [], "refs": [], "text_excerpt": "" }))
+    }
+
+    async fn navigate(&self, raw_url: &str) -> Result<Value, String> {
+        let target = validate_navigation_url(raw_url, self.blocked_daemon_port)?;
+        {
+            let mut st = self.state.lock().unwrap();
+            if target != "about:blank" && !is_auth_host_url(&target) {
+                st.pre_auth_url = target.clone();
+            }
+            st.console_logs.clear();
+            st.network_errors.clear();
+        }
+        let nav = self.send_cdp("Page.navigate", Some(json!({ "url": target })), 25).await?;
+        if let Some(err) = nav.get("errorText").and_then(|v| v.as_str()) {
+            return Err(format!("Navigation failed: {err}"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < deadline {
+            if let Ok(res) = self
+                .send_cdp("Runtime.evaluate", Some(json!({ "expression": "document.readyState", "returnByValue": true })), 3)
+                .await
+            {
+                let rs = res.get("result").and_then(|r| r.get("value")).and_then(|v| v.as_str()).unwrap_or("");
+                if rs == "interactive" || rs == "complete" {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        self.refresh_meta().await;
+        self.capture_frame_fallback().await;
+        self.snapshot().await
+    }
+
+    async fn resolve_target_center(&self, target: &str) -> Result<(f64, f64), String> {
+        let t = target.trim();
+        let selector = if t.starts_with('e') && t.len() > 1 && t[1..].chars().all(|c| c.is_ascii_digit()) {
+            format!("[data-oneai-ref=\"{t}\"]")
+        } else {
+            t.to_string()
+        };
+        let sel_json = serde_json::to_string(&selector).unwrap_or_else(|_| "\"\"".into());
+        let js = format!(
+            "(() => {{ const el = document.querySelector({sel_json}); if (!el) return null; el.scrollIntoView({{block: 'center', inline: 'center'}}); const r = el.getBoundingClientRect(); return {{x: r.left + r.width / 2, y: r.top + r.height / 2}}; }})()"
+        );
+        let res = self
+            .send_cdp("Runtime.evaluate", Some(json!({ "expression": js, "returnByValue": true })), 8)
+            .await?;
+        let val = res.get("result").and_then(|r| r.get("value"));
+        if let Some(obj) = val.and_then(|v| v.as_object()) {
+            let x = obj.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let y = obj.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            return Ok((x, y));
+        }
+        Err(format!("Element not found: {target} (run `oneai-browser snapshot` first)"))
+    }
+
+    async fn click_xy(&self, x: f64, y: f64, button: &str) -> Result<(), String> {
+        self.send_cdp("Input.dispatchMouseEvent", Some(json!({ "type": "mouseMoved", "x": x, "y": y })), 5).await?;
+        self.send_cdp("Input.dispatchMouseEvent", Some(json!({ "type": "mousePressed", "x": x, "y": y, "button": button, "clickCount": 1 })), 5).await?;
+        self.send_cdp("Input.dispatchMouseEvent", Some(json!({ "type": "mouseReleased", "x": x, "y": y, "button": button, "clickCount": 1 })), 5).await?;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        self.refresh_meta().await;
+        self.capture_frame_fallback().await;
+        Ok(())
+    }
+
+    async fn press_key(&self, key: &str) -> Result<(), String> {
+        let mut down = key_params(key);
+        let has_txt = down.contains_key("text");
+        down.insert("type".into(), Value::String("rawKeyDown".into()));
+        self.send_cdp("Input.dispatchKeyEvent", Some(Value::Object(down)), 5).await?;
+        if has_txt {
+            let mut ch = key_params(key);
+            ch.insert("type".into(), Value::String("char".into()));
+            self.send_cdp("Input.dispatchKeyEvent", Some(Value::Object(ch)), 5).await?;
+        }
+        let mut up = key_params(key);
+        up.insert("type".into(), Value::String("keyUp".into()));
+        self.send_cdp("Input.dispatchKeyEvent", Some(Value::Object(up)), 5).await?;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        self.capture_frame_fallback().await;
+        Ok(())
+    }
+
+    async fn screenshot(&self, filename: &str) -> Result<String, String> {
+        let _ = fs::create_dir_all(&self.logs_dir);
+        let mut fname = if filename.trim().is_empty() {
+            format!("browser-{}.png", Utc::now().timestamp_millis())
+        } else {
+            Path::new(filename)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("browser.png")
+                .to_string()
+        };
+        if !fname.to_lowercase().ends_with(".png") {
+            fname.push_str(".png");
+        }
+        let out_path = self.logs_dir.join(fname);
+        let res = self.send_cdp("Page.captureScreenshot", Some(json!({ "format": "png" })), 15).await?;
+        let b64 = res.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| e.to_string())?;
+        fs::write(&out_path, raw).map_err(|e| e.to_string())?;
+        Ok(out_path.to_string_lossy().to_string())
+    }
+
+    pub async fn execute(&self, action: &str, params: &Value) -> Result<Value, String> {
+        let act = action.trim().to_lowercase();
+        if act == "status" {
+            return Ok(self.status_payload());
+        }
+        if act == "close" {
+            self.stop().await;
+            self.state.lock().unwrap().manual_auth = false;
+            return Ok(json!({ "ok": true, "running": false }));
+        }
+        if act == "manual_auth" {
+            return self.launch_manual_auth(params.get("url").and_then(|v| v.as_str())).await;
+        }
+        if act == "resume_auth" {
+            return self.resume_from_manual_auth(params.get("url").and_then(|v| v.as_str())).await;
+        }
+        if act == "set_mode" {
+            let headed = params.get("headed").and_then(|v| v.as_bool()).unwrap_or(false);
+            if self.state.lock().unwrap().manual_auth {
+                let profile = self.profile_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || stop_external_chrome_for_profile(&profile)).await;
+                self.state.lock().unwrap().manual_auth = false;
+            }
+            self.ensure_started(Some(headed)).await?;
+            return Ok(self.status_payload());
+        }
+
+        if self.state.lock().unwrap().manual_auth {
+            let profile = self.profile_dir.clone();
+            let _ = tokio::task::spawn_blocking(move || stop_external_chrome_for_profile(&profile)).await;
+            self.state.lock().unwrap().manual_auth = false;
+        }
+        self.ensure_started(None).await?;
+
+        match act.as_str() {
+            "open" => {
+                let url = params.get("url").and_then(|v| v.as_str()).unwrap_or("about:blank");
+                let mut snap = self.navigate(url).await?;
+                let shot = self.screenshot("browser-latest.png").await?;
+                let (errs, nets, cur_url) = {
+                    let st = self.state.lock().unwrap();
+                    let errs: Vec<Value> = st
+                        .console_logs
+                        .iter()
+                        .filter(|c| matches!(c.get("level").and_then(|v| v.as_str()), Some("error" | "assert")))
+                        .rev()
+                        .take(10)
+                        .cloned()
+                        .collect();
+                    let nets: Vec<Value> = st.network_errors.iter().rev().take(10).cloned().collect();
+                    (errs, nets, st.url.clone())
+                };
+                let _ = self.sse_tx.send(json!({ "type": "browser_updated", "thread_id": self.thread_id, "url": cur_url }));
+                if let Some(obj) = snap.as_object_mut() {
+                    obj.insert("screenshot_path".into(), Value::String(shot));
+                    obj.insert("console_errors".into(), Value::Array(errs));
+                    obj.insert("network_errors".into(), Value::Array(nets));
+                }
+                Ok(snap)
+            }
+            "snapshot" => self.snapshot().await,
+            "click" => {
+                if let (Some(x), Some(y)) = (
+                    params.get("x").and_then(|v| v.as_f64()),
+                    params.get("y").and_then(|v| v.as_f64()),
+                ) {
+                    let btn = params.get("button").and_then(|v| v.as_str()).unwrap_or("left");
+                    self.click_xy(x, y, btn).await?;
+                    let st = self.state.lock().unwrap();
+                    return Ok(json!({ "ok": true, "url": st.url, "title": st.title }));
+                }
+                let target = params.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                let (x, y) = self.resolve_target_center(target).await?;
+                self.click_xy(x, y, "left").await?;
+                self.snapshot().await
+            }
+            "fill" => {
+                let target = params.get("target").and_then(|v| v.as_str()).unwrap_or("");
+                let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let submit = params.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+                let (x, y) = self.resolve_target_center(target).await?;
+                self.click_xy(x, y, "left").await?;
+                let sel = if target.starts_with('e') && target.len() > 1 && target[1..].chars().all(|c| c.is_ascii_digit()) {
+                    format!("[data-oneai-ref=\"{target}\"]")
+                } else {
+                    target.to_string()
+                };
+                let sel_json = serde_json::to_string(&sel).unwrap_or_else(|_| "\"\"".into());
+                let clear_js = format!(
+                    "(() => {{ const el = document.querySelector({sel_json}); if (!el) return false; el.focus(); if ('value' in el) {{ el.value = ''; el.dispatchEvent(new Event('input', {{bubbles:true}})); }} else if (el.isContentEditable) {{ el.textContent = ''; }} return true; }})()"
+                );
+                let _ = self.send_cdp("Runtime.evaluate", Some(json!({ "expression": clear_js, "returnByValue": true })), 5).await;
+                if !text.is_empty() {
+                    self.send_cdp("Input.insertText", Some(json!({ "text": text })), 5).await?;
+                }
+                if submit {
+                    self.press_key("Enter").await?;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                self.refresh_meta().await;
+                self.capture_frame_fallback().await;
+                self.snapshot().await
+            }
+            "type" => {
+                let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                self.send_cdp("Input.insertText", Some(json!({ "text": text })), 5).await?;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                self.capture_frame_fallback().await;
+                Ok(json!({ "ok": true }))
+            }
+            "key" | "press" => {
+                let key = params.get("key").and_then(|v| v.as_str()).unwrap_or("Enter");
+                self.press_key(key).await?;
+                let u = self.state.lock().unwrap().url.clone();
+                Ok(json!({ "ok": true, "url": u }))
+            }
+            "scroll" => {
+                let dx = params.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let dy = params.get("dy").and_then(|v| v.as_f64()).unwrap_or(500.0);
+                let x = params.get("x").and_then(|v| v.as_f64()).unwrap_or(VIEWPORT_W as f64 / 2.0);
+                let y = params.get("y").and_then(|v| v.as_f64()).unwrap_or(VIEWPORT_H as f64 / 2.0);
+                self.send_cdp("Input.dispatchMouseEvent", Some(json!({ "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy })), 5).await?;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                self.capture_frame_fallback().await;
+                Ok(json!({ "ok": true }))
+            }
+            "back" | "forward" | "reload" => {
+                if act == "reload" {
+                    let _ = self.send_cdp("Page.reload", None, 15).await;
+                } else {
+                    let expr = if act == "back" { "history.back()" } else { "history.forward()" };
+                    let _ = self.send_cdp("Runtime.evaluate", Some(json!({ "expression": expr })), 5).await;
+                }
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                self.refresh_meta().await;
+                self.capture_frame_fallback().await;
+                let st = self.state.lock().unwrap();
+                Ok(json!({ "ok": true, "url": st.url, "title": st.title }))
+            }
+            "eval" => {
+                let expr = params.get("expression").and_then(|v| v.as_str()).unwrap_or("");
+                let res = self
+                    .send_cdp("Runtime.evaluate", Some(json!({ "expression": expr, "awaitPromise": true, "returnByValue": true })), 20)
+                    .await?;
+                if let Some(exc) = res.get("exceptionDetails") {
+                    return Err(exc.to_string());
+                }
+                Ok(json!({ "value": res.get("result").and_then(|r| r.get("value")).cloned().unwrap_or(Value::Null) }))
+            }
+            "screenshot" => {
+                let fname = params.get("filename").and_then(|v| v.as_str()).unwrap_or("");
+                let p = self.screenshot(fname).await?;
+                let st = self.state.lock().unwrap();
+                Ok(json!({ "screenshot_path": p, "url": st.url, "title": st.title }))
+            }
+            "console" => {
+                let st = self.state.lock().unwrap();
+                Ok(json!({
+                    "url": st.url,
+                    "console": st.console_logs.iter().cloned().collect::<Vec<_>>(),
+                    "network_errors": st.network_errors.iter().cloned().collect::<Vec<_>>(),
+                }))
+            }
+            _ => Err(format!("Unknown browser action: {action}")),
+        }
+    }
+
+    async fn launch_manual_auth(&self, requested_url: Option<&str>) -> Result<Value, String> {
+        let _g = self.start_lock.lock().await;
+        let chrome_bin = find_chrome_binary().ok_or_else(|| {
+            "No Chrome or Chromium binary found. Install Google Chrome or set ONEAI_CHROME_BIN.".to_string()
+        })?;
+        let _ = fs::create_dir_all(&self.profile_dir);
+        self.stop_unlocked().await;
+
+        let target_url = {
+            let st = self.state.lock().unwrap();
+            let req = requested_url.unwrap_or("").trim();
+            if !req.is_empty() && !req.to_lowercase().contains("/signin/rejected") {
+                validate_navigation_url(req, self.blocked_daemon_port)?
+            } else if !st.pre_auth_url.is_empty() && st.pre_auth_url != "about:blank" {
+                st.pre_auth_url.clone()
+            } else if !st.url.is_empty() && st.url != "about:blank" && !st.url.to_lowercase().contains("/signin/rejected") {
+                st.url.clone()
+            } else {
+                "https://accounts.google.com".to_string()
+            }
+        };
+
+        // Release any lingering external Chrome on this isolated profile before launching fresh
+        let prof_for_stop = self.profile_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || stop_external_chrome_for_profile(&prof_for_stop)).await;
+
+        let profile_arg = chrome_profile_flag(&self.profile_dir);
+
+        // Launch genuine stock Chrome via macOS LaunchServices (`open -na`) with ZERO CDP/headless flags.
+        // Because there is no remote debugging or automation, Google/Okta/Entra/Passkeys trust it natively,
+        // and macOS attributes the process to Google Chrome rather than One AI Harness.app.
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(app_bundle) = find_macos_app_bundle(&chrome_bin) {
+                Command::new("open")
+                    .args([
+                        "-na",
+                        &app_bundle.to_string_lossy(),
+                        "--args",
+                        &profile_arg,
+                        "--no-first-run",
+                        "--no-default-browser-check",
+                        "--disable-component-update",
+                        &target_url,
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("Failed to launch real Chrome for sign-in: {e}"))?;
+            } else {
+                Command::new(&chrome_bin)
+                    .args([&profile_arg, "--no-first-run", "--no-default-browser-check", "--disable-component-update", &target_url])
+                    .env("GOOGLE_UPDATE_DISABLE", "1")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("Failed to launch Chrome for sign-in: {e}"))?;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Command::new(&chrome_bin)
+                .args([&profile_arg, "--no-first-run", "--no-default-browser-check", "--disable-component-update", &target_url])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Failed to launch Chrome for sign-in: {e}"))?;
+        }
+
+        {
+            let mut st = self.state.lock().unwrap();
+            st.manual_auth = true;
+            st.latest_frame.clear();
+            if !is_auth_host_url(&target_url) {
+                st.pre_auth_url = target_url.clone();
+            }
+        }
+        let payload = self.status_payload();
+        let _ = self.ws_tx.send(payload.clone());
+        Ok(payload)
+    }
+
+    async fn resume_from_manual_auth(&self, requested_url: Option<&str>) -> Result<Value, String> {
+        let prof = self.profile_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || stop_external_chrome_for_profile(&prof)).await;
+        let target_url = {
+            let mut st = self.state.lock().unwrap();
+            st.manual_auth = false;
+            let req = requested_url.unwrap_or("").trim();
+            if !req.is_empty() && !req.to_lowercase().contains("/signin/rejected") {
+                validate_navigation_url(req, self.blocked_daemon_port)?
+            } else if !st.pre_auth_url.is_empty() && st.pre_auth_url != "about:blank" {
+                st.pre_auth_url.clone()
+            } else if !st.url.is_empty() && st.url != "about:blank" && !st.url.to_lowercase().contains("/signin/rejected") {
+                st.url.clone()
+            } else {
+                "https://oneai.company".to_string()
+            }
+        };
+        self.ensure_started(Some(false)).await?;
+        let _ = self.navigate(&target_url).await;
+        let payload = self.status_payload();
+        let _ = self.ws_tx.send(payload.clone());
+        Ok(payload)
+    }
+
+    async fn stop_unlocked(&self) {
+        self.alive.store(false, Ordering::Relaxed);
+        *self.cmd_tx.lock().await = None;
+        let child_opt = self.child.lock().unwrap().take();
+        if let Some(mut ch) = child_opt {
+            #[cfg(unix)]
+            unsafe {
+                let pid = ch.id() as libc::pid_t;
+                libc::killpg(pid, libc::SIGTERM);
+                std::thread::sleep(Duration::from_millis(120));
+                libc::killpg(pid, libc::SIGKILL);
+            }
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+    }
+
+    pub async fn stop(&self) {
+        let _g = self.start_lock.lock().await;
+        self.stop_unlocked().await;
+        let _ = self.ws_tx.send(self.status_payload());
+    }
+
+    pub fn kill_sync(&self) {
+        self.alive.store(false, Ordering::Relaxed);
+        if let Some(mut ch) = self.child.lock().unwrap().take() {
+            #[cfg(unix)]
+            unsafe {
+                libc::killpg(ch.id() as libc::pid_t, libc::SIGKILL);
+            }
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+    }
+}
+
+pub struct BrowserManager {
+    sessions: Mutex<HashMap<String, Arc<BrowserSession>>>,
+    sse_tx: broadcast::Sender<Value>,
+    blocked_daemon_port: Option<u16>,
+}
+
+impl BrowserManager {
+    pub fn new(sse_tx: broadcast::Sender<Value>, blocked_daemon_port: Option<u16>) -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            sse_tx,
+            blocked_daemon_port,
+        }
+    }
+
+    pub fn get(&self, thread_id: &str) -> Option<Arc<BrowserSession>> {
+        self.sessions.lock().unwrap().get(thread_id).cloned()
+    }
+
+    pub fn get_or_create(&self, thread_id: &str, session_dir: PathBuf) -> Arc<BrowserSession> {
+        let mut map = self.sessions.lock().unwrap();
+        if let Some(existing) = map.get(thread_id) {
+            return existing.clone();
+        }
+        // Store both the shared profile (`~/.oneai-desk/browser_profile`) and any concurrent
+        // per-thread fallback profiles (`~/.oneai-desk/browser_profiles/<tid>`) inside
+        // Seatbelt-denied directories so sandboxed agent bash can never read browser cookies.
+        let data_root = session_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf());
+        let shared_profile = data_root
+            .as_ref()
+            .map(|root| root.join("browser_profile"))
+            .unwrap_or_else(|| session_dir.join("browser_profile"));
+        let shared_busy = map.values().any(|s| {
+            s.profile_dir == shared_profile
+                && (s.is_running() || s.state.lock().unwrap().manual_auth)
+        });
+        let profile_dir = if shared_busy {
+            data_root
+                .map(|root| root.join("browser_profiles").join(thread_id))
+                .unwrap_or_else(|| session_dir.join("browser_profile"))
+        } else {
+            shared_profile
+        };
+        let sess = Arc::new(BrowserSession::new(
+            thread_id.to_string(),
+            session_dir,
+            profile_dir,
+            self.blocked_daemon_port,
+            self.sse_tx.clone(),
+        ));
+        map.insert(thread_id.to_string(), sess.clone());
+        sess
+    }
+
+    pub fn close_sync(&self, thread_id: &str) {
+        if let Some(s) = self.sessions.lock().unwrap().remove(thread_id) {
+            s.kill_sync();
+        }
+    }
+
+    pub fn close_all_sync(&self) {
+        let list: Vec<Arc<BrowserSession>> = self.sessions.lock().unwrap().drain().map(|(_, v)| v).collect();
+        for s in list {
+            s.kill_sync();
+        }
+    }
+}
+
+/// Zero-Python compiled `oneai-browser` CLI mode invoked via `oneai-harness --browser-cli <cmd> ...`.
+pub fn run_browser_cli(args: &[String]) -> i32 {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        println!(
+            "Usage: oneai-browser <command> [args]\n\
+             \x20 open <url>                   Navigate & return refs + errors + screenshot\n\
+             \x20 snapshot                     List numbered interactive elements [e1..e45]\n\
+             \x20 click <ref|selector>         Click element (e.g. e3 or '#submit')\n\
+             \x20 fill <ref|selector> <text> [--submit]\n\
+             \x20 press <key>                  Press key (Enter, Escape, Tab, ArrowDown...)\n\
+             \x20 scroll <down|up> [px]        Scroll page vertically (default 600px)\n\
+             \x20 eval <js>                    Evaluate JavaScript expression\n\
+             \x20 console                      Show console logs & failed network requests\n\
+             \x20 screenshot [name.png]        Save PNG into $SESSION_LOGS for view_image\n\
+             \x20 back | forward | reload | close"
+        );
+        return 0;
+    }
+
+    let base = std::env::var("ONEAI_DAEMON_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:4110".into())
+        .trim_end_matches('/')
+        .to_string();
+    let tid = std::env::var("ONEAI_THREAD_ID").unwrap_or_default().trim().to_string();
+    let btok = std::env::var("ONEAI_BROWSER_TOKEN").unwrap_or_default().trim().to_string();
+    if tid.is_empty() {
+        eprintln!("Error: ONEAI_THREAD_ID is not set in this shell.");
+        return 2;
+    }
+
+    let cmd = args[0].to_lowercase();
+    let (action, params): (&str, Value) = match cmd.as_str() {
+        "open" if args.len() >= 2 => ("open", json!({ "url": args[1] })),
+        "snapshot" => ("snapshot", json!({})),
+        "click" if args.len() >= 2 => ("click", json!({ "target": args[1] })),
+        "fill" if args.len() >= 3 => {
+            let submit = args[3..].iter().any(|a| a == "--submit");
+            let text = args[2..].iter().filter(|a| *a != "--submit").cloned().collect::<Vec<_>>().join(" ");
+            ("fill", json!({ "target": args[1], "text": text, "submit": submit }))
+        }
+        "press" if args.len() >= 2 => ("press", json!({ "key": args[1] })),
+        "scroll" => {
+            let dir = args.get(1).map(|s| s.to_lowercase()).unwrap_or_else(|| "down".into());
+            let px: i64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(600);
+            let dy = if dir == "up" { -px.abs() } else { px.abs() };
+            ("scroll", json!({ "dx": 0, "dy": dy }))
+        }
+        "eval" if args.len() >= 2 => ("eval", json!({ "expression": args[1..].join(" ") })),
+        "console" => ("console", json!({})),
+        "screenshot" => ("screenshot", json!({ "filename": args.get(1).cloned().unwrap_or_default() })),
+        "back" | "forward" | "reload" | "close" | "status" => (cmd.as_str(), json!({})),
+        _ => {
+            eprintln!("Unknown or incomplete command: {}", args.join(" "));
+            return 2;
+        }
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let url = format!("{base}/api/threads/{tid}/browser/action");
+    let res = rt.block_on(async {
+        let client = crate::transport::build_standard_local_client(60);
+        let mut req = client.post(&url).json(&json!({ "action": action, "params": params }));
+        if !btok.is_empty() {
+            req = req.header("x-oneai-browser-token", btok);
+        }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        let txt = resp.text().await.unwrap_or_default();
+        if status >= 400 {
+            return Err(format!("Browser error (HTTP {status}): {txt}"));
+        }
+        serde_json::from_str::<Value>(&txt).map_err(|e| e.to_string())
+    });
+
+    match res {
+        Ok(val) => {
+            if matches!(action, "open" | "snapshot" | "click" | "fill") {
+                print_snapshot(&val);
+            } else if action == "eval" {
+                let v = val.get("value").cloned().unwrap_or(Value::Null);
+                if v.is_object() || v.is_array() {
+                    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+                } else {
+                    println!("{}", v.as_str().map(|s| s.to_string()).unwrap_or_else(|| v.to_string()));
+                }
+            } else if action == "screenshot" {
+                println!("Screenshot saved: {}", val.get("screenshot_path").and_then(|v| v.as_str()).unwrap_or(""));
+            } else {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+fn print_snapshot(res: &Value) {
+    println!("URL: {}", res.get("url").and_then(|v| v.as_str()).unwrap_or(""));
+    if let Some(t) = res.get("title").and_then(|v| v.as_str()) {
+        if !t.is_empty() {
+            println!("Title: {t}");
+        }
+    }
+    if let Some(hs) = res.get("headings").and_then(|v| v.as_array()) {
+        let joined: Vec<&str> = hs.iter().filter_map(|x| x.as_str()).collect();
+        if !joined.is_empty() {
+            println!("Headings: {}", joined.join(" | "));
+        }
+    }
+    if let Some(refs) = res.get("refs").and_then(|v| v.as_array()) {
+        if !refs.is_empty() {
+            println!("\nInteractive elements:");
+            for r in refs {
+                if let Some(s) = r.as_str() {
+                    println!("  {s}");
+                }
+            }
+        }
+    }
+    if let Some(ex) = res.get("text_excerpt").and_then(|v| v.as_str()) {
+        if !ex.is_empty() {
+            let short: String = ex.chars().take(800).collect();
+            println!("\nVisible text excerpt:\n{short}");
+        }
+    }
+    if let Some(errs) = res.get("console_errors").and_then(|v| v.as_array()) {
+        if !errs.is_empty() {
+            println!("\nConsole errors ({}):", errs.len());
+            for e in errs {
+                println!(
+                    "  [{}] {}",
+                    e.get("level").and_then(|v| v.as_str()).unwrap_or("error"),
+                    e.get("text").and_then(|v| v.as_str()).unwrap_or("")
+                );
+            }
+        }
+    }
+    if let Some(sp) = res.get("screenshot_path").and_then(|v| v.as_str()) {
+        if !sp.is_empty() {
+            println!("\nScreenshot saved: {sp} (call view_image on this path to inspect visually)");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_navigation_url_blocks_sandbox_escapes_and_allows_dev_servers() {
+        // Dangerous schemes blocked (prevents reading ~/.ssh, ~/.aws, etc. via unsandboxed Chrome)
+        assert!(validate_navigation_url("file:///Users/alice/.ssh/id_rsa", Some(4110)).is_err());
+        assert!(validate_navigation_url("FILE:///etc/passwd", Some(4110)).is_err());
+        assert!(validate_navigation_url("chrome://settings", Some(4110)).is_err());
+        assert!(validate_navigation_url("javascript:alert(1)", Some(4110)).is_err());
+        assert!(validate_navigation_url("data:text/html,<script>alert(1)</script>", Some(4110)).is_err());
+        assert!(validate_navigation_url("view-source:file:///etc/hosts", Some(4110)).is_err());
+
+        // Cloud metadata & link-local blocked
+        assert!(validate_navigation_url("http://169.254.169.254/latest/meta-data/", Some(4110)).is_err());
+        assert!(validate_navigation_url("http://metadata.google.internal/computeMetadata/v1/", Some(4110)).is_err());
+
+        // Harness's own internal IPC daemon port blocked
+        assert!(validate_navigation_url("http://127.0.0.1:4110/api/settings", Some(4110)).is_err());
+        assert!(validate_navigation_url("http://localhost:4110/api/threads", Some(4110)).is_err());
+
+        // Normal web & local dev server URLs allowed
+        assert_eq!(
+            validate_navigation_url("http://localhost:3000/dashboard", Some(4110)).unwrap(),
+            "http://localhost:3000/dashboard"
+        );
+        assert_eq!(
+            validate_navigation_url("localhost:5173", Some(4110)).unwrap(),
+            "http://localhost:5173/"
+        );
+        assert_eq!(
+            validate_navigation_url("example.com", Some(4110)).unwrap(),
+            "https://example.com/"
+        );
+        assert_eq!(validate_navigation_url("about:blank", Some(4110)).unwrap(), "about:blank");
+    }
+}

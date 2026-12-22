@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ofch"
+version = "0.2.0"
+description = "OFCH: One Fucking Cheap Harness - thin CLI for One AI Company's lean server-side agent harness"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+authors = [
+    { name = "One AI Company", email = "hello@oneai.company" },
+]
+keywords = ["ai", "agent", "harness", "cli", "llm", "tokenomics", "oneai"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://ofch.dev"
+Repository = "https://github.com/oneAI-company/ofch"
+Benchmarks = "https://oneai.company/benchmark"
+
+[project.scripts]
+ofch = "ofch.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

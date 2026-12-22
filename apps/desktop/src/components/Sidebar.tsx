@@ -1,0 +1,806 @@
+import { useEffect, useRef, useState } from "react";
+import { Archive, ArchiveRestore, ChevronDown, ChevronRight, Cloud, Copy, ExternalLink, FolderPlus, FolderSymlink, Lock, Pencil, Pin, PinOff, Plus, Search, Trash2, X } from "lucide-react";
+import { api, openExternalUrl } from "../lib/api";
+import { computeSavings, fmtUsdShort, formatSavingsTooltip, type SavingsConfig } from "../lib/savings";
+import type { AutopilotAgent, CloudStatus, Project, SiblingSuggestion, Thread } from "../lib/types";
+
+interface SidebarProps {
+  projects: Project[];
+  threads: Thread[];
+  activeThreadId: string | null;
+  cloudStatus: CloudStatus | null;
+  cloudAgents: AutopilotAgent[];
+  activeAgentSlug: string | null;
+  search: string;
+  todaySpend: number;
+  dailyCap: number;
+  savingsConfig: SavingsConfig;
+  onSearchChange: (v: string) => void;
+  onAddProject: () => void;
+  onDeleteProject: (project: Project, threadCount: number) => void;
+  onAddReadonlyFolder: (projectId: string, path?: string) => Promise<void>;
+  onRemoveReadonlyFolder: (projectId: string, path: string) => Promise<void>;
+  onNewThread: (projectId: string) => void;
+  onSelectThread: (threadId: string) => void;
+  onRenameThread: (threadId: string, title: string) => Promise<void>;
+  onTogglePinThread: (threadId: string, pinned: boolean) => Promise<void>;
+  onToggleArchiveThread: (threadId: string, archived: boolean) => Promise<void>;
+  onDeleteThread: (threadId: string) => void;
+  onCopyText: (text: string, label: string) => void;
+  onOpenCloudLogin: () => void;
+  onPromoteProject: (project: Project | null) => void;
+  onSelectCloudAgent: (slug: string) => void;
+}
+
+interface ContextMenuState {
+  thread: Thread;
+  x: number;
+  y: number;
+}
+
+interface ProjectMenuState {
+  project: Project;
+  threadCount: number;
+  x: number;
+  y: number;
+}
+
+const DEFAULT_VISIBLE_THREADS = 3;
+
+export function Sidebar({
+  projects,
+  threads,
+  activeThreadId,
+  cloudStatus,
+  cloudAgents,
+  activeAgentSlug,
+  search,
+  todaySpend,
+  dailyCap,
+  savingsConfig,
+  onSearchChange,
+  onAddProject,
+  onDeleteProject,
+  onAddReadonlyFolder,
+  onRemoveReadonlyFolder,
+  onNewThread,
+  onSelectThread,
+  onRenameThread,
+  onTogglePinThread,
+  onToggleArchiveThread,
+  onDeleteThread,
+  onCopyText,
+  onOpenCloudLogin,
+  onPromoteProject: _onPromoteProject,
+  onSelectCloudAgent,
+}: SidebarProps) {
+  const [menu, setMenu] = useState<ContextMenuState | null>(null);
+  const [projMenu, setProjMenu] = useState<ProjectMenuState | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draftTitle, setDraftTitle] = useState("");
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
+  const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  const [roPanelProjId, setRoPanelProjId] = useState<string | null>(null);
+  const [roSuggestions, setRoSuggestions] = useState<Record<string, SiblingSuggestion[]>>({});
+  const [archivedOpen, setArchivedOpen] = useState(false);
+  const [filterOpen, setFilterOpen] = useState(false);
+
+  async function toggleRoPanel(projId: string) {
+    if (roPanelProjId === projId) {
+      setRoPanelProjId(null);
+      return;
+    }
+    setRoPanelProjId(projId);
+    try {
+      const res = await api.getSiblingSuggestions(projId);
+      setRoSuggestions((prev) => ({ ...prev, [projId]: res.suggestions || [] }));
+    } catch {
+      setRoSuggestions((prev) => ({ ...prev, [projId]: [] }));
+    }
+  }
+
+  async function attachRoFolder(projId: string, path?: string) {
+    await onAddReadonlyFolder(projId, path);
+    try {
+      const res = await api.getSiblingSuggestions(projId);
+      setRoSuggestions((prev) => ({ ...prev, [projId]: res.suggestions || [] }));
+    } catch {
+      /* ignore */
+    }
+  }
+
+  async function detachRoFolder(projId: string, path: string) {
+    await onRemoveReadonlyFolder(projId, path);
+    try {
+      const res = await api.getSiblingSuggestions(projId);
+      setRoSuggestions((prev) => ({ ...prev, [projId]: res.suggestions || [] }));
+    } catch {
+      /* ignore */
+    }
+  }
+  const menuRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!menu && !projMenu) return;
+    const onDown = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenu(null);
+        setProjMenu(null);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMenu(null);
+        setProjMenu(null);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [menu, projMenu]);
+
+  useEffect(() => {
+    if (filterOpen) {
+      requestAnimationFrame(() => searchInputRef.current?.focus());
+    }
+  }, [filterOpen]);
+
+  function startRename(t: Thread) {
+    setMenu(null);
+    setEditingId(t.id);
+    setDraftTitle(t.title);
+  }
+
+  async function commitRename(threadId: string) {
+    const clean = draftTitle.trim();
+    setEditingId(null);
+    if (!clean) return;
+    await onRenameThread(threadId, clean);
+  }
+
+  const q = search.trim().toLowerCase();
+  const isFilterVisible = filterOpen || q.length > 0;
+  const archivedThreads = threads.filter((t) => {
+    if (!t.archived) return false;
+    if (!q) return true;
+    return (
+      t.title.toLowerCase().includes(q) ||
+      (t.branch || "").toLowerCase().includes(q) ||
+      (t.project_name || "").toLowerCase().includes(q)
+    );
+  });
+  const activeArchivedSelected = archivedThreads.some((t) => t.id === activeThreadId);
+  const showArchivedList = archivedOpen || (!!q && archivedThreads.length > 0) || activeArchivedSelected;
+  const activeDailySpend = cloudStatus?.signed_in
+    ? Number(cloudStatus.org?.spend?.org_daily_usd ?? todaySpend)
+    : todaySpend;
+  const activeDailyCap = cloudStatus?.signed_in
+    ? Number(cloudStatus.org?.budget?.max_daily_usd ?? dailyCap)
+    : dailyCap;
+  const spendPct = activeDailyCap > 0 ? Math.min(100, Math.round((activeDailySpend / activeDailyCap) * 100)) : 0;
+
+  const compactSaved = (() => {
+    if (!savingsConfig.enabled || activeDailySpend <= 0) return "";
+    const sav = computeSavings(activeDailySpend, savingsConfig);
+    const val =
+      savingsConfig.baseline === "claude_code"
+        ? sav.vsClaudeCode.savedUsd
+        : sav.vsAntigravity.savedUsd;
+    return val > 0 ? `−${fmtUsdShort(val)}` : "";
+  })();
+
+  return (
+    <aside
+      className="sidebar"
+      onContextMenu={(e) => {
+        if ((e.target as HTMLElement).tagName !== "INPUT") e.preventDefault();
+      }}
+    >
+      {/* Quiet 1-row top bar */}
+      <div className="sidebar-top">
+        <div className="sidebar-top-row">
+          <button
+            type="button"
+            className="sb-new-btn"
+            onClick={() => (projects[0] ? onNewThread(projects[0].id) : onAddProject())}
+            title={projects.length ? "New thread (⌘⇧O)" : "Add project folder"}
+          >
+            <Plus size={15} />
+            <span>{projects.length ? "New thread" : "Add folder"}</span>
+          </button>
+
+          {projects.length > 0 && (
+            <button
+              type="button"
+              className={`sb-filter-toggle ${isFilterVisible ? "is-open" : ""}`}
+              onClick={() => {
+                if (isFilterVisible) {
+                  onSearchChange("");
+                  setFilterOpen(false);
+                } else {
+                  setFilterOpen(true);
+                }
+              }}
+              title={isFilterVisible ? "Close filter" : "Filter threads"}
+            >
+              {isFilterVisible ? <X size={13} /> : <Search size={13} />}
+              <span>{isFilterVisible ? "Clear" : "Filter"}</span>
+            </button>
+          )}
+        </div>
+
+        {isFilterVisible && (
+          <div className="search-box">
+            <Search size={14} style={{ color: "var(--ink-soft)", flexShrink: 0 }} />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={search}
+              onChange={(e) => onSearchChange(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  onSearchChange("");
+                  setFilterOpen(false);
+                }
+              }}
+              placeholder="Filter threads…"
+            />
+          </div>
+        )}
+      </div>
+
+      <div className="sidebar-scroll">
+        {projects.length === 0 ? (
+          <div style={{ padding: "12px 10px", display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ fontSize: 13.5, color: "var(--ink-muted)", lineHeight: 1.5 }}>
+              Add any local folder or Git repository to start running tasks with One Fucking Cheap Harness.
+            </div>
+            <button type="button" className="ghost-btn" onClick={onAddProject}>
+              <FolderPlus size={15} />
+              <span>Choose folder</span>
+            </button>
+          </div>
+        ) : (
+          <>
+            {projects.map((proj) => {
+              const projThreads = threads
+                .filter((t) => {
+                  if (t.project_id !== proj.id || t.archived) return false;
+                  if (!q) return true;
+                  return (
+                    t.title.toLowerCase().includes(q) ||
+                    (t.branch || "").toLowerCase().includes(q) ||
+                    proj.name.toLowerCase().includes(q)
+                  );
+                })
+                .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
+
+              const isCollapsed = !q && !!collapsedProjects[proj.id];
+              const pinnedCount = projThreads.filter((t) => t.pinned).length;
+              const defaultCap = Math.max(DEFAULT_VISIBLE_THREADS, pinnedCount);
+              const activeIdx = projThreads.findIndex((t) => t.id === activeThreadId);
+              const showAll =
+                !!q ||
+                !!expandedProjects[proj.id] ||
+                (activeIdx >= defaultCap);
+              const visibleThreads = showAll
+                ? projThreads
+                : projThreads.slice(0, defaultCap);
+              const hiddenCount = projThreads.length - visibleThreads.length;
+
+              const roFolders = proj.readonly_folders || [];
+              const roOpen = roPanelProjId === proj.id;
+              const behind = proj.behind || 0;
+              const suggestions = (roSuggestions[proj.id] || []).slice(0, 8);
+
+              return (
+                <div key={proj.id} className="sb-proj-group">
+                  <div
+                    className="proj-head"
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setMenu(null);
+                      setProjMenu({ project: proj, threadCount: projThreads.length, x: e.clientX, y: e.clientY });
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="proj-fold-btn"
+                      onClick={() =>
+                        setCollapsedProjects((prev) => ({ ...prev, [proj.id]: !prev[proj.id] }))
+                      }
+                      title={`${proj.path}${behind > 0 ? `\n${behind} commits behind ${proj.remote_ref || "origin/main"}` : ""} (click to ${isCollapsed ? "expand" : "collapse"})`}
+                    >
+                      {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                      <span className="proj-name">{proj.name}</span>
+                      {behind > 0 && (
+                        <span
+                          className="proj-behind-pill"
+                          title={`Local HEAD is ${behind} commits behind ${proj.remote_ref || "origin/main"}${proj.remote_date ? ` (${proj.remote_date})` : ""}. Agent is warned on Turn 1.`}
+                        >
+                          ↓{behind}
+                        </span>
+                      )}
+                    </button>
+                    <div className="proj-head-actions">
+                      <button
+                        type="button"
+                        className={`proj-ro-btn ${roOpen || roFolders.length > 0 ? "is-active" : ""}`}
+                        title={
+                          roFolders.length > 0
+                            ? `${roFolders.length} read-only sibling folder${roFolders.length === 1 ? "" : "s"} attached (kernel-enforced)`
+                            : "Attach read-only sibling folders"
+                        }
+                        onClick={() => toggleRoPanel(proj.id)}
+                      >
+                        <FolderSymlink size={13} />
+                        {roFolders.length > 0 && <span className="proj-ro-count">{roFolders.length}</span>}
+                      </button>
+                      <button
+                        type="button"
+                        className="proj-add-thread"
+                        title={`New thread in ${proj.name}`}
+                        onClick={() => onNewThread(proj.id)}
+                      >
+                        <Plus size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className="proj-del-btn"
+                        title={`Remove ${proj.name} from sidebar (local files are never deleted)`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteProject(proj, projThreads.length);
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {roOpen && (
+                    <div className="sb-ro-panel">
+                      <div className="sb-ro-header">
+                        <Lock size={11} />
+                        <span>Read-only context folders</span>
+                      </div>
+                      {roFolders.length > 0 && (
+                        <div className="sb-ro-attached">
+                          {roFolders.map((p) => {
+                            const base = p.split("/").filter(Boolean).pop() || p;
+                            return (
+                              <div key={p} className="sb-ro-chip is-attached" title={`${p} (read-only)`}>
+                                <span className="sb-ro-chip-name">{base}</span>
+                                <button
+                                  type="button"
+                                  className="sb-ro-chip-x"
+                                  title={`Remove ${base}`}
+                                  onClick={() => detachRoFolder(proj.id, p)}
+                                >
+                                  <X size={11} />
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {suggestions.length > 0 && (
+                        <div className="sb-ro-suggestions">
+                          <span className="sb-ro-sub">Siblings</span>
+                          <div className="sb-ro-chips">
+                            {suggestions.map((s) => (
+                              <button
+                                key={s.path}
+                                type="button"
+                                className="sb-ro-chip"
+                                title={`Attach ${s.path} as read-only`}
+                                onClick={() => attachRoFolder(proj.id, s.path)}
+                              >
+                                <Plus size={10} />
+                                <span>{s.name}</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        className="sb-ro-browse"
+                        onClick={() => attachRoFolder(proj.id)}
+                      >
+                        <FolderPlus size={12} />
+                        <span>Browse folder…</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {!isCollapsed && (
+                    <div className="thread-list">
+                      {projThreads.length === 0 ? (
+                        <div className="sb-empty-proj">
+                          {q ? "No matching threads" : "No threads yet"}
+                        </div>
+                      ) : (
+                        <>
+                          {visibleThreads.map((t) => {
+                            const dotCls =
+                              t.status === "running"
+                                ? "is-running"
+                                : t.status === "waiting"
+                                  ? "is-waiting"
+                                  : t.status.startsWith("error")
+                                    ? "is-error"
+                                    : "is-quiet";
+                            const nextTimer = (t.timers || [])[0];
+                            const remMins = nextTimer
+                              ? Math.max(0, Math.ceil((nextTimer.wake_at_ms - Date.now()) / 60000))
+                              : 0;
+                            const isEditing = editingId === t.id;
+                            const costVal = t.cost_usd || 0;
+                            const rowTip = `${t.title}\n${t.branch || "local"} · $${costVal.toFixed(3)}`;
+
+                            return (
+                              <div
+                                key={t.id}
+                                className={`thread-row ${t.id === activeThreadId ? "is-active" : ""}`}
+                                title={rowTip}
+                                onClick={() => !isEditing && onSelectThread(t.id)}
+                                onContextMenu={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setProjMenu(null);
+                                  setMenu({ thread: t, x: e.clientX, y: e.clientY });
+                                }}
+                                role="button"
+                                tabIndex={0}
+                                onKeyDown={(e) => {
+                                  if (!isEditing && e.key === "Enter") onSelectThread(t.id);
+                                }}
+                              >
+                                <span className={`status-dot ${dotCls}`} />
+                                {isEditing ? (
+                                  <input
+                                    className="thread-rename-input"
+                                    value={draftTitle}
+                                    autoFocus
+                                    onFocus={(e) => e.currentTarget.select()}
+                                    onChange={(e) => setDraftTitle(e.target.value)}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onBlur={() => commitRename(t.id)}
+                                    onKeyDown={(e) => {
+                                      e.stopPropagation();
+                                      if (e.key === "Enter") commitRename(t.id);
+                                      if (e.key === "Escape") setEditingId(null);
+                                    }}
+                                  />
+                                ) : (
+                                  <span
+                                    className="thread-title"
+                                    onDoubleClick={(e) => {
+                                      e.stopPropagation();
+                                      startRename(t);
+                                    }}
+                                  >
+                                    {t.title}
+                                  </span>
+                                )}
+                                {!isEditing && t.pinned && (
+                                  <Pin size={11} className="thread-pin-icon" aria-label="Pinned" />
+                                )}
+                                {!isEditing && t.status === "waiting" && nextTimer ? (
+                                  <span className="thread-trailing is-timer">
+                                    {remMins <= 1 ? "<1m" : `${remMins}m`}
+                                  </span>
+                                ) : !isEditing && costVal > 0 ? (
+                                  <span className="thread-trailing is-hover">
+                                    ${costVal < 0.01 ? costVal.toFixed(3) : costVal.toFixed(2)}
+                                  </span>
+                                ) : null}
+                              </div>
+                            );
+                          })}
+
+                          {hiddenCount > 0 && (
+                            <button
+                              type="button"
+                              className="sb-more-btn"
+                              onClick={() =>
+                                setExpandedProjects((prev) => ({ ...prev, [proj.id]: true }))
+                              }
+                            >
+                              + {hiddenCount} more…
+                            </button>
+                          )}
+
+                          {!q && expandedProjects[proj.id] && projThreads.length > defaultCap && (
+                            <button
+                              type="button"
+                              className="sb-more-btn"
+                              onClick={() =>
+                                setExpandedProjects((prev) => ({ ...prev, [proj.id]: false }))
+                              }
+                            >
+                              Show less
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            <button type="button" className="sb-add-folder-btn" onClick={onAddProject}>
+              <FolderPlus size={14} />
+              <span>Add folder</span>
+            </button>
+
+            {archivedThreads.length > 0 && (
+              <div className="sb-archived-section">
+                <div className="proj-head">
+                  <button
+                    type="button"
+                    className="proj-fold-btn"
+                    onClick={() => setArchivedOpen((v) => !v)}
+                    title={showArchivedList ? "Collapse archived threads" : "Show archived threads"}
+                  >
+                    {showArchivedList ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <Archive size={12} />
+                    <span className="proj-name">Archived</span>
+                    <span className="sb-archived-count">{archivedThreads.length}</span>
+                  </button>
+                </div>
+                {showArchivedList && (
+                  <div className="thread-list">
+                    {archivedThreads.map((t) => (
+                      <div
+                        key={t.id}
+                        className={`thread-row is-archived ${t.id === activeThreadId ? "is-active" : ""}`}
+                        title={`${t.title}\n${t.project_name} · Archived`}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => onSelectThread(t.id)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setProjMenu(null);
+                          setMenu({ thread: t, x: e.clientX, y: e.clientY });
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") onSelectThread(t.id);
+                        }}
+                      >
+                        <Archive size={12} className="thread-arch-icon" />
+                        <span className="thread-title">{t.title}</span>
+                        <span className="thread-trailing is-hover">{t.project_name}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </>
+        )}
+
+        {/* AI CEOs: shown only when the user actually has AI CEOs */}
+        {cloudAgents.length > 0 && (
+          <div className="sb-ceos-section">
+            <div className="proj-head">
+              <span className="proj-fold-btn" style={{ cursor: "default" }}>
+                <Cloud size={13} />
+                <span className="proj-name">AI CEOs</span>
+              </span>
+            </div>
+            <div className="thread-list">
+              {cloudAgents.map((agent) => {
+                const isActive = agent.slug === activeAgentSlug;
+                const dotCls =
+                  agent.last_run?.status === "running"
+                    ? "is-running"
+                    : agent.status === "paused"
+                      ? "is-quiet"
+                      : "is-done";
+                return (
+                  <div
+                    key={agent.slug}
+                    className={`thread-row ${isActive ? "is-active" : ""}`}
+                    title={`${agent.name} · ${agent.repo} (${agent.status})`}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => onSelectCloudAgent(agent.slug)}
+                    onKeyDown={(e) => e.key === "Enter" && onSelectCloudAgent(agent.slug)}
+                  >
+                    <span className={`status-dot ${dotCls}`} />
+                    <span className="thread-title">{agent.name}</span>
+                    <span className="thread-trailing is-hover" style={{ textTransform: "uppercase" }}>
+                      {agent.status}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Quiet 1-line editorial footer */}
+      <div
+        className="sidebar-foot"
+        title={
+          [
+            cloudStatus?.signed_in
+              ? `${cloudStatus.org?.name || "One AI Cloud"} · ${cloudStatus.user?.email || ""}`
+              : "Local · zero telemetry",
+            `Today: $${activeDailySpend.toFixed(2)} / $${activeDailyCap.toFixed(2)}`,
+            savingsConfig.enabled && activeDailySpend > 0
+              ? formatSavingsTooltip(activeDailySpend, savingsConfig)
+              : "",
+          ]
+            .filter(Boolean)
+            .join("\n")
+        }
+      >
+        <div className="foot-row">
+          <span className="foot-spend">
+            ${activeDailySpend.toFixed(2)} / ${activeDailyCap.toFixed(0)}
+            {compactSaved && <span className="foot-saved"> · {compactSaved}</span>}
+          </span>
+          {cloudStatus?.signed_in ? (
+            <button
+              type="button"
+              className="foot-action"
+              onClick={() => openExternalUrl(cloudStatus.admin_url)}
+              title="Open Company Admin & SSO Console"
+            >
+              <span>Admin</span>
+              <ExternalLink size={11} />
+            </button>
+          ) : (
+            <button type="button" className="foot-action" onClick={onOpenCloudLogin}>
+              <span>Sign in</span>
+            </button>
+          )}
+        </div>
+        <div className="cap-track">
+          <div className="cap-fill" style={{ width: `${Math.max(spendPct, activeDailySpend > 0 ? 3 : 0)}%` }} />
+        </div>
+      </div>
+
+      {menu && (
+        <div
+          ref={menuRef}
+          className="ctx-menu"
+          style={{
+            left: Math.min(menu.x, window.innerWidth - 220),
+            top: Math.min(menu.y, window.innerHeight - 210),
+          }}
+          role="menu"
+        >
+          {!menu.thread.archived && (
+            <button
+              type="button"
+              className="ctx-menu-item"
+              onClick={() => {
+                const { id, pinned } = menu.thread;
+                setMenu(null);
+                void onTogglePinThread(id, !pinned);
+              }}
+            >
+              {menu.thread.pinned ? <PinOff size={14} /> : <Pin size={14} />}
+              <span>{menu.thread.pinned ? "Unpin" : "Pin to top"}</span>
+            </button>
+          )}
+          <button type="button" className="ctx-menu-item" onClick={() => startRename(menu.thread)}>
+            <Pencil size={14} />
+            <span>Rename</span>
+          </button>
+          {menu.thread.branch && (
+            <button
+              type="button"
+              className="ctx-menu-item"
+              onClick={() => {
+                onCopyText(menu.thread.branch, "Branch copied");
+                setMenu(null);
+              }}
+            >
+              <Copy size={14} />
+              <span>Copy branch</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="ctx-menu-item"
+            onClick={() => {
+              const { id, archived } = menu.thread;
+              setMenu(null);
+              void onToggleArchiveThread(id, !archived);
+            }}
+          >
+            {menu.thread.archived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
+            <span>{menu.thread.archived ? "Restore from archive" : "Archive"}</span>
+          </button>
+          <div className="ctx-menu-sep" />
+          <button
+            type="button"
+            className="ctx-menu-item is-danger"
+            onClick={() => {
+              const id = menu.thread.id;
+              setMenu(null);
+              onDeleteThread(id);
+            }}
+          >
+            <Trash2 size={14} />
+            <span>Delete permanently</span>
+          </button>
+        </div>
+      )}
+
+      {projMenu && (
+        <div
+          ref={menuRef}
+          className="ctx-menu"
+          style={{
+            left: Math.min(projMenu.x, window.innerWidth - 220),
+            top: Math.min(projMenu.y, window.innerHeight - 180),
+          }}
+          role="menu"
+        >
+          <button
+            type="button"
+            className="ctx-menu-item"
+            onClick={() => {
+              const pid = projMenu.project.id;
+              setProjMenu(null);
+              onNewThread(pid);
+            }}
+          >
+            <Plus size={14} />
+            <span>New thread</span>
+          </button>
+          <button
+            type="button"
+            className="ctx-menu-item"
+            onClick={() => {
+              const pid = projMenu.project.id;
+              setProjMenu(null);
+              void toggleRoPanel(pid);
+            }}
+          >
+            <FolderSymlink size={14} />
+            <span>Attach read-only folders…</span>
+          </button>
+          <button
+            type="button"
+            className="ctx-menu-item"
+            onClick={() => {
+              onCopyText(projMenu.project.path, "Folder path copied");
+              setProjMenu(null);
+            }}
+          >
+            <Copy size={14} />
+            <span>Copy folder path</span>
+          </button>
+          <div className="ctx-menu-sep" />
+          <button
+            type="button"
+            className="ctx-menu-item is-danger"
+            onClick={() => {
+              const { project, threadCount } = projMenu;
+              setProjMenu(null);
+              onDeleteProject(project, threadCount);
+            }}
+          >
+            <Trash2 size={14} />
+            <span>Remove folder</span>
+          </button>
+        </div>
+      )}
+    </aside>
+  );
+}

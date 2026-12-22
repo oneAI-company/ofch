@@ -1,0 +1,1071 @@
+//! Atomic local state store for One AI Harness (`~/.one-ai-company-ofch/`).
+//! Every JSON file is written via temp-file + sync_all + atomic rename.
+
+use crate::models::{DEFAULT_CLOUD_URL, DEFAULT_FALLBACK_MODEL, DEFAULT_RELAY_URL};
+use crate::security::{enforce_private_dir_perms, enforce_private_file_perms, LocalSecretVault};
+use chrono::Utc;
+use rand::RngCore;
+use serde_json::{json, Map, Value};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+
+const SECRET_KEYS: &[&str] = &[
+    "cloud_token",
+    "cloud_signing_key",
+    "anthropic_api_key",
+    "openai_api_key",
+    "gemini_api_key",
+    "bedrock_api_key",
+];
+
+pub fn random_hex(n_bytes: usize) -> String {
+    let mut buf = vec![0u8; n_bytes];
+    rand::thread_rng().fill_bytes(&mut buf);
+    hex::encode(buf)
+}
+
+pub fn utc_now_iso() -> String {
+    Utc::now().to_rfc3339()
+}
+
+pub fn get_real_home_dir() -> PathBuf {
+    #[cfg(unix)]
+    {
+        unsafe {
+            let pw = libc::getpwuid(libc::getuid());
+            if !pw.is_null() && !(*pw).pw_dir.is_null() {
+                if let Ok(s) = std::ffi::CStr::from_ptr((*pw).pw_dir).to_str() {
+                    if !s.is_empty() {
+                        return PathBuf::from(s);
+                    }
+                }
+            }
+        }
+    }
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    if !src.is_dir() {
+        return;
+    }
+    let _ = fs::create_dir_all(dst);
+    let Ok(entries) = fs::read_dir(src) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        if sp.is_dir() {
+            copy_dir_recursive(&sp, &dp);
+        } else if sp.is_file() && !dp.exists() {
+            let _ = fs::copy(&sp, &dp);
+        }
+    }
+}
+
+/// Seamlessly copy state, settings, secrets, and sessions from legacy `~/.oneai-desk`
+/// directories into `~/.one-ai-company-ofch` on first launch (never deletes legacy files
+/// or moves existing git worktrees so active worktree `.git` pointers stay valid).
+pub fn migrate_legacy_data_dir_if_needed(target: &Path, candidates: &[PathBuf]) -> bool {
+    if target.join("state.json").is_file() {
+        return false;
+    }
+    let best_src = candidates
+        .iter()
+        .filter(|c| c.as_path() != target && c.is_dir())
+        .filter(|c| c.join("state.json").is_file() || c.join("settings.json").is_file())
+        .max_by_key(|c| {
+            let state_len = fs::metadata(c.join("state.json")).map(|m| m.len()).unwrap_or(0);
+            let settings_len = fs::metadata(c.join("settings.json")).map(|m| m.len()).unwrap_or(0);
+            let sess_count = fs::read_dir(c.join("sessions"))
+                .map(|rd| rd.count() as u64)
+                .unwrap_or(0);
+            (sess_count, state_len, settings_len)
+        });
+    let Some(src) = best_src else {
+        return false;
+    };
+
+    let _ = fs::create_dir_all(target);
+    enforce_private_dir_perms(target);
+    for fname in ["state.json", "settings.json", ".secrets.json"] {
+        let sp = src.join(fname);
+        let dp = target.join(fname);
+        if sp.is_file() && !dp.exists() {
+            if fs::copy(&sp, &dp).is_ok() {
+                enforce_private_file_perms(&dp);
+            }
+        }
+    }
+    for dname in ["sessions", "cloud_skills", "browser_profile", "browser_profiles"] {
+        let sp = src.join(dname);
+        if sp.is_dir() {
+            let dp = target.join(dname);
+            copy_dir_recursive(&sp, &dp);
+            if dname == "sessions" {
+                enforce_private_dir_perms(&dp);
+            }
+        }
+    }
+    true
+}
+
+pub fn get_data_dir() -> PathBuf {
+    for env_key in ["ONEAI_OFCH_HOME", "ONEAI_DESK_HOME"] {
+        if let Ok(ov) = std::env::var(env_key) {
+            let trimmed = ov.trim();
+            if !trimmed.is_empty() {
+                let p = expand_tilde(trimmed);
+                let _ = fs::create_dir_all(&p);
+                return p;
+            }
+        }
+    }
+    // Always anchor to the OS user's real home directory so launcher/profile HOME overrides
+    // never split sessions across multiple folders.
+    let real_home = get_real_home_dir();
+    let target = real_home.join(".one-ai-company-ofch");
+    let mut legacy_candidates = vec![real_home.join(".oneai-desk")];
+    if let Ok(env_home) = std::env::var("HOME") {
+        let eh = PathBuf::from(env_home.trim());
+        if !eh.as_os_str().is_empty() && eh != real_home {
+            legacy_candidates.push(eh.join(".oneai-desk"));
+        }
+    }
+    migrate_legacy_data_dir_if_needed(&target, &legacy_candidates);
+    let _ = fs::create_dir_all(&target);
+    enforce_private_dir_perms(&target);
+    target
+}
+
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(get_real_home_dir);
+        return home.join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{}.{}.tmp", name, random_hex(4)));
+    {
+        let mut f = fs::File::create(&tmp)?;
+        enforce_private_file_perms(&tmp);
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    enforce_private_file_perms(path);
+    Ok(())
+}
+
+pub fn atomic_write_json(path: &Path, value: &Value) -> std::io::Result<()> {
+    let mut s = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string());
+    s.push('\n');
+    atomic_write_bytes(path, s.as_bytes())
+}
+
+pub fn safe_read_json(path: &Path, default: Value) -> Value {
+    if !path.exists() {
+        return default;
+    }
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(default)
+}
+
+fn detect_gcloud_project() -> String {
+    for var in ["GCP_PROJECT", "GOOGLE_CLOUD_PROJECT"] {
+        if let Ok(v) = std::env::var(var) {
+            if !v.trim().is_empty() {
+                return v.trim().to_string();
+            }
+        }
+    }
+    static CACHED: OnceLock<String> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            if let Ok(out) = Command::new("gcloud")
+                .args(["config", "get-value", "project"])
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !s.is_empty() && s != "(unset)" {
+                        return s;
+                    }
+                }
+            }
+            String::new()
+        })
+        .clone()
+}
+
+pub fn default_settings() -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("vertex_project".into(), Value::String(detect_gcloud_project()));
+    m.insert(
+        "vertex_location".into(),
+        Value::String(
+            std::env::var("VERTEX_LOCATION")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "global".into()),
+        ),
+    );
+    m.insert(
+        "vertex_account".into(),
+        Value::String(std::env::var("GCP_ACCOUNT").unwrap_or_default().trim().to_string()),
+    );
+    m.insert("anthropic_api_key".into(), Value::String(String::new()));
+    m.insert("openai_api_key".into(), Value::String(String::new()));
+    m.insert("gemini_api_key".into(), Value::String(String::new()));
+    m.insert("bedrock_api_key".into(), Value::String(String::new()));
+    m.insert(
+        "bedrock_region".into(),
+        Value::String(
+            std::env::var("AWS_REGION")
+                .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "us-east-1".into()),
+        ),
+    );
+    m.insert("default_model".into(), Value::String(DEFAULT_FALLBACK_MODEL.into()));
+    m.insert("default_effort".into(), Value::String("auto".into()));
+    m.insert("default_max_cost_usd".into(), json!(1.0));
+    m.insert("daily_cost_cap_usd".into(), json!(15.0));
+    m.insert("show_reasoning".into(), json!(false));
+    m.insert("show_tool_turns".into(), json!(false));
+    m.insert("trust_mode".into(), json!(false));
+    m.insert("show_cost_savings".into(), json!(true));
+    m.insert("savings_baseline".into(), Value::String("both".into()));
+    m.insert("theme".into(), Value::String("light".into()));
+    m.insert("telemetry".into(), json!(false));
+    m.insert(
+        "cloud_url".into(),
+        Value::String(
+            std::env::var("ONEAI_CLOUD_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_CLOUD_URL.into()),
+        ),
+    );
+    m.insert("cloud_token".into(), Value::String(String::new()));
+    m.insert("cloud_signing_key".into(), Value::String(String::new()));
+    m.insert("cloud_user_email".into(), Value::String(String::new()));
+    m.insert("cloud_user_name".into(), Value::String(String::new()));
+    m.insert("cloud_user_role".into(), Value::String(String::new()));
+    m.insert("cloud_org_id".into(), Value::String(String::new()));
+    m.insert("cloud_org_name".into(), Value::String(String::new()));
+    m.insert("cloud_use_managed_llm".into(), json!(true));
+    m.insert("remote_enabled".into(), json!(true));
+    m.insert(
+        "remote_relay_url".into(),
+        Value::String(
+            std::env::var("ONEAI_RELAY_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_RELAY_URL.into()),
+        ),
+    );
+    m.insert("remote_host_id".into(), Value::String(String::new()));
+    m
+}
+
+pub struct DeskStore {
+    pub data_dir: PathBuf,
+    pub sessions_dir: PathBuf,
+    settings_path: PathBuf,
+    state_path: PathBuf,
+    vault: LocalSecretVault,
+    lock: Mutex<()>,
+}
+
+impl DeskStore {
+    pub fn new(custom_dir: Option<PathBuf>) -> Self {
+        // Unsigned debug binaries get a new CDHash on every compile, causing macOS Keychain ACL prompts.
+        // Release builds always use macOS Keychain; debug builds skip OS Keychain unless explicitly opted in.
+        let is_default_dir = custom_dir.is_none();
+        let use_os_keychain = is_default_dir
+            && (!cfg!(debug_assertions)
+                || std::env::var("ONEAI_USE_KEYCHAIN").as_deref() == Ok("1"));
+        let data_dir = custom_dir.unwrap_or_else(get_data_dir);
+        let _ = fs::create_dir_all(&data_dir);
+        enforce_private_dir_perms(&data_dir);
+        let data_dir = fs::canonicalize(&data_dir).unwrap_or(data_dir);
+        let sessions_dir = data_dir.join("sessions");
+        let _ = fs::create_dir_all(&sessions_dir);
+        enforce_private_dir_perms(&sessions_dir);
+        let settings_path = data_dir.join("settings.json");
+        let state_path = data_dir.join("state.json");
+
+        let vault_dir = if is_default_dir {
+            Some(data_dir.as_path())
+        } else {
+            None
+        };
+        let store = Self {
+            vault: LocalSecretVault::new(use_os_keychain, vault_dir),
+            data_dir,
+            sessions_dir,
+            settings_path,
+            state_path,
+            lock: Mutex::new(()),
+        };
+        store.ensure_initialized();
+        store
+    }
+
+    fn ensure_initialized(&self) {
+        let _g = self.lock.lock().unwrap();
+        if !self.settings_path.exists() {
+            let mut clean = default_settings();
+            for sk in SECRET_KEYS {
+                clean.remove(*sk);
+            }
+            let _ = atomic_write_json(&self.settings_path, &Value::Object(clean));
+        } else {
+            // Migrate any legacy plaintext tokens/API keys from settings.json into macOS Keychain & scrub disk!
+            if let Value::Object(mut saved) = safe_read_json(&self.settings_path, Value::Object(Map::new())) {
+                let mut scrubbed = false;
+                for sk in SECRET_KEYS {
+                    if let Some(val) = saved.remove(*sk) {
+                        if let Some(s) = val.as_str() {
+                            if !s.trim().is_empty() && !s.starts_with("••••") {
+                                self.vault.set(sk, s.trim());
+                            }
+                        }
+                        scrubbed = true;
+                    }
+                }
+                if scrubbed {
+                    let _ = atomic_write_json(&self.settings_path, &Value::Object(saved));
+                } else {
+                    enforce_private_file_perms(&self.settings_path);
+                }
+            }
+        }
+        if !self.state_path.exists() {
+            let _ = atomic_write_json(&self.state_path, &json!({ "projects": [], "threads": [] }));
+        } else {
+            enforce_private_file_perms(&self.state_path);
+            let mut st = self.read_state_unlocked();
+            let mut changed = false;
+            if let Some(threads) = st.get_mut("threads").and_then(|v| v.as_array_mut()) {
+                for t in threads.iter_mut() {
+                    if t.get("status").and_then(|v| v.as_str()) == Some("running") {
+                        t["status"] = Value::String("interrupted".into());
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                let _ = atomic_write_json(&self.state_path, &st);
+            }
+        }
+    }
+
+    fn read_state_unlocked(&self) -> Value {
+        let mut data = safe_read_json(&self.state_path, json!({ "projects": [], "threads": [], "timers": [] }));
+        if !data.is_object() {
+            data = json!({ "projects": [], "threads": [], "timers": [] });
+        }
+        let obj = data.as_object_mut().unwrap();
+        if !obj.contains_key("projects") {
+            obj.insert("projects".into(), json!([]));
+        }
+        if !obj.contains_key("threads") {
+            obj.insert("threads".into(), json!([]));
+        }
+        if !obj.contains_key("timers") {
+            obj.insert("timers".into(), json!([]));
+        }
+        data
+    }
+
+    /// Reads non-secret settings from settings.json without touching OS Keychain.
+    pub fn get_non_secret_settings(&self) -> Map<String, Value> {
+        let _g = self.lock.lock().unwrap();
+        let mut merged = default_settings();
+        if let Value::Object(saved) = safe_read_json(&self.settings_path, Value::Object(Map::new())) {
+            for (k, v) in saved {
+                if !SECRET_KEYS.contains(&k.as_str()) {
+                    merged.insert(k, v);
+                }
+            }
+        }
+        if merged
+            .get("vertex_project")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+        {
+            merged.insert("vertex_project".into(), Value::String(detect_gcloud_project()));
+        }
+        merged
+    }
+
+    pub fn get_settings(&self, mask_keys: bool) -> Map<String, Value> {
+        let _g = self.lock.lock().unwrap();
+        let mut merged = default_settings();
+        if let Value::Object(saved) = safe_read_json(&self.settings_path, Value::Object(Map::new())) {
+            for (k, v) in saved {
+                if !SECRET_KEYS.contains(&k.as_str()) {
+                    merged.insert(k, v);
+                }
+            }
+        }
+        // Hydrate secrets strictly from macOS Keychain (never plaintext settings.json)
+        for sk in SECRET_KEYS {
+            let val = self.vault.get(sk).unwrap_or_default();
+            merged.insert((*sk).into(), Value::String(val));
+        }
+        if merged
+            .get("vertex_project")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+        {
+            merged.insert("vertex_project".into(), Value::String(detect_gcloud_project()));
+        }
+        if mask_keys {
+            let signed_in = !merged
+                .get("cloud_token")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .is_empty();
+            for k in SECRET_KEYS {
+                let val = merged
+                    .get(*k)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let env_has = if !k.starts_with("cloud_") {
+                    std::env::var(k.to_uppercase())
+                        .ok()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                merged.insert(format!("{k}_set"), json!(!val.is_empty() || env_has));
+                let masked = if val.len() > 6 {
+                    format!("••••••••{}", &val[val.len() - 4..])
+                } else if !val.is_empty() {
+                    "••••".into()
+                } else {
+                    String::new()
+                };
+                merged.insert((*k).into(), Value::String(masked));
+            }
+            merged.insert("cloud_signed_in".into(), json!(signed_in));
+            merged.insert("keychain_protected".into(), json!(cfg!(target_os = "macos")));
+        }
+        merged
+    }
+
+    pub fn update_settings(&self, patch: &Map<String, Value>) -> Map<String, Value> {
+        let _g = self.lock.lock().unwrap();
+        let mut cur = default_settings();
+        if let Value::Object(saved) = safe_read_json(&self.settings_path, Value::Object(Map::new())) {
+            for (k, v) in saved {
+                if !SECRET_KEYS.contains(&k.as_str()) {
+                    cur.insert(k, v);
+                }
+            }
+        }
+        for sk in SECRET_KEYS {
+            cur.remove(*sk);
+        }
+        for (k, v) in patch {
+            if k.ends_with("_set") || k == "cloud_signed_in" || k == "keychain_protected" {
+                continue;
+            }
+            if SECRET_KEYS.contains(&k.as_str()) {
+                if let Some(s) = v.as_str() {
+                    if !s.starts_with("••••") {
+                        self.vault.set(k, s);
+                    }
+                }
+                continue;
+            }
+            cur.insert(k.clone(), v.clone());
+        }
+        let _ = atomic_write_json(&self.settings_path, &Value::Object(cur));
+        drop(_g);
+        self.get_settings(true)
+    }
+
+    pub fn list_projects(&self) -> Vec<Value> {
+        let _g = self.lock.lock().unwrap();
+        self.read_state_unlocked()
+            .get("projects")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn add_project(&self, path_str: &str, name: Option<&str>) -> Result<Value, String> {
+        let expanded = expand_tilde(path_str);
+        let resolved = fs::canonicalize(&expanded)
+            .map_err(|_| format!("Directory does not exist: {}", expanded.display()))?;
+        if !resolved.is_dir() {
+            return Err(format!("Directory does not exist: {}", resolved.display()));
+        }
+        let resolved_str = resolved.to_string_lossy().to_string();
+        let settings = self.get_settings(false);
+        let _g = self.lock.lock().unwrap();
+        let mut st = self.read_state_unlocked();
+        if let Some(existing) = st["projects"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|p| p["path"].as_str() == Some(&resolved_str)))
+        {
+            return Ok(existing.clone());
+        }
+        let fallback_name = resolved
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace");
+        let clean_name = name
+            .map(|n| n.trim())
+            .filter(|n| !n.is_empty())
+            .unwrap_or(fallback_name);
+        let proj = json!({
+            "id": format!("proj-{}", random_hex(4)),
+            "name": clean_name,
+            "path": resolved_str,
+            "readonly_folders": [],
+            "created_at": utc_now_iso(),
+            "last_model": settings.get("default_model").and_then(|v| v.as_str()).unwrap_or(DEFAULT_FALLBACK_MODEL),
+            "last_effort": settings.get("default_effort").and_then(|v| v.as_str()).unwrap_or("auto"),
+            "last_workspace_mode": "worktree",
+        });
+        st["projects"].as_array_mut().unwrap().push(proj.clone());
+        let _ = atomic_write_json(&self.state_path, &st);
+        Ok(proj)
+    }
+
+    pub fn get_project(&self, project_id: &str) -> Option<Value> {
+        let _g = self.lock.lock().unwrap();
+        self.read_state_unlocked()["projects"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|p| p["id"].as_str() == Some(project_id)))
+            .cloned()
+    }
+
+    pub fn get_project_readonly_folders(&self, project_id: &str) -> Vec<PathBuf> {
+        let Some(proj) = self.get_project(project_id) else {
+            return Vec::new();
+        };
+        proj.get("readonly_folders")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str())
+                    .map(expand_tilde)
+                    .filter_map(|p| fs::canonicalize(&p).ok())
+                    .filter(|p| p.is_dir())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn add_project_readonly_folder(&self, project_id: &str, folder_path: &str) -> Result<Value, String> {
+        let expanded = expand_tilde(folder_path.trim());
+        let resolved = fs::canonicalize(&expanded)
+            .map_err(|_| format!("Directory does not exist: {}", expanded.display()))?;
+        if !resolved.is_dir() {
+            return Err(format!("Directory does not exist: {}", resolved.display()));
+        }
+        let resolved_str = resolved.to_string_lossy().to_string();
+
+        let _g = self.lock.lock().unwrap();
+        let mut st = self.read_state_unlocked();
+        let arr = st["projects"]
+            .as_array_mut()
+            .ok_or_else(|| "Project store unavailable".to_string())?;
+        let Some(proj) = arr.iter_mut().find(|p| p["id"].as_str() == Some(project_id)) else {
+            return Err(format!("Project not found: {project_id}"));
+        };
+        let primary_path = proj
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(|s| fs::canonicalize(s).unwrap_or_else(|_| PathBuf::from(s)))
+            .unwrap_or_default();
+        if primary_path == resolved {
+            return Err("Cannot attach the project's own folder as a read-only sibling folder".to_string());
+        }
+        let mut folders: Vec<String> = proj
+            .get("readonly_folders")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        if !folders.iter().any(|f| f == &resolved_str) {
+            folders.push(resolved_str);
+        }
+        proj["readonly_folders"] = json!(folders);
+        let updated = proj.clone();
+        let _ = atomic_write_json(&self.state_path, &st);
+        Ok(updated)
+    }
+
+    pub fn remove_project_readonly_folder(&self, project_id: &str, folder_path: &str) -> Result<Value, String> {
+        let trimmed = folder_path.trim();
+        let canon_target = fs::canonicalize(expand_tilde(trimmed))
+            .ok()
+            .map(|p| p.to_string_lossy().to_string());
+
+        let _g = self.lock.lock().unwrap();
+        let mut st = self.read_state_unlocked();
+        let arr = st["projects"]
+            .as_array_mut()
+            .ok_or_else(|| "Project store unavailable".to_string())?;
+        let Some(proj) = arr.iter_mut().find(|p| p["id"].as_str() == Some(project_id)) else {
+            return Err(format!("Project not found: {project_id}"));
+        };
+        let mut folders: Vec<String> = proj
+            .get("readonly_folders")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        folders.retain(|f| f != trimmed && canon_target.as_deref() != Some(f.as_str()));
+        proj["readonly_folders"] = json!(folders);
+        let updated = proj.clone();
+        let _ = atomic_write_json(&self.state_path, &st);
+        Ok(updated)
+    }
+
+    pub fn update_project_defaults(
+        &self,
+        project_id: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+        workspace_mode: Option<&str>,
+    ) {
+        let _g = self.lock.lock().unwrap();
+        let mut st = self.read_state_unlocked();
+        if let Some(arr) = st["projects"].as_array_mut() {
+            for p in arr.iter_mut() {
+                if p["id"].as_str() == Some(project_id) {
+                    if let Some(m) = model {
+                        p["last_model"] = Value::String(m.into());
+                    }
+                    if let Some(e) = effort {
+                        p["last_effort"] = Value::String(e.into());
+                    }
+                    if let Some(w) = workspace_mode {
+                        p["last_workspace_mode"] = Value::String(w.into());
+                    }
+                    let _ = atomic_write_json(&self.state_path, &st);
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn delete_project(&self, project_id: &str) -> Vec<String> {
+        let _g = self.lock.lock().unwrap();
+        let mut st = self.read_state_unlocked();
+        if let Some(arr) = st["projects"].as_array_mut() {
+            arr.retain(|p| p["id"].as_str() != Some(project_id));
+        }
+        let mut removed_tids: Vec<String> = Vec::new();
+        if let Some(arr) = st["threads"].as_array_mut() {
+            arr.retain(|t| {
+                let matches = t["project_id"].as_str() == Some(project_id);
+                if matches {
+                    if let Some(tid) = t["id"].as_str() {
+                        removed_tids.push(tid.to_string());
+                    }
+                }
+                !matches
+            });
+        }
+        if !removed_tids.is_empty() {
+            if let Some(arr) = st["timers"].as_array_mut() {
+                arr.retain(|tm| {
+                    tm["thread_id"]
+                        .as_str()
+                        .map(|tid| !removed_tids.iter().any(|r| r == tid))
+                        .unwrap_or(true)
+                });
+            }
+        }
+        let _ = atomic_write_json(&self.state_path, &st);
+        for tid in &removed_tids {
+            let _ = fs::remove_dir_all(self.sessions_dir.join(tid));
+        }
+        removed_tids
+    }
+
+    /// Resolve effective `(readonly_dirs, writable_entries)` for a thread by merging:
+    /// 1. Per-thread `extra_folders` (`access: "rw" | "ro"`), where `rw` folders take precedence
+    ///    over inherited project read-only folders.
+    /// 2. Parent project's `readonly_folders` not overridden as `rw` on this thread.
+    pub fn resolve_thread_folders(&self, thread: &Value) -> (Vec<PathBuf>, Vec<Value>) {
+        let proj_id = thread.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
+        let primary_ws = thread
+            .get("workspace_path")
+            .and_then(|v| v.as_str())
+            .map(|s| fs::canonicalize(expand_tilde(s)).unwrap_or_else(|_| PathBuf::from(s)));
+        let primary_repo = thread
+            .get("repo_path")
+            .and_then(|v| v.as_str())
+            .map(|s| fs::canonicalize(expand_tilde(s)).unwrap_or_else(|_| PathBuf::from(s)));
+
+        let mut rw_entries: Vec<Value> = Vec::new();
+        let mut rw_paths: Vec<PathBuf> = Vec::new();
+        let mut ro_dirs: Vec<PathBuf> = Vec::new();
+
+        if let Some(arr) = thread.get("extra_folders").and_then(|v| v.as_array()) {
+            for item in arr {
+                let raw_path = item.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if raw_path.is_empty() {
+                    continue;
+                }
+                let access = item.get("access").and_then(|v| v.as_str()).unwrap_or("ro");
+                let raw_ws = item
+                    .get("workspace_path")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(raw_path);
+                let canon_src = fs::canonicalize(expand_tilde(raw_path)).ok();
+                let canon_ws = fs::canonicalize(expand_tilde(raw_ws)).ok().or_else(|| canon_src.clone());
+                let Some(eff_dir) = canon_ws.filter(|p| p.is_dir()) else {
+                    continue;
+                };
+                if primary_ws.as_ref() == Some(&eff_dir) || primary_repo.as_ref() == Some(&eff_dir) {
+                    continue;
+                }
+                if access == "rw" {
+                    if let Some(ref cp) = canon_src {
+                        rw_paths.push(cp.clone());
+                    }
+                    rw_paths.push(eff_dir.clone());
+                    let mut normalized = item.clone();
+                    normalized["workspace_path"] = Value::String(eff_dir.to_string_lossy().to_string());
+                    rw_entries.push(normalized);
+                } else {
+                    let ro_dir = canon_src.filter(|p| p.is_dir()).unwrap_or(eff_dir);
+                    if !ro_dirs.contains(&ro_dir) {
+                        ro_dirs.push(ro_dir);
+                    }
+                }
+            }
+        }
+
+        // Remove any ro_dir overridden as rw
+        ro_dirs.retain(|d| !rw_paths.contains(d));
+
+        // Merge inherited project readonly_folders unless overridden as rw on this thread
+        for proj_ro in self.get_project_readonly_folders(proj_id) {
+            if primary_ws.as_ref() == Some(&proj_ro) || primary_repo.as_ref() == Some(&proj_ro) {
+                continue;
+            }
+            if rw_paths.contains(&proj_ro) || ro_dirs.contains(&proj_ro) {
+                continue;
+            }
+            ro_dirs.push(proj_ro);
+        }
+
+        (ro_dirs, rw_entries)
+    }
+
+    pub fn upsert_thread_folder(&self, thread_id: &str, entry: Value) -> Result<Value, String> {
+        let target_raw = entry
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if target_raw.is_empty() {
+            return Err("Folder path is required".to_string());
+        }
+        let target_canon = fs::canonicalize(expand_tilde(&target_raw))
+            .ok()
+            .map(|p| p.to_string_lossy().to_string());
+
+        let _g = self.lock.lock().unwrap();
+        let mut st = self.read_state_unlocked();
+        let arr = st["threads"]
+            .as_array_mut()
+            .ok_or_else(|| "Thread store unavailable".to_string())?;
+        let Some(thr) = arr.iter_mut().find(|t| t["id"].as_str() == Some(thread_id)) else {
+            return Err(format!("Thread not found: {thread_id}"));
+        };
+        let mut folders: Vec<Value> = thr
+            .get("extra_folders")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if let Some(pos) = folders.iter().position(|f| {
+            let fp = f.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            fp == target_raw || target_canon.as_deref() == Some(fp)
+        }) {
+            folders[pos] = entry;
+        } else {
+            folders.push(entry);
+        }
+        thr["extra_folders"] = Value::Array(folders);
+        thr["updated_at"] = Value::String(utc_now_iso());
+        let updated = thr.clone();
+        let _ = atomic_write_json(&self.state_path, &st);
+        Ok(updated)
+    }
+
+    pub fn remove_thread_folder(&self, thread_id: &str, folder_path: &str) -> Result<Value, String> {
+        let trimmed = folder_path.trim();
+        let canon_target = fs::canonicalize(expand_tilde(trimmed))
+            .ok()
+            .map(|p| p.to_string_lossy().to_string());
+
+        let _g = self.lock.lock().unwrap();
+        let mut st = self.read_state_unlocked();
+        let arr = st["threads"]
+            .as_array_mut()
+            .ok_or_else(|| "Thread store unavailable".to_string())?;
+        let Some(thr) = arr.iter_mut().find(|t| t["id"].as_str() == Some(thread_id)) else {
+            return Err(format!("Thread not found: {thread_id}"));
+        };
+        let mut folders: Vec<Value> = thr
+            .get("extra_folders")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        folders.retain(|f| {
+            let fp = f.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let ws = f.get("workspace_path").and_then(|v| v.as_str()).unwrap_or("");
+            fp != trimmed
+                && ws != trimmed
+                && canon_target.as_deref() != Some(fp)
+                && canon_target.as_deref() != Some(ws)
+        });
+        thr["extra_folders"] = Value::Array(folders);
+        thr["updated_at"] = Value::String(utc_now_iso());
+        let updated = thr.clone();
+        let _ = atomic_write_json(&self.state_path, &st);
+        Ok(updated)
+    }
+
+    pub fn list_threads(&self) -> Vec<Value> {
+        let _g = self.lock.lock().unwrap();
+        let mut threads = self.read_state_unlocked()["threads"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        threads.sort_by(|a, b| {
+            let pa = a.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+            let pb = b.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+            pb.cmp(&pa).then_with(|| {
+                let ua = a.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
+                let ub = b.get("updated_at").and_then(|v| v.as_str()).unwrap_or("");
+                ub.cmp(ua)
+            })
+        });
+        threads
+    }
+
+    pub fn get_thread(&self, thread_id: &str) -> Option<Value> {
+        let _g = self.lock.lock().unwrap();
+        self.read_state_unlocked()["threads"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|t| t["id"].as_str() == Some(thread_id)))
+            .cloned()
+    }
+
+    pub fn save_thread(&self, mut thread: Value) -> Value {
+        let _g = self.lock.lock().unwrap();
+        let mut st = self.read_state_unlocked();
+        thread["updated_at"] = Value::String(utc_now_iso());
+        let tid = thread["id"].as_str().unwrap_or("").to_string();
+        let arr = st["threads"].as_array_mut().unwrap();
+        if let Some(pos) = arr.iter().position(|t| t["id"].as_str() == Some(&tid)) {
+            arr[pos] = thread.clone();
+        } else {
+            arr.insert(0, thread.clone());
+        }
+        let _ = atomic_write_json(&self.state_path, &st);
+        thread
+    }
+
+    pub fn delete_thread(&self, thread_id: &str) {
+        let _g = self.lock.lock().unwrap();
+        let mut st = self.read_state_unlocked();
+        if let Some(arr) = st["threads"].as_array_mut() {
+            arr.retain(|t| t["id"].as_str() != Some(thread_id));
+        }
+        if let Some(arr) = st["timers"].as_array_mut() {
+            arr.retain(|t| t["thread_id"].as_str() != Some(thread_id));
+        }
+        let _ = atomic_write_json(&self.state_path, &st);
+        let _ = fs::remove_dir_all(self.sessions_dir.join(thread_id));
+        let _ = fs::remove_file(self.data_dir.join("approvals").join(format!("{thread_id}.json")));
+    }
+
+    pub fn list_timers(&self, thread_id: Option<&str>) -> Vec<crate::timers::ThreadTimer> {
+        let _g = self.lock.lock().unwrap();
+        let st = self.read_state_unlocked();
+        let mut out: Vec<crate::timers::ThreadTimer> = st["timers"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value::<crate::timers::ThreadTimer>(v.clone()).ok())
+                    .filter(|t| thread_id.map(|tid| t.thread_id == tid).unwrap_or(true))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort_by_key(|t| t.wake_at_ms);
+        out
+    }
+
+    pub fn list_armed_timers(&self, thread_id: Option<&str>) -> Vec<crate::timers::ThreadTimer> {
+        self.list_timers(thread_id)
+            .into_iter()
+            .filter(|t| t.status == "armed")
+            .collect()
+    }
+
+    pub fn get_timer(&self, timer_id: &str) -> Option<crate::timers::ThreadTimer> {
+        let _g = self.lock.lock().unwrap();
+        self.read_state_unlocked()["timers"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|v| v["id"].as_str() == Some(timer_id)))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
+
+    pub fn save_timer(&self, timer: &crate::timers::ThreadTimer) -> crate::timers::ThreadTimer {
+        let _g = self.lock.lock().unwrap();
+        let mut st = self.read_state_unlocked();
+        let val = serde_json::to_value(timer).unwrap_or_else(|_| json!({}));
+        let arr = st["timers"].as_array_mut().unwrap();
+        if let Some(pos) = arr.iter().position(|v| v["id"].as_str() == Some(timer.id.as_str())) {
+            arr[pos] = val;
+        } else {
+            arr.push(val);
+        }
+        let mut armed = Vec::new();
+        let mut done = Vec::new();
+        for item in arr.drain(..) {
+            if item.get("status").and_then(|v| v.as_str()) == Some("armed") {
+                armed.push(item);
+            } else {
+                done.push(item);
+            }
+        }
+        if done.len() > 40 {
+            let drop_n = done.len() - 40;
+            done.drain(0..drop_n);
+        }
+        arr.extend(armed);
+        arr.extend(done);
+        let _ = atomic_write_json(&self.state_path, &st);
+        timer.clone()
+    }
+
+    pub fn cancel_timer(&self, thread_id: &str, timer_id: &str) -> usize {
+        let _g = self.lock.lock().unwrap();
+        let mut st = self.read_state_unlocked();
+        let mut count = 0usize;
+        if let Some(arr) = st["timers"].as_array_mut() {
+            for item in arr.iter_mut() {
+                if item.get("thread_id").and_then(|v| v.as_str()) != Some(thread_id) {
+                    continue;
+                }
+                if item.get("status").and_then(|v| v.as_str()) != Some("armed") {
+                    continue;
+                }
+                let matches = timer_id == "all" || item.get("id").and_then(|v| v.as_str()) == Some(timer_id);
+                if matches {
+                    item["status"] = Value::String("cancelled".into());
+                    count += 1;
+                }
+            }
+        }
+        if count > 0 {
+            let _ = atomic_write_json(&self.state_path, &st);
+        }
+        count
+    }
+
+    /// Add actual spend to today's ledger. Kept apart from threads so that touching an old thread
+    /// never counts its lifetime cost, and deleting a thread never frees up budget.
+    pub fn record_spend(&self, usd: f64) {
+        if !(usd > 0.0) {
+            return;
+        }
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let _g = self.lock.lock().unwrap();
+        let mut st = self.read_state_unlocked();
+        let prev = Self::ledger_usd(&st, &today);
+        st["daily_spend"] = json!({ "date": today, "usd": prev + usd });
+        let _ = atomic_write_json(&self.state_path, &st);
+    }
+
+    fn ledger_usd(state: &Value, day: &str) -> f64 {
+        let ledger = &state["daily_spend"];
+        if ledger["date"].as_str() == Some(day) {
+            ledger["usd"].as_f64().unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    pub fn today_spend_usd(&self) -> f64 {
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let _g = self.lock.lock().unwrap();
+        let total = Self::ledger_usd(&self.read_state_unlocked(), &today);
+        (total * 10000.0).round() / 10000.0
+    }
+
+    pub fn session_dir_for(&self, thread_id: &str) -> PathBuf {
+        let d = self.sessions_dir.join(thread_id);
+        let _ = fs::create_dir_all(&d);
+        enforce_private_dir_perms(&d);
+        d
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_daily_spend_counts_only_todays_spend() {
+        let tmp = std::env::temp_dir().join(format!("oneai-spend-{}", random_hex(4)));
+        let store = DeskStore::new(Some(tmp.clone()));
+        // Touching an old, expensive thread is not spending
+        store.save_thread(json!({ "id": "old", "cost_usd": 40.0 }));
+        assert_eq!(store.today_spend_usd(), 0.0);
+        store.record_spend(0.25);
+        store.record_spend(0.5);
+        assert_eq!(store.today_spend_usd(), 0.75);
+        // Deleting threads does not free up budget
+        store.delete_thread("old");
+        assert_eq!(store.today_spend_usd(), 0.75);
+        // Yesterday's ledger does not count
+        let mut st = safe_read_json(&store.state_path, json!({}));
+        st["daily_spend"]["date"] = json!("2020-01-01");
+        atomic_write_json(&store.state_path, &st).unwrap();
+        assert_eq!(store.today_spend_usd(), 0.0);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

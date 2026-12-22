@@ -1,0 +1,127 @@
+name: Publish OFCH Packages
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Registry target to publish"
+        type: choice
+        default: all
+        options:
+          - all
+          - npm
+          - pypi
+          - crates
+          - binaries
+
+jobs:
+  publish-npm:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'npm' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - name: Use an npm version that supports Trusted Publishing (>= 11.5.1)
+        run: npm install -g "npm@^11.5.1"
+      - name: Verify npm CLI
+        working-directory: packages/npm
+        run: node bin/ofch.mjs --version
+      - name: Publish to npm (Trusted Publishing OIDC or NPM_TOKEN)
+        working-directory: packages/npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public
+
+  publish-pypi:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'pypi' }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build Python sdist & wheel
+        working-directory: packages/python
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+      - name: Publish to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: packages/python/dist/
+
+  publish-crates:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'crates' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test Rust workspace crates
+        run: cargo test -p ofch-core -p ofch
+      - name: Publish ofch-core to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret is not set" >&2
+            exit 1
+          fi
+          VERSION="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "ofch-core") | .version')"
+          STATUS="$(curl -sS -o /dev/null -w '%{http_code}' -A 'ofch-release-workflow' "https://crates.io/api/v1/crates/ofch-core/$VERSION")"
+          case "$STATUS" in
+            200) echo "ofch-core $VERSION is already published, skipping" ;;
+            # cargo waits until the new version is available in the index
+            404) cargo publish -p ofch-core ;;
+            *) echo "Unexpected crates.io response: HTTP $STATUS" >&2; exit 1 ;;
+          esac
+      - name: Publish ofch CLI to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish -p ofch
+
+  release-binaries:
+    if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'binaries')) }}
+    strategy:
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: ofch-macos-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: ofch-macos-x64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: ofch-linux-x64
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build stripped native Rust binary
+        run: cargo build --release --target ${{ matrix.target }} -p ofch
+      - name: Upload release asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The matrix jobs race to create the release; losing that race is fine if it now exists
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            || gh release view "$GITHUB_REF_NAME" >/dev/null
+          cp target/${{ matrix.target }}/release/ofch "${{ matrix.asset }}"
+          gh release upload "${GITHUB_REF_NAME}" "${{ matrix.asset }}" --clobber

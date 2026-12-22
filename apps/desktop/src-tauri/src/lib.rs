@@ -1,0 +1,283 @@
+//! One AI Harness — Compiled native macOS thin local executor.
+//! Embeds the authenticated ephemeral-port localhost Axum server directly in-process
+//! (zero Python runtime, macOS Keychain secret storage, Seatbelt kernel bash sandbox,
+//! TLS 1.3 SPKI certificate pinning, and PT_DENY_ATTACH startup hardening).
+
+pub mod artifacts;
+pub mod browser;
+pub mod executor;
+pub mod git_ops;
+pub mod models;
+pub mod remote;
+pub mod security;
+pub mod server;
+pub mod skills;
+pub mod store;
+pub mod timers;
+pub mod transport;
+pub mod voice;
+
+use crate::server::AppState;
+use crate::store::random_hex;
+use serde::Serialize;
+use std::net::TcpListener as StdTcpListener;
+use std::process::Command;
+use std::sync::Arc;
+use tauri::Manager;
+
+struct RuntimeHandle {
+    state: Arc<AppState>,
+    ipc_token: String,
+    daemon_url: String,
+}
+
+#[derive(Serialize)]
+struct IpcConfig {
+    url: String,
+    token: String,
+}
+
+#[tauri::command]
+fn get_ipc_token(handle: tauri::State<'_, RuntimeHandle>) -> String {
+    handle.ipc_token.clone()
+}
+
+#[tauri::command]
+fn get_ipc_config(handle: tauri::State<'_, RuntimeHandle>) -> IpcConfig {
+    IpcConfig {
+        url: handle.daemon_url.clone(),
+        token: handle.ipc_token.clone(),
+    }
+}
+
+fn is_allowed_editor_path(target: &str, state: &AppState) -> Result<std::path::PathBuf, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("Empty path".into());
+    }
+    let resolved = std::fs::canonicalize(trimmed)
+        .map_err(|_| format!("Path does not exist: {trimmed}"))?;
+    let mut allowed_roots: Vec<std::path::PathBuf> = Vec::new();
+    for proj in state.store.list_projects() {
+        if let Some(p) = proj.get("path").and_then(|v| v.as_str()) {
+            if let Ok(cp) = std::fs::canonicalize(p) {
+                allowed_roots.push(cp);
+            }
+        }
+        if let Some(arr) = proj.get("readonly_folders").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(p) = item.as_str() {
+                    if let Ok(cp) = std::fs::canonicalize(p) {
+                        allowed_roots.push(cp);
+                    }
+                }
+            }
+        }
+    }
+    for thr in state.store.list_threads() {
+        if let Some(p) = thr.get("workspace_path").and_then(|v| v.as_str()) {
+            if let Ok(cp) = std::fs::canonicalize(p) {
+                allowed_roots.push(cp);
+            }
+        }
+        if let Some(arr) = thr.get("extra_folders").and_then(|v| v.as_array()) {
+            for item in arr {
+                for key in ["path", "workspace_path"] {
+                    if let Some(p) = item.get(key).and_then(|v| v.as_str()) {
+                        if let Ok(cp) = std::fs::canonicalize(p) {
+                            allowed_roots.push(cp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(cp) = std::fs::canonicalize(&state.store.sessions_dir) {
+        allowed_roots.push(cp);
+    }
+    if allowed_roots.iter().any(|root| resolved.starts_with(root)) {
+        Ok(resolved)
+    } else {
+        Err("Refusing to open path outside registered Harness workspaces.".into())
+    }
+}
+
+#[tauri::command]
+fn open_in_editor(path: String, handle: tauri::State<'_, RuntimeHandle>) -> Result<(), String> {
+    let resolved = is_allowed_editor_path(&path, &handle.state)?;
+    for cmd in ["cursor", "code"] {
+        if Command::new(cmd).arg(&resolved).spawn().is_ok() {
+            return Ok(());
+        }
+    }
+    Command::new("open")
+        .arg(&resolved)
+        .spawn()
+        .map_err(|e| format!("Failed to open path: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("Only http(s) URLs are allowed".to_string());
+    }
+    if trimmed.to_lowercase().contains("ipc_token=") {
+        return Err("Refusing to open external URL containing an internal IPC token".to_string());
+    }
+    Command::new("open")
+        .arg(trimmed)
+        .spawn()
+        .map_err(|e| format!("Failed to open URL: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn set_ui_zoom(window: tauri::WebviewWindow, zoom: f64) -> Result<f64, String> {
+    let clamped = zoom.clamp(0.7, 1.8);
+    window
+        .set_zoom(clamped)
+        .map_err(|e| format!("Failed to set zoom: {e}"))?;
+    Ok(clamped)
+}
+
+#[tauri::command]
+fn pick_folder() -> Result<Option<String>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("osascript")
+            .args([
+                "-e",
+                "try\nPOSIX path of (choose folder with prompt \"Select a project workspace\")\non error\n\"\"\nend try",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed.trim_end_matches('/').to_string()))
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(None)
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    // 1. Harden process immediately (scrub DYLD_*/proxy env vars + PT_DENY_ATTACH in release)
+    security::harden_process_on_startup();
+
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--browser-cli") {
+        let code = browser::run_browser_cli(&args[2..]);
+        std::process::exit(code);
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("--timer-cli") {
+        let code = timers::run_timer_cli(&args[2..]);
+        std::process::exit(code);
+    }
+
+    // 2. Ephemeral 256-bit per-launch IPC token & OS-assigned ephemeral loopback port (prevents port squatting)
+    let ipc_token = if cfg!(debug_assertions) {
+        std::env::var("ONEAI_DEV_IPC_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| random_hex(32))
+    } else {
+        random_hex(32)
+    };
+
+    let bind_addr = if cfg!(debug_assertions) {
+        std::env::var("ONEAI_DEV_PORT")
+            .ok()
+            .and_then(|p| p.trim().parse::<u16>().ok())
+            .map(|p| format!("127.0.0.1:{p}"))
+            .unwrap_or_else(|| "127.0.0.1:0".into())
+    } else {
+        "127.0.0.1:0".into()
+    };
+
+    let std_listener = StdTcpListener::bind(&bind_addr)
+        .or_else(|_| StdTcpListener::bind("127.0.0.1:0"))
+        .expect("Failed to bind ephemeral loopback IPC port");
+    std_listener
+        .set_nonblocking(true)
+        .expect("Failed to configure loopback listener");
+    let local_port = std_listener.local_addr().expect("local_addr").port();
+    let daemon_url = format!("http://127.0.0.1:{local_port}");
+
+    let app_state = AppState::new(None, ipc_token.clone(), daemon_url.clone());
+    let srv_state = app_state.clone();
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("Tokio runtime");
+        rt.block_on(async move {
+            server::spawn_timer_scheduler(srv_state.clone());
+            remote::spawn_remote_bridge(srv_state.clone());
+            let router = server::build_router(srv_state);
+            let listener = tokio::net::TcpListener::from_std(std_listener).expect("tokio TcpListener");
+            let _ = axum::serve(listener, router).await;
+        });
+    });
+
+    let handle = RuntimeHandle {
+        state: app_state,
+        ipc_token,
+        daemon_url,
+    };
+
+    tauri::Builder::default()
+        .manage(handle)
+        .invoke_handler(tauri::generate_handler![
+            get_ipc_token,
+            get_ipc_config,
+            open_in_editor,
+            open_external_url,
+            set_ui_zoom,
+            pick_folder
+        ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                let h = window.state::<RuntimeHandle>();
+                h.state.browser_mgr.close_all_sync();
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running One AI Harness");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn test_open_in_editor_blocks_paths_outside_registered_workspaces() {
+        let tmp = std::env::temp_dir().join(format!("oneai-editor-sec-{}", random_hex(4)));
+        let ws = tmp.join("allowed-ws");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let inside_file = ws.join("main.rs");
+        let outside_file = outside.join("calc.app");
+        fs::write(&inside_file, "fn main() {}").unwrap();
+        fs::write(&outside_file, "nope").unwrap();
+
+        let state = AppState::new(Some(tmp.join("desk")), random_hex(32), "http://127.0.0.1:4110".into());
+        state.store.add_project(&ws.to_string_lossy(), Some("allowed-ws")).unwrap();
+
+        assert!(is_allowed_editor_path(&ws.to_string_lossy(), &state).is_ok());
+        assert!(is_allowed_editor_path(&inside_file.to_string_lossy(), &state).is_ok());
+        assert!(is_allowed_editor_path(&outside_file.to_string_lossy(), &state).is_err());
+        assert!(is_allowed_editor_path("/System/Applications/Calculator.app", &state).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

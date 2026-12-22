@@ -1,0 +1,3155 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ArrowUp,
+  FileText,
+  GitBranch,
+  Mic,
+  PanelLeft,
+  PanelRight,
+  Paperclip,
+  Search,
+  Settings,
+  Shield,
+  Smartphone,
+  Square,
+  Terminal,
+  Zap,
+} from "lucide-react";
+import { api, ensureIpcToken, isTauri, nativeOpenEditor, nativePickFolder, openExternalUrl, setNativeZoom } from "./lib/api";
+import { formatSavingsCompact, formatSavingsTooltip, resolveSavingsConfig } from "./lib/savings";
+import type {
+  ArtifactMeta,
+  AutopilotAgent,
+  AutopilotPr,
+  CloudStatus,
+  DeskSettings,
+  ModelSpec,
+  Project,
+  RemoteStatus,
+  SessionSearchMatch,
+  SkillItem,
+  Thread,
+  TranscriptEntry,
+  UploadedAttachment,
+} from "./lib/types";
+import { CloudAgentStage } from "./components/CloudAgentStage";
+import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
+import { FlatSelect } from "./components/FlatSelect";
+import { Inspector, type InspectorTab } from "./components/Inspector";
+import { OnboardingScreen } from "./components/OnboardingScreen";
+import { PromoteAutopilotModal } from "./components/PromoteAutopilotModal";
+import { computeOnboardingState } from "./lib/onboarding";
+import { RemoteModal } from "./components/RemoteModal";
+import { SettingsModal } from "./components/SettingsModal";
+import { Sidebar } from "./components/Sidebar";
+import { StepChecklist } from "./components/StepChecklist";
+import { Stream } from "./components/Stream";
+import { ThreadFoldersBar } from "./components/ThreadFoldersBar";
+import { TurnPicker } from "./components/TurnPicker";
+import { VoiceCopilotPane } from "./components/VoiceCopilotPane";
+import { useVoiceCopilot, type VoiceConfig, type VoiceToolInvocation } from "./hooks/useVoiceCopilot";
+import { formatAgentCompletionReport } from "./lib/voiceTools";
+
+interface VoiceRequest {
+  title: string;
+  target: string;
+  detail: string;
+  confirmLabel: string;
+  /** Performs the action and returns a one-line result. */
+  run: () => Promise<string>;
+}
+
+export default function App() {
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [threads, setThreads] = useState<Thread[]>([]);
+  const [models, setModels] = useState<ModelSpec[]>([]);
+  const [settings, setSettings] = useState<DeskSettings | null>(null);
+  const [activeThread, setActiveThread] = useState<Thread | null>(null);
+  const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
+  const [artifacts, setArtifacts] = useState<ArtifactMeta[]>([]);
+  const [selectedArtifact, setSelectedArtifact] = useState<string | null>(null);
+  const [skills, setSkills] = useState<SkillItem[]>([]);
+  const [terminalText, setTerminalText] = useState("");
+  const [termTab, setTermTab] = useState<"shell" | "bash" | "logs" | "events">("shell");
+  const [shellInput, setShellInput] = useState("");
+  const [shellRunning, setShellRunning] = useState(false);
+  const termBodyRef = useRef<HTMLDivElement>(null);
+  const [todaySpend, setTodaySpend] = useState(0);
+  const [dailyCap, setDailyCap] = useState(15);
+  const [liveActivity, setLiveActivity] = useState<{
+    phase: string;
+    summary: string;
+    command: string;
+    tail: string;
+    startedAt: number;
+  } | null>(null);
+  const [daemonError, setDaemonError] = useState("");
+
+  const [search, setSearch] = useState("");
+  const [prompt, setPrompt] = useState("");
+  const [attachments, setAttachments] = useState<string[]>([]);
+  const [attachedFiles, setAttachedFiles] = useState<UploadedAttachment[]>([]);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("artifacts");
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const [skillsOpen, setSkillsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [cmdkOpen, setCmdkOpen] = useState(false);
+  const [addFolderOpen, setAddFolderOpen] = useState(false);
+  const [folderPathInput, setFolderPathInput] = useState("");
+  const [pendingDeleteProject, setPendingDeleteProject] = useState<{ project: Project; threadCount: number } | null>(null);
+  const [toast, setToast] = useState("");
+  const [selectedTurn, setSelectedTurn] = useState<number | null>(null);
+
+  // Hands-free Voice Director (routed through One AI Cloud Relay)
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voiceConfig, setVoiceConfig] = useState<VoiceConfig | null>(null);
+  const [voiceModel, setVoiceModel] = useState("gemini-live-2.5-flash-native-audio");
+  const [voiceName, setVoiceName] = useState("Aoede");
+  const [voicePersonality, setVoicePersonality] = useState<"default" | "gloves_off">(() => {
+    try {
+      return localStorage.getItem("ofch_voice_personality") === "gloves_off" ? "gloves_off" : "default";
+    } catch {
+      return "default";
+    }
+  });
+  const [voiceAutoReport, setVoiceAutoReport] = useState(true);
+  const [voiceDeviceId, setVoiceDeviceId] = useState("");
+  const [voiceDevices, setVoiceDevices] = useState<MediaDeviceInfo[]>([]);
+
+  // One AI Company Cloud (SSO, Teams, Autopilot)
+  const [cloudStatus, setCloudStatus] = useState<CloudStatus | null>(null);
+  const [cloudLoaded, setCloudLoaded] = useState(false);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const [cloudAgents, setCloudAgents] = useState<AutopilotAgent[]>([]);
+  const openSignInScreen = () => {
+    setSettingsOpen(false);
+    setRemoteModalOpen(false);
+    setOnboardingDismissed(false);
+  };
+  const [remoteStatus, setRemoteStatus] = useState<RemoteStatus | null>(null);
+  const [remoteModalOpen, setRemoteModalOpen] = useState(false);
+  const [promoteProject, setPromoteProject] = useState<Project | null | undefined>(undefined);
+  const [activeAgent, setActiveAgent] = useState<AutopilotAgent | null>(null);
+  const [agentPrs, setAgentPrs] = useState<AutopilotPr[]>([]);
+  const [agentPrError, setAgentPrError] = useState("");
+
+  const streamRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+  const [showJumpBottom, setShowJumpBottom] = useState(false);
+  const zoomRef = useRef<number>((() => {
+    try {
+      const saved = Number(window.localStorage.getItem("oneai.zoom"));
+      if (Number.isFinite(saved) && saved >= 0.7 && saved <= 1.8) return saved;
+    } catch {
+      /* ignore */
+    }
+    return 1;
+  })());
+  const activeIdRef = useRef<string | null>(null);
+  const activeModelRef = useRef<string>("");
+  const activeEffortRef = useRef<string>("");
+  const prevThreadIdRef = useRef<string | null>(null);
+  // The thread the user last chose to look at. Late responses for any other thread are ignored.
+  const wantedThreadRef = useRef<string | null>(null);
+  const agentRequestRef = useRef(0);
+  // Something voice prepared that leaves this Mac or changes git history: runs only on a click, except in Trust Mode
+  const [voiceRequest, setVoiceRequest] = useState<VoiceRequest | null>(null);
+  const [voiceRequestBusy, setVoiceRequestBusy] = useState(false);
+  const voiceRequestRef = useRef<VoiceRequest | null>(null);
+  const trustModeRef = useRef(false);
+  trustModeRef.current = Boolean(settings?.trust_mode);
+  const projectsRef = useRef<Project[]>([]);
+  const threadsRef = useRef<Thread[]>([]);
+  const activeThreadRef = useRef<Thread | null>(null);
+  const cloudAgentsRef = useRef<AutopilotAgent[]>([]);
+  const voiceAutoReportRef = useRef(true);
+  const voiceAnnounceRef = useRef<(reportPrompt: string, shortLabel: string) => boolean>(() => false);
+  const reportedRunsRef = useRef<Set<string>>(new Set());
+  const latestThreadOutcomesRef = useRef<Record<string, string>>({});
+  const [approvingId, setApprovingId] = useState<string | null>(null);
+  projectsRef.current = projects;
+  threadsRef.current = threads;
+  activeThreadRef.current = activeThread;
+  cloudAgentsRef.current = cloudAgents;
+  voiceAutoReportRef.current = voiceAutoReport;
+  activeIdRef.current = activeThread?.id || null;
+  if (activeThread && activeThread.id !== prevThreadIdRef.current) {
+    prevThreadIdRef.current = activeThread.id;
+    activeModelRef.current = activeThread.model;
+    activeEffortRef.current = activeThread.effort;
+  } else if (activeThread) {
+    if (!activeModelRef.current) activeModelRef.current = activeThread.model;
+    if (!activeEffortRef.current) activeEffortRef.current = activeThread.effort;
+  }
+
+  const scrollToBottom = useCallback((instant = false) => {
+    const el = streamRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: instant ? "auto" : "smooth" });
+  }, []);
+
+  const handleStreamScroll = useCallback(() => {
+    const el = streamRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = dist < 120;
+    stickToBottomRef.current = nearBottom;
+    setShowJumpBottom(!nearBottom && el.scrollHeight > el.clientHeight + 160);
+  }, []);
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast((cur) => (cur === msg ? "" : cur)), 2800);
+  }, []);
+
+  const refreshActiveDetails = useCallback(
+    async (threadId: string) => {
+      try {
+        const [full, tr, art, sk, term, h] = await Promise.all([
+          api.getThread(threadId),
+          api.getTranscript(threadId),
+          api.listArtifacts(threadId),
+          api.getSkills(threadId),
+          api.getTerminal(threadId, termTab),
+          api.health(),
+        ]);
+        if (wantedThreadRef.current !== threadId) return;
+        setActiveThread(full);
+        setTranscript(tr.entries);
+        setArtifacts(art.artifacts);
+        setSkills(sk);
+        setTerminalText(term.text);
+        setTodaySpend(h.today_spend_usd);
+        setDailyCap(h.daily_cost_cap_usd);
+      } catch (err) {
+        if (wantedThreadRef.current !== threadId) return;
+        // Opening failed: keep following the thread that is still on screen
+        wantedThreadRef.current = activeIdRef.current;
+        notify(err instanceof Error ? err.message : "Failed refreshing thread");
+      }
+    },
+    [termTab, notify],
+  );
+
+  /** Switch to a thread. `refreshActiveDetails` only reloads and never switches. */
+  const openThread = useCallback(
+    (threadId: string) => {
+      wantedThreadRef.current = threadId;
+      agentRequestRef.current += 1;
+      return refreshActiveDetails(threadId);
+    },
+    [refreshActiveDetails],
+  );
+
+  const closeThread = useCallback(() => {
+    wantedThreadRef.current = null;
+    setActiveThread(null);
+  }, []);
+
+  const refreshCloud = useCallback(async () => {
+    try {
+      const cs = await api.cloudStatus();
+      setCloudStatus(cs);
+      if (cs.signed_in) {
+        const [res, liveModels] = await Promise.all([
+          api.autopilotAgents().catch(() => ({ agents: [] as AutopilotAgent[] })),
+          api.models().catch(() => null),
+        ]);
+        setCloudAgents(res.agents || []);
+        if (liveModels && liveModels.length > 0) setModels(liveModels);
+      } else {
+        setCloudAgents([]);
+        setActiveAgent(null);
+      }
+    } catch {
+      /* offline or unreachable cloud */
+    } finally {
+      setCloudLoaded(true);
+    }
+  }, []);
+
+  const selectCloudAgent = useCallback(
+    async (slug: string) => {
+      const request = ++agentRequestRef.current;
+      try {
+        const [detail, prRes] = await Promise.all([
+          api.autopilotAgentDetail(slug),
+          api.autopilotPrs(slug),
+        ]);
+        // Another agent or a thread was opened while this one loaded
+        if (request !== agentRequestRef.current) return;
+        setActiveAgent(detail);
+        setAgentPrs(prRes.prs || []);
+        setAgentPrError(prRes.error || "");
+      } catch (err) {
+        if (request !== agentRequestRef.current) return;
+        notify(err instanceof Error ? err.message : "Failed loading Cloud Agent");
+      }
+    },
+    [notify],
+  );
+
+  const bootstrap = useCallback(async () => {
+    try {
+      // Load fast core state first so sign-in / onboarding never blocks on slow git scans
+      const [h, m, s] = await Promise.all([
+        api.health(),
+        api.models(),
+        api.getSettings(),
+      ]);
+      setDaemonError("");
+      setTodaySpend(h.today_spend_usd);
+      setDailyCap(h.daily_cost_cap_usd);
+      setModels(m);
+      setSettings(s);
+      document.documentElement.setAttribute("data-theme", s.theme || "light");
+      void refreshCloud();
+      api.remoteStatus().then(setRemoteStatus).catch(() => {});
+      api
+        .voiceConfig()
+        .then((vc) => {
+          setVoiceConfig(vc);
+          if (vc.default_models?.cloud) setVoiceModel(vc.default_models.cloud);
+          if (vc.voices.includes("Aoede")) setVoiceName("Aoede");
+          else if (vc.voices[0]) setVoiceName(vc.voices[0]);
+        })
+        .catch(() => {});
+      api.listProjects().then(setProjects).catch(() => {});
+      api
+        .listThreads()
+        .then(async (t) => {
+          setThreads(t);
+          if (t.length > 0 && !activeIdRef.current) {
+            const firstActive = t.find((x) => !x.archived) || t[0];
+            await openThread(firstActive.id);
+          }
+        })
+        .catch(() => {});
+    } catch {
+      setDaemonError("Connecting to local harness daemon on 127.0.0.1:4110…");
+    }
+  }, [openThread, refreshCloud]);
+
+  useEffect(() => {
+    bootstrap();
+    const retry = window.setInterval(() => {
+      if (daemonError) bootstrap();
+    }, 1500);
+    return () => window.clearInterval(retry);
+  }, [bootstrap, daemonError]);
+
+  // Live SSE stream from embedded Rust local executor (authenticated via ephemeral IPC token)
+  useEffect(() => {
+    let es: EventSource | null = null;
+    let cancelled = false;
+    void ensureIpcToken().then(() => {
+      if (cancelled) return;
+      es = new EventSource(api.eventsUrl());
+      es.onmessage = (evt) => {
+      try {
+        const data = JSON.parse(evt.data);
+        if (data.type === "tool_start" && data.thread_id === activeIdRef.current) {
+          setLiveActivity((prev) => ({
+            phase: `Turn ${data.turn}`,
+            summary: String(data.summary || "").trim(),
+            command: String(data.command || "").replace(/\s+/g, " ").trim(),
+            tail: "",
+            startedAt: prev?.startedAt || Date.now(),
+          }));
+        } else if (data.type === "tool_output" && data.thread_id === activeIdRef.current) {
+          setLiveActivity((prev) =>
+            prev
+              ? { ...prev, tail: String(data.tail || "") }
+              : { phase: `Turn ${data.turn}`, summary: "", command: "", tail: String(data.tail || ""), startedAt: Date.now() },
+          );
+        } else if (data.type === "turn_start" && data.thread_id === activeIdRef.current) {
+          const turnNum = Number(data.turn || 1);
+          const modelLabel = String(data.model || "").trim();
+          setLiveActivity((prev) => ({
+            phase: `Turn ${turnNum}`,
+            summary:
+              turnNum <= 1
+                ? modelLabel
+                  ? `Thinking with ${modelLabel}`
+                  : "Thinking"
+                : prev?.command
+                  ? `Analyzing output · Turn ${turnNum}`
+                  : modelLabel
+                    ? `Reasoning with ${modelLabel} · Turn ${turnNum}`
+                    : `Reasoning · Turn ${turnNum}`,
+            command: "",
+            tail: "",
+            startedAt: prev?.startedAt || Date.now(),
+          }));
+        } else if (data.type === "turn_end") {
+          if (data.thread_id === activeIdRef.current) {
+            const turnNum = Number(data.turn || 1);
+            const lvl = String(data.thinking_level || "").trim();
+            setLiveActivity((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    phase: `Turn ${turnNum}${lvl ? ` · ${lvl}` : ""}`,
+                    summary: prev.command ? prev.summary : `Preparing next step · Turn ${turnNum + 1}`,
+                  }
+                : prev,
+            );
+          }
+          api.cloudStatus().then(setCloudStatus).catch(() => {});
+        } else if (data.type === "error" && data.thread_id === activeIdRef.current) {
+          notify(String(data.error || "Run error"));
+          setLiveActivity(null);
+        } else if (data.type === "artifacts_changed" && data.thread_id === activeIdRef.current) {
+          api
+            .listArtifacts(data.thread_id)
+            .then((r) => {
+              setArtifacts(r.artifacts);
+              const firstChanged = Array.isArray(data.changed) && data.changed[0]?.name;
+              if (firstChanged) {
+                setSelectedArtifact(String(firstChanged));
+                setInspectorOpen(true);
+                setInspectorTab("artifacts");
+              }
+            })
+            .catch(() => {});
+        } else if (data.type === "steps_updated" && data.thread_id) {
+          const tid = String(data.thread_id);
+          const nextSteps = Array.isArray(data.steps) ? data.steps : [];
+          setThreads((prev) => prev.map((t) => (t.id === tid ? { ...t, steps: nextSteps } : t)));
+          if (tid === activeIdRef.current) {
+            setActiveThread((prev) => (prev && prev.id === tid ? { ...prev, steps: nextSteps } : prev));
+          }
+        } else if (data.type === "host_approval_required" && data.approval && data.thread_id) {
+          const tid = String(data.thread_id);
+          const apr = data.approval;
+          setActiveThread((prev) => (prev && prev.id === tid ? { ...prev, pending_approval: apr } : prev));
+          setThreads((prev) => prev.map((t) => (t.id === tid ? { ...t, pending_approval: apr } : t)));
+          notify(`Host approval needed: ${String(apr.blocked_path || "credentials")}`);
+        } else if (data.type === "browser_updated" && data.thread_id === activeIdRef.current) {
+          setInspectorOpen(true);
+          setInspectorTab("browser");
+        } else if (data.type === "cloud_changed") {
+          refreshCloud();
+          api.getSettings().then(setSettings).catch(() => {});
+          api.models().then(setModels).catch(() => {});
+          api.voiceConfig().then((vc) => {
+            setVoiceConfig(vc);
+            if (vc.default_models?.cloud) setVoiceModel(vc.default_models.cloud);
+          }).catch(() => {});
+          api.remoteStatus().then(setRemoteStatus).catch(() => {});
+        } else if (data.type === "remote_changed") {
+          api.remoteStatus().then(setRemoteStatus).catch(() => {});
+        } else if (data.type === "projects_changed") {
+          api.listProjects().then(setProjects).catch(() => {});
+        } else if (data.type === "settings_changed") {
+          api.getSettings().then(setSettings).catch(() => {});
+        } else if (data.type === "final" || data.type === "aborted") {
+          if (data.thread_id === activeIdRef.current) {
+            setLiveActivity(null);
+          }
+          api.cloudStatus().then(setCloudStatus).catch(() => {});
+        }
+
+        // Proactive Voice Director reporting when ANY background agent finishes or errors
+        if ((data.type === "final" || data.type === "error") && data.thread_id) {
+          const finishedId = String(data.thread_id);
+          const errText = data.type === "error" ? String(data.error || "Run error") : undefined;
+          void (async () => {
+            try {
+              const [thr, artsRes] = await Promise.all([
+                api.getThread(finishedId),
+                api.listArtifacts(finishedId).catch(() => ({ artifacts: [] })),
+              ]);
+              const lastTurn = [...(thr.history || [])].reverse().find((h) => h.kind === "turn");
+              const outcomeSummary =
+                data.type === "error"
+                  ? `error: ${errText || "failed"}`
+                  : (lastTurn?.text || "completed").replace(/\s+/g, " ").trim().slice(0, 140);
+              latestThreadOutcomesRef.current[finishedId] = outcomeSummary;
+
+              // Auto-open Artifacts tab if the active thread finished with updated artifacts
+              const recentArtNames = (lastTurn?.artifacts || []).map((a) => a.name);
+              const allArtNames =
+                recentArtNames.length > 0
+                  ? recentArtNames
+                  : (artsRes.artifacts || []).slice(0, 4).map((a) => a.name);
+              if (recentArtNames.length > 0 && finishedId === activeIdRef.current) {
+                setArtifacts(artsRes.artifacts || []);
+                setInspectorOpen(true);
+                setInspectorTab("artifacts");
+              }
+
+              if (!voiceAutoReportRef.current) return;
+              const dedupKey = `${finishedId}:${thr.turns}:${data.type}`;
+              if (reportedRunsRef.current.has(dedupKey)) return;
+              reportedRunsRef.current.add(dedupKey);
+              if (reportedRunsRef.current.size > 80) {
+                const first = reportedRunsRef.current.values().next().value;
+                if (first) reportedRunsRef.current.delete(first);
+              }
+              const reportPrompt = formatAgentCompletionReport(thr, data.type, errText, allArtNames, trustModeRef.current);
+              const label =
+                data.type === "error"
+                  ? `Agent failed: ${thr.title} (${thr.project_name})`
+                  : `Agent finished: ${thr.title} (${thr.project_name})`;
+              voiceAnnounceRef.current(reportPrompt, label);
+            } catch {
+              /* ignore if thread deleted */
+            }
+          })();
+        }
+
+        if (
+          ["connected", "threads_changed", "thread_updated", "timers_changed", "timer_fired", "turn_end", "final", "error", "aborted"].includes(
+            data.type,
+          )
+        ) {
+          api.listThreads().then(setThreads).catch(() => {});
+          const wanted = wantedThreadRef.current;
+          if (wanted && (!data.thread_id || data.thread_id === wanted)) {
+            refreshActiveDetails(wanted);
+          }
+        }
+      } catch {
+        /* ignore keepalive */
+      }
+      };
+    });
+    return () => {
+      cancelled = true;
+      es?.close();
+    };
+  }, [refreshActiveDetails, refreshCloud, notify]);
+
+  const handleRunInTerminal = useCallback(
+    async (command: string) => {
+      const cmd = command.trim();
+      if (!cmd || !activeThread) return;
+      setTerminalOpen(true);
+      setTermTab("shell");
+      setShellRunning(true);
+      setTerminalText((prev) => `${prev ? `${prev.trimEnd()}\n\n` : ""}$ ${cmd}\nRunning…`);
+      requestAnimationFrame(() => {
+        if (termBodyRef.current) termBodyRef.current.scrollTop = termBodyRef.current.scrollHeight;
+      });
+      try {
+        const res = await api.runTerminal(activeThread.id, cmd);
+        if (wantedThreadRef.current === activeThread.id) setTerminalText(res.text);
+        notify(res.exit_code === 0 ? "Command finished (exit 0)" : `Command exited with ${res.exit_code}`);
+        await refreshActiveDetails(activeThread.id);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Command failed";
+        if (wantedThreadRef.current === activeThread.id) setTerminalText((prev) => `${prev}\n[error] ${msg}`);
+        notify(msg);
+      } finally {
+        setShellRunning(false);
+        requestAnimationFrame(() => {
+          if (termBodyRef.current) termBodyRef.current.scrollTop = termBodyRef.current.scrollHeight;
+        });
+      }
+    },
+    [activeThread, notify, refreshActiveDetails]
+  );
+
+  // Refresh terminal text when switching drawer tab
+  useEffect(() => {
+    if (activeThread?.id) {
+      api.getTerminal(activeThread.id, termTab).then((r) => setTerminalText(r.text)).catch(() => {});
+    }
+  }, [activeThread?.id, termTab]);
+
+  // Smart stick-to-bottom auto-scroll when turns or live activity update (never yanks if user scrolled up)
+  useEffect(() => {
+    if (stickToBottomRef.current) {
+      requestAnimationFrame(() => scrollToBottom(true));
+    }
+  }, [activeThread?.id, activeThread?.history?.length, activeThread?.turns, liveActivity, activeThread?.status, scrollToBottom]);
+
+  // Reset stick-to-bottom when switching threads
+  useEffect(() => {
+    stickToBottomRef.current = true;
+    setShowJumpBottom(false);
+    requestAnimationFrame(() => scrollToBottom(true));
+  }, [activeThread?.id, scrollToBottom]);
+
+  const applyZoom = useCallback(
+    async (next: number, announce = true) => {
+      const clamped = Math.round(Math.max(0.7, Math.min(1.8, next)) * 100) / 100;
+      zoomRef.current = clamped;
+      try {
+        window.localStorage.setItem("oneai.zoom", String(clamped));
+      } catch {
+        /* ignore */
+      }
+      await setNativeZoom(clamped);
+      if (announce) notify(`Zoom ${Math.round(clamped * 100)}%`);
+    },
+    [notify],
+  );
+
+  // Restore saved zoom on startup
+  useEffect(() => {
+    if (zoomRef.current !== 1) {
+      void setNativeZoom(zoomRef.current);
+    }
+  }, []);
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+      const k = e.key.toLowerCase();
+      if (e.key === "+" || e.key === "=" || e.code === "NumpadAdd") {
+        e.preventDefault();
+        void applyZoom(zoomRef.current + 0.1);
+      } else if (e.key === "-" || e.key === "_" || e.code === "NumpadSubtract") {
+        e.preventDefault();
+        void applyZoom(zoomRef.current - 0.1);
+      } else if (e.key === "0" || e.code === "Numpad0") {
+        e.preventDefault();
+        void applyZoom(1);
+      } else if (k === "k") {
+        e.preventDefault();
+        setCmdkOpen((v) => !v);
+      } else if (k === ",") {
+        e.preventDefault();
+        setSettingsOpen((v) => !v);
+      } else if ((k === "t" || e.code === "KeyT" || k === "b" || e.code === "KeyB") && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        setSidebarOpen((v) => !v);
+      } else if (k === "d" && !e.shiftKey) {
+        e.preventDefault();
+        setInspectorOpen((v) => !v);
+      } else if (k === "j" && !e.shiftKey) {
+        e.preventDefault();
+        setTerminalOpen((v) => !v);
+      } else if (k === "v" && e.shiftKey) {
+        e.preventDefault();
+        setVoiceOpen((v) => !v);
+      } else if (k === "o" && e.shiftKey && projects[0]) {
+        e.preventDefault();
+        handleNewThread(projects[0].id);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [projects, applyZoom]);
+
+  async function handleAddProject() {
+    const picked = await nativePickFolder();
+    if (picked) {
+      await finishAddProject(picked);
+      return;
+    }
+    setFolderPathInput("");
+    setAddFolderOpen(true);
+  }
+
+  async function handleAddReadonlyFolder(projectId: string, pathStr?: string) {
+    let target = pathStr?.trim();
+    if (!target) {
+      const picked = await nativePickFolder();
+      if (picked) {
+        target = picked;
+      } else {
+        const entered = window.prompt("Path to read-only reference folder:");
+        if (!entered || !entered.trim()) return;
+        target = entered.trim();
+      }
+    }
+    try {
+      const updated = await api.addReadonlyFolder(projectId, target);
+      setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      if (activeThread && activeThread.project_id === projectId) {
+        await refreshActiveDetails(activeThread.id);
+      }
+      const base = target.split("/").filter(Boolean).pop() || target;
+      notify(`Attached read-only folder: ${base}`);
+    } catch (e) {
+      notify(String(e));
+    }
+  }
+
+  async function handleRemoveReadonlyFolder(projectId: string, pathStr: string) {
+    try {
+      const updated = await api.removeReadonlyFolder(projectId, pathStr);
+      setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      if (activeThread && activeThread.project_id === projectId) {
+        await refreshActiveDetails(activeThread.id);
+      }
+      notify("Removed read-only folder");
+    } catch (e) {
+      notify(String(e));
+    }
+  }
+
+  async function finishDeleteProject(proj: Project) {
+    try {
+      await api.deleteProject(proj.id);
+      setPendingDeleteProject(null);
+      const [nextProjects, nextThreads] = await Promise.all([api.listProjects(), api.listThreads()]);
+      setProjects(nextProjects);
+      setThreads(nextThreads);
+      if (activeThread?.project_id === proj.id) {
+        closeThread();
+        setLiveActivity(null);
+        if (nextThreads[0]) {
+          await openThread(nextThreads[0].id);
+        }
+      }
+      notify(`Removed ${proj.name} from sidebar (local files untouched)`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Could not remove folder");
+    }
+  }
+
+  function handleRequestDeleteProject(proj: Project, threadCount: number) {
+    if (threadCount === 0) {
+      void finishDeleteProject(proj);
+      return;
+    }
+    setPendingDeleteProject({ project: proj, threadCount });
+  }
+
+  async function handleAddThreadFolder(pathStr?: string, access: "ro" | "rw" = "rw") {
+    if (!activeThread) return;
+    let target = pathStr?.trim();
+    if (!target) {
+      const picked = await nativePickFolder();
+      if (picked) {
+        target = picked;
+      } else {
+        const entered = window.prompt("Path to folder to attach to this thread:");
+        if (!entered || !entered.trim()) return;
+        target = entered.trim();
+      }
+    }
+    try {
+      const updated = await api.addThreadFolder(activeThread.id, { path: target, access });
+      setActiveThread((prev) => (prev?.id === updated.id ? updated : prev));
+      setThreads(await api.listThreads());
+      const base = target.split("/").filter(Boolean).pop() || target;
+      notify(`Attached ${base} (${access === "rw" ? "Read + Write" : "Read-only"})`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed attaching folder");
+    }
+  }
+
+  async function handleToggleThreadFolderAccess(pathStr: string, nextAccess: "ro" | "rw") {
+    if (!activeThread) return;
+    try {
+      const updated = await api.patchThreadFolder(activeThread.id, { path: pathStr, access: nextAccess });
+      setActiveThread((prev) => (prev?.id === updated.id ? updated : prev));
+      setThreads(await api.listThreads());
+      const base = pathStr.split("/").filter(Boolean).pop() || pathStr;
+      notify(`${base} → ${nextAccess === "rw" ? "Read + Write" : "Read-only (Seatbelt)"}`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed updating folder access");
+    }
+  }
+
+  async function handleRemoveThreadFolder(pathStr: string) {
+    if (!activeThread) return;
+    try {
+      const updated = await api.removeThreadFolder(activeThread.id, pathStr);
+      setActiveThread((prev) => (prev?.id === updated.id ? updated : prev));
+      setThreads(await api.listThreads());
+      const base = pathStr.split("/").filter(Boolean).pop() || pathStr;
+      notify(`Detached ${base} from thread`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed detaching folder");
+    }
+  }
+
+  async function finishAddProject(pathStr: string) {
+    try {
+      const proj = await api.addProject(pathStr.trim());
+      const list = await api.listProjects();
+      setProjects(list);
+      setAddFolderOpen(false);
+      notify(`Added ${proj.name}`);
+      await handleNewThread(proj.id);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Could not add folder");
+    }
+  }
+
+  async function handleNewThread(projectId: string) {
+    try {
+      const viewedBefore = wantedThreadRef.current;
+      const thr = await api.createThread({ project_id: projectId });
+      setThreads(await api.listThreads());
+      // Creating a worktree can take a while; don't pull the user out of a thread opened meanwhile
+      if (wantedThreadRef.current === viewedBefore) await openThread(thr.id);
+      else notify("New thread is ready in the sidebar");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed creating thread");
+    }
+  }
+
+  async function handleSend(mode: "send" | "queue" | "steer") {
+    if (!activeThread) return;
+    if (!cloudStatus?.signed_in) {
+      setOnboardingDismissed(false);
+      notify("Sign in to One AI Company to run agents");
+      return;
+    }
+    const text = [...attachments, prompt.trim()].filter(Boolean).join("\n");
+    if (!text && attachedFiles.length === 0) return;
+    const attNames = attachedFiles.map((f) => f.name);
+    const draft = { prompt, attachments, attachedFiles };
+    setPrompt("");
+    setAttachments([]);
+    setAttachedFiles([]);
+    stickToBottomRef.current = true;
+    try {
+      const res = await api.sendMessage(activeThread.id, {
+        prompt: text,
+        mode,
+        model: activeModelRef.current || activeThread.model,
+        effort: activeEffortRef.current || activeThread.effort,
+        attachments: attNames.length > 0 ? attNames : undefined,
+      });
+      if (res.steered) notify("Steered active run");
+      else if (res.queued) notify("Queued follow-up prompt");
+      await refreshActiveDetails(activeThread.id);
+      requestAnimationFrame(() => scrollToBottom(true));
+    } catch (err) {
+      // Give the unsent message back unless something new was typed meanwhile
+      setPrompt((cur) => cur || draft.prompt);
+      setAttachments((cur) => (cur.length > 0 ? cur : draft.attachments));
+      if (wantedThreadRef.current === activeThread.id) {
+        setAttachedFiles((cur) => (cur.length > 0 ? cur : draft.attachedFiles));
+      }
+      notify(err instanceof Error ? err.message : "Failed sending message");
+    }
+  }
+
+  const fmtBytes = (n: number) => {
+    if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${n} B`;
+  };
+
+  const uploadDroppedPaths = useCallback(
+    async (paths: string[]) => {
+      const tid = activeIdRef.current;
+      if (!tid || paths.length === 0) return;
+      let added = 0;
+      for (const p of paths.slice(0, 12)) {
+        try {
+          const uploaded = await api.uploadThreadAttachment(tid, { source_path: p });
+          if (wantedThreadRef.current !== tid) return;
+          setAttachedFiles((prev) => (prev.some((x) => x.name === uploaded.name) ? prev : [...prev, uploaded].slice(-24)));
+          added += 1;
+        } catch (err) {
+          notify(err instanceof Error ? err.message : "Failed attaching file");
+        }
+      }
+      if (added > 0) {
+        notify(added === 1 ? "Attached file" : `Attached ${added} files`);
+      }
+    },
+    [notify],
+  );
+
+  const uploadBrowserFiles = useCallback(
+    async (files: File[]) => {
+      const tid = activeIdRef.current;
+      if (!tid || files.length === 0) return;
+      let added = 0;
+      for (const f of files.slice(0, 12)) {
+        try {
+          const dataUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ""));
+            reader.onerror = () => reject(new Error("Could not read file"));
+            reader.readAsDataURL(f);
+          });
+          const uploaded = await api.uploadThreadAttachment(tid, {
+            name: f.name || "attachment.bin",
+            mime_type: f.type || undefined,
+            data_base64: dataUrl,
+          });
+          if (wantedThreadRef.current !== tid) return;
+          setAttachedFiles((prev) => (prev.some((x) => x.name === uploaded.name) ? prev : [...prev, uploaded].slice(-24)));
+          added += 1;
+        } catch (err) {
+          notify(err instanceof Error ? err.message : "Failed attaching file");
+        }
+      }
+      if (added > 0) {
+        notify(added === 1 ? "Attached file" : `Attached ${added} files`);
+      }
+    },
+    [notify],
+  );
+
+  const attachLargeTextPaste = useCallback(
+    async (text: string) => {
+      const tid = activeIdRef.current;
+      if (!tid) return;
+      const bytes = new Blob([text]).size;
+      try {
+        const uploaded = await api.uploadThreadAttachment(tid, {
+          name: "pasted-text.txt",
+          mime_type: "text/plain",
+          text_content: text,
+        });
+        if (wantedThreadRef.current !== tid) return;
+        setAttachedFiles((prev) => [...prev, uploaded].slice(-24));
+        notify(`Large paste (${fmtBytes(bytes)}) attached as pasted-text.txt to save tokens`);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed attaching pasted text");
+      }
+    },
+    [notify],
+  );
+
+  // Native macOS Tauri v2 file drag-and-drop listener (any file from Finder, Desktop, Screenshots)
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | null = null;
+    let cancelled = false;
+    void import("@tauri-apps/api/webview")
+      .then(async ({ getCurrentWebview }) => {
+        const stop = await getCurrentWebview().onDragDropEvent((ev) => {
+          if (cancelled) return;
+          if (!activeIdRef.current) return;
+          if (ev.payload.type === "enter") {
+            setIsDraggingFiles(true);
+          } else if (ev.payload.type === "leave") {
+            setIsDraggingFiles(false);
+          } else if (ev.payload.type === "drop") {
+            setIsDraggingFiles(false);
+            const paths = ev.payload.paths || [];
+            if (paths.length > 0) {
+              void uploadDroppedPaths(paths);
+            }
+          }
+        });
+        if (cancelled) {
+          stop();
+        } else {
+          unlisten = stop;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [uploadDroppedPaths]);
+
+  useEffect(() => {
+    setAttachedFiles([]);
+  }, [activeThread?.id]);
+
+  async function toggleTrustMode(forceValue?: boolean) {
+    const next = typeof forceValue === "boolean" ? forceValue : !settings?.trust_mode;
+    try {
+      const updated = await api.patchSettings({ trust_mode: next });
+      setSettings(updated);
+      notify(
+        next
+          ? "Trust Mode ON: host CLI credentials (gh, gcloud, ssh, aws) run without approval prompts"
+          : "Sandboxed Mode ON: host credentials require per-command approval",
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed updating Trust Mode");
+    }
+  }
+
+  async function toggleTheme() {
+    const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", next);
+    if (settings) {
+      const updated = await api.patchSettings({ theme: next });
+      setSettings(updated);
+    }
+  }
+
+  const pendingJumpRef = useRef<{ threadId: string; historyIndex: number; turn: number | null } | null>(null);
+
+  const scrollAndFlashHistoryNode = useCallback((historyIndex: number, turn: number | null): boolean => {
+    const node =
+      document.querySelector<HTMLElement>(`[data-hist-idx="${historyIndex}"]`) ||
+      (turn ? document.getElementById(`turn-${turn}`) : null);
+    if (!node) return false;
+    stickToBottomRef.current = false;
+    node.scrollIntoView({ behavior: "smooth", block: "center" });
+    node.classList.remove("is-jumped");
+    void node.offsetWidth;
+    node.classList.add("is-jumped");
+    return true;
+  }, []);
+
+  const handleJumpToSessionMatch = useCallback(
+    async (match: SessionSearchMatch) => {
+      setActiveAgent(null);
+      if (match.turn) setSelectedTurn(match.turn);
+      if (activeIdRef.current === match.thread_id) {
+        window.requestAnimationFrame(() => {
+          scrollAndFlashHistoryNode(match.history_index, match.turn);
+        });
+        return;
+      }
+      pendingJumpRef.current = {
+        threadId: match.thread_id,
+        historyIndex: match.history_index,
+        turn: match.turn,
+      };
+      await openThread(match.thread_id);
+    },
+    [openThread, scrollAndFlashHistoryNode],
+  );
+
+  useEffect(() => {
+    const pending = pendingJumpRef.current;
+    if (!pending || activeThread?.id !== pending.threadId) return;
+    const raf = window.requestAnimationFrame(() => {
+      if (scrollAndFlashHistoryNode(pending.historyIndex, pending.turn)) {
+        if (pending.turn) setSelectedTurn(pending.turn);
+        pendingJumpRef.current = null;
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeThread?.id, activeThread?.history?.length, scrollAndFlashHistoryNode]);
+
+  const sortedPaletteThreads = [...threads].sort((a, b) => {
+    if (Boolean(a.archived) !== Boolean(b.archived)) return a.archived ? 1 : -1;
+    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+    return String(b.updated_at || "").localeCompare(String(a.updated_at || ""));
+  });
+
+  const paletteActions: PaletteAction[] = [
+    // ── Threads & Sessions ──────────────────────────────────────────────
+    ...sortedPaletteThreads.map((t) => ({
+      id: `thr-${t.id}`,
+      category: "threads" as const,
+      title: t.title,
+      subtitle: `${t.project_name} · ${t.turns || 0} ${t.turns === 1 ? "turn" : "turns"}${t.cost_usd ? ` · $${t.cost_usd.toFixed(2)}` : ""}`,
+      keywords: `${t.project_name} ${t.branch || ""} ${t.model || ""} ${t.archived ? "archived" : ""}`,
+      hint: t.project_name,
+      pinned: Boolean(t.pinned),
+      archived: Boolean(t.archived),
+      status: t.status,
+      isActiveThread: t.id === activeThread?.id,
+      run: () => {
+        setActiveAgent(null);
+        void openThread(t.id);
+      },
+    })),
+
+    // ── Settings ────────────────────────────────────────────────────────
+    {
+      id: "settings",
+      category: "settings",
+      title: "Provider, API Keys & Budget Settings",
+      subtitle: "Configure Vertex AI, Gemini, Anthropic, OpenAI, AWS Bedrock & daily caps",
+      keywords: "providers keys bedrock vertex anthropic openai budget cap",
+      hint: "⌘,",
+      run: () => setSettingsOpen(true),
+    },
+    {
+      id: "trust-mode",
+      category: "settings",
+      title: `Execution mode: ${settings?.trust_mode ? "Trust (Bypass) → Sandboxed" : "Sandboxed → Trust (Bypass)"}`,
+      subtitle: "Toggle host CLI trust mode for gh, gcloud, aws & ssh",
+      keywords: "sandbox trust bypass permissions approval",
+      hint: settings?.trust_mode ? "Trust ON" : "Sandboxed",
+      run: () => void toggleTrustMode(),
+    },
+    {
+      id: "reasoning",
+      category: "settings",
+      title: `Reasoning traces: ${settings?.show_reasoning ? "On → Hide" : "Off → Show"}`,
+      subtitle: "Show or hide model thinking blocks in the conversation stream",
+      keywords: "thinking thoughts reasoning traces",
+      hint: settings?.show_reasoning ? "Shown" : "Hidden",
+      run: async () => {
+        if (!settings) return;
+        const updated = await api.patchSettings({ show_reasoning: !settings.show_reasoning });
+        setSettings(updated);
+        notify(`Reasoning ${updated.show_reasoning ? "shown" : "hidden"}`);
+      },
+    },
+    {
+      id: "tool_turns",
+      category: "settings",
+      title: `Tool & turn logs: ${settings?.show_tool_turns ? "On → Hide" : "Off → Show"}`,
+      subtitle: "Show or hide intermediate bash tool calls and turn headers",
+      keywords: "tools bash turns logs verbose trace",
+      hint: settings?.show_tool_turns ? "Shown" : "Hidden",
+      run: async () => {
+        if (!settings) return;
+        const updated = await api.patchSettings({ show_tool_turns: !settings.show_tool_turns });
+        setSettings(updated);
+        notify(`Tool & turn logs ${updated.show_tool_turns ? "shown" : "hidden"}`);
+      },
+    },
+    {
+      id: "theme",
+      category: "settings",
+      title: "Toggle Alabaster / Deep Pine Theme",
+      subtitle: "Switch between light editorial paper and dark deep pine",
+      keywords: "dark light mode appearance color",
+      hint: "Theme",
+      run: toggleTheme,
+    },
+    { id: "zoom-in", category: "settings", title: "Zoom In UI", keywords: "font size scale bigger", hint: "⌘+", run: () => void applyZoom(zoomRef.current + 0.1) },
+    { id: "zoom-out", category: "settings", title: "Zoom Out UI", keywords: "font size scale smaller", hint: "⌘-", run: () => void applyZoom(zoomRef.current - 0.1) },
+    { id: "zoom-reset", category: "settings", title: "Reset UI Zoom (100%)", keywords: "default scale zoom", hint: "⌘0", run: () => void applyZoom(1) },
+
+    // ── Workspace & Panels ──────────────────────────────────────────────
+    ...(projects[0]
+      ? [{ id: "new-thread", category: "actions" as const, title: `New thread in ${projects[0].name}`, keywords: "create session chat", hint: "⌘⇧O", run: () => handleNewThread(projects[0].id) }]
+      : []),
+    { id: "toggle-sidebar", category: "actions", title: `${sidebarOpen ? "Hide" : "Show"} Threads Sidebar`, keywords: "panel left navigation drawer threads ⌘b", hint: "⌘T", run: () => setSidebarOpen((v) => !v) },
+    { id: "term", category: "actions", title: "Toggle Local Shell / Terminal Drawer", keywords: "bash console command", hint: "⌘J", run: () => setTerminalOpen((v) => !v) },
+    { id: "insp", category: "actions", title: "Toggle Inspector (Artifacts / Browser / Context)", keywords: "right panel diff", hint: "⌘D", run: () => setInspectorOpen((v) => !v) },
+    { id: "voice", category: "actions", title: "Toggle Hands-Free Voice Director", keywords: "mic audio speak", hint: "⌘⇧V", run: () => setVoiceOpen((v) => !v) },
+    { id: "add-proj", category: "actions", title: "Add Project Folder…", keywords: "workspace repo directory", hint: "Workspace", run: handleAddProject },
+    {
+      id: "open-artifacts",
+      category: "actions",
+      title: "Open Artifacts Pane",
+      keywords: "preview html markdown",
+      hint: `${artifacts.length} items`,
+      run: () => {
+        setInspectorOpen(true);
+        setInspectorTab("artifacts");
+      },
+    },
+    {
+      id: "open-browser",
+      category: "actions",
+      title: "Open Live Embedded Browser (CDP)",
+      keywords: "chrome webview preview",
+      hint: "Chrome",
+      run: () => {
+        setInspectorOpen(true);
+        setInspectorTab("browser");
+      },
+    },
+    {
+      id: "cloud-signin",
+      category: "actions",
+      title: cloudStatus?.signed_in ? "Open One AI Cloud Admin Console ↗" : "Sign in to One AI Cloud (SSO / Autopilot)",
+      keywords: "login account sso org vault",
+      hint: cloudStatus?.signed_in ? cloudStatus.org?.name || "Cloud" : "SSO",
+      run: () => {
+        if (cloudStatus?.signed_in) openExternalUrl(cloudStatus.admin_url);
+        else openSignInScreen();
+      },
+    },
+    {
+      id: "autopilot-promote",
+      category: "actions",
+      title: "Promote Repository to 24/7 Cloud Autopilot",
+      keywords: "ceo background autonomous",
+      hint: "AI CEO",
+      run: () => {
+        if (!cloudStatus?.signed_in) openSignInScreen();
+        else setPromoteProject(projects[0] || null);
+      },
+    },
+  ];
+
+  useEffect(() => {
+    setSelectedTurn(null);
+  }, [activeThread?.id]);
+
+  // Enumerate microphone devices when Voice Director is opened
+  useEffect(() => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    const refresh = () => {
+      navigator.mediaDevices
+        .enumerateDevices()
+        .then((all) => setVoiceDevices(all.filter((d) => d.kind === "audioinput")))
+        .catch(() => {});
+    };
+    refresh();
+    navigator.mediaDevices.addEventListener?.("devicechange", refresh);
+    return () => navigator.mediaDevices.removeEventListener?.("devicechange", refresh);
+  }, [voiceOpen]);
+
+  const resolveThreadIdForVoice = useCallback((query?: unknown): string | null => {
+    const q = typeof query === "string" ? query.trim().toLowerCase() : "";
+    if (!q) return activeIdRef.current || threadsRef.current[0]?.id || null;
+    const exact = threadsRef.current.find((t) => t.id.toLowerCase() === q);
+    if (exact) return exact.id;
+    const partial = threadsRef.current.find(
+      (t) => t.title.toLowerCase().includes(q) || t.project_name.toLowerCase().includes(q),
+    );
+    return partial?.id || null;
+  }, []);
+
+  const getWorkspaceSnapshotForVoice = useCallback(() => {
+    const projs = projectsRef.current.map((p) => `${p.name}(${p.id})`).join(", ");
+    const thrs = threadsRef.current
+      .slice(0, 8)
+      .map((t) => {
+        const outcome = latestThreadOutcomesRef.current[t.id];
+        const apr = t.pending_approval ? " NEEDS_HOST_APPROVAL" : "";
+        return `- ${t.title.slice(0, 50)} [${t.project_name}] id=${t.id} ${t.status}${t.id === activeIdRef.current ? " ACTIVE" : ""}${apr}${outcome ? ` | last: ${outcome.slice(0, 75)}` : ""}`;
+      })
+      .join("\n");
+    return `Projects: ${projs || "none"}\nThreads:\n${thrs || "(none)"}`;
+  }, []);
+
+  /**
+   * Trust Mode runs what voice prepared right away. Otherwise ask for a click, one card at a time so a
+   * card never changes under the cursor.
+   */
+  const runOrAskForVoice = useCallback(async (request: VoiceRequest): Promise<Record<string, unknown>> => {
+    if (trustModeRef.current) {
+      const result = await request.run();
+      notify(result);
+      return {
+        ok: true,
+        _displayLabel: `${request.confirmLabel} → ${request.target.slice(0, 34)}`,
+        _displayDetail: request.detail.slice(0, 110),
+        executed: true,
+        message: result,
+      };
+    }
+    if (voiceRequestRef.current) {
+      return {
+        ok: false,
+        executed: false,
+        error: `Still waiting for the user to click "${voiceRequestRef.current.confirmLabel}" or Dismiss in the app. Ask them to decide on that first.`,
+      };
+    }
+    voiceRequestRef.current = request;
+    setVoiceRequest(request);
+    return {
+      ok: false,
+      _displayLabel: `${request.confirmLabel}: needs a click`,
+      _displayDetail: request.detail.slice(0, 110),
+      executed: false,
+      message: `This has NOT happened yet. Ask the user to review the card in the app and click "${request.confirmLabel}".`,
+    };
+  }, [notify]);
+
+  const settleVoiceRequest = useCallback(
+    async (run: boolean) => {
+      const request = voiceRequestRef.current;
+      if (!request) return;
+      let outcome = "DISMISSED by the user. Do not ask again unless they bring it up.";
+      if (run) {
+        setVoiceRequestBusy(true);
+        try {
+          outcome = await request.run();
+          notify(outcome);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Failed";
+          outcome = `FAILED: ${msg}`;
+          notify(msg);
+        } finally {
+          setVoiceRequestBusy(false);
+        }
+      }
+      voiceRequestRef.current = null;
+      setVoiceRequest(null);
+      voiceAnnounceRef.current(
+        `[APP] ${request.confirmLabel} (${request.target}): ${outcome.slice(0, 300)}`,
+        `${request.confirmLabel}: ${run ? outcome.slice(0, 60) : "dismissed"}`,
+      );
+    },
+    [notify],
+  );
+
+  const handleVoiceTool = useCallback(
+    async (call: VoiceToolInvocation): Promise<Record<string, unknown>> => {
+      const args = call.args || {};
+
+      switch (call.name) {
+        case "list_workspace": {
+          // Serve instantaneously from SSE-synced refs (~1ms instead of 650ms git-status sweep)
+          let projs = projectsRef.current;
+          let thrs = threadsRef.current;
+          if (projs.length === 0 && thrs.length === 0) {
+            [projs, thrs] = await Promise.all([api.listProjects(), api.listThreads()]);
+            setProjects(projs);
+            setThreads(thrs);
+          } else {
+            void api.listThreads().then(setThreads).catch(() => {});
+          }
+          return {
+            ok: true,
+            _displayLabel: `list_workspace (${thrs.length} threads)`,
+            active_thread_id: activeIdRef.current,
+            projects: projs.map((p) => ({ id: p.id, name: p.name, branch: p.branch })),
+            threads: thrs.slice(0, 12).map((t) => ({
+              id: t.id,
+              title: t.title.slice(0, 60),
+              project: t.project_name,
+              status: t.status,
+              branch: t.branch,
+              turns: t.turns,
+              active: t.id === activeIdRef.current,
+              ...(t.pending_approval
+                ? { pending_approval: { command: t.pending_approval.command.slice(0, 120), reason: t.pending_approval.reason } }
+                : {}),
+              ...(latestThreadOutcomesRef.current[t.id] ? { last_outcome: latestThreadOutcomesRef.current[t.id] } : {}),
+            })),
+            cloud_agents: cloudAgentsRef.current.slice(0, 8).map((a) => ({
+              slug: a.slug,
+              name: a.name,
+              status: a.status,
+            })),
+          };
+        }
+
+        case "get_thread_status": {
+          const tid = resolveThreadIdForVoice(args.thread_id);
+          if (!tid) return { ok: false, error: "No matching thread found." };
+          const [thr, diffRes, artsRes] = await Promise.all([
+            api.getThread(tid),
+            api.getDiff(tid).catch(() => null),
+            api.listArtifacts(tid).catch(() => ({ artifacts: [] })),
+          ]);
+          const recentTurns = (thr.history || [])
+            .filter((h) => h.kind === "turn")
+            .slice(-2)
+            .map((h) => ({
+              turn: h.turn,
+              text: (h.text || "").slice(0, 220),
+              tools_count: h.tools?.length || 0,
+            }));
+          const artNames = (artsRes.artifacts || []).slice(0, 5).map((a) => a.name);
+          return {
+            ok: true,
+            _displayLabel: `status → ${thr.title.slice(0, 36)}`,
+            id: thr.id,
+            title: thr.title,
+            project: thr.project_name,
+            status: thr.status,
+            branch: thr.branch,
+            dirty_files_count: diffRes?.files?.length ?? 0,
+            turns: thr.turns,
+            cost_usd: thr.cost_usd,
+            pr_url: thr.pr_url || null,
+            artifacts: artNames,
+            pending_approval: thr.pending_approval
+              ? { id: thr.pending_approval.id, command: thr.pending_approval.command.slice(0, 160), reason: thr.pending_approval.reason }
+              : null,
+            steps: thr.steps || [],
+            recent_turns: recentTurns,
+          };
+        }
+
+        case "create_thread": {
+          const projQuery = typeof args.project === "string" ? args.project.trim().toLowerCase() : "";
+          const proj =
+            (projQuery
+              ? projectsRef.current.find(
+                  (p) => p.id.toLowerCase() === projQuery || p.name.toLowerCase().includes(projQuery),
+                )
+              : null) ||
+            projectsRef.current.find((p) => p.id === activeThreadRef.current?.project_id) ||
+            projectsRef.current[0];
+          if (!proj) return { ok: false, error: "No project folders added yet. Add a project folder first." };
+          const thr = await api.createThread({
+            project_id: proj.id,
+            title: typeof args.title === "string" && args.title.trim() ? args.title.trim() : undefined,
+            workspace_mode:
+              args.workspace_mode === "worktree" || args.workspace_mode === "local"
+                ? args.workspace_mode
+                : undefined,
+            model: typeof args.model === "string" ? args.model : undefined,
+            effort: typeof args.effort === "string" ? args.effort : undefined,
+          });
+          setActiveAgent(null);
+
+          const initialPrompt = typeof args.initial_prompt === "string" ? args.initial_prompt.trim() : "";
+          let dispatched = false;
+          if (initialPrompt) {
+            await api.sendMessage(thr.id, {
+              prompt: initialPrompt,
+              mode: "send",
+              model: thr.model,
+              effort: thr.effort,
+            });
+            dispatched = true;
+          }
+          // Non-blocking UI refresh keeps Voice turnaround snappy
+          void api.listThreads().then(setThreads).catch(() => {});
+          void openThread(thr.id);
+          return {
+            ok: true,
+            _displayLabel: `create_thread → ${proj.name}: ${thr.title.slice(0, 28)}`,
+            _displayDetail: initialPrompt ? `"${initialPrompt.slice(0, 110)}"` : undefined,
+            thread_id: thr.id,
+            title: thr.title,
+            project: proj.name,
+            branch: thr.branch,
+            started: dispatched,
+          };
+        }
+
+        case "switch_thread": {
+          const tid = resolveThreadIdForVoice(args.thread);
+          if (!tid) return { ok: false, error: `Thread "${String(args.thread || "")}" not found.` };
+          setActiveAgent(null);
+          void openThread(tid);
+          const found = threadsRef.current.find((t) => t.id === tid);
+          return {
+            ok: true,
+            _displayLabel: `switch → ${(found?.title || tid).slice(0, 36)}`,
+            thread_id: tid,
+            title: found?.title || tid,
+          };
+        }
+
+        case "send_prompt": {
+          const promptText = typeof args.prompt === "string" ? args.prompt.trim() : "";
+          if (!promptText) return { ok: false, error: "prompt is required." };
+          const tid = resolveThreadIdForVoice(args.thread_id);
+          if (!tid) return { ok: false, error: "No thread selected. Create a thread first." };
+          const target = threadsRef.current.find((t) => t.id === tid);
+          const rawMode = String(args.mode || "").toLowerCase();
+          const mode: "send" | "queue" | "steer" =
+            rawMode === "steer" || rawMode === "queue" || rawMode === "send"
+              ? rawMode
+              : target?.status === "running"
+                ? "steer"
+                : "send";
+          const res = await api.sendMessage(tid, {
+            prompt: promptText,
+            mode,
+            model: typeof args.model === "string" ? args.model : target?.model || activeModelRef.current || undefined,
+            effort: typeof args.effort === "string" ? args.effort : target?.effort || activeEffortRef.current || undefined,
+          });
+          // Non-blocking UI refresh cuts send_prompt voice latency from ~1,100ms -> ~25ms!
+          void api.listThreads().then(setThreads).catch(() => {});
+          if (tid === activeIdRef.current) void refreshActiveDetails(tid);
+          return {
+            ok: true,
+            _displayLabel: `${mode} → ${(target?.title || tid).slice(0, 34)}`,
+            _displayDetail: `"${promptText.slice(0, 120)}"`,
+            thread_id: tid,
+            title: target?.title || tid,
+            mode,
+            ...res,
+          };
+        }
+
+        case "abort_thread": {
+          const tid = resolveThreadIdForVoice(args.thread_id);
+          if (!tid) return { ok: false, error: "No active thread to abort." };
+          const target = threadsRef.current.find((t) => t.id === tid);
+          await api.abortThread(tid);
+          void api.listThreads().then(setThreads).catch(() => {});
+          if (tid === activeIdRef.current) void refreshActiveDetails(tid);
+          return {
+            ok: true,
+            _displayLabel: `abort → ${(target?.title || tid).slice(0, 34)}`,
+            aborted_thread_id: tid,
+          };
+        }
+
+        case "fork_thread": {
+          const tid = resolveThreadIdForVoice(args.thread_id);
+          if (!tid) return { ok: false, error: "No active thread to fork." };
+          const target = threadsRef.current.find((t) => t.id === tid);
+          const turn = typeof args.turn === "number" ? args.turn : target?.turns || 1;
+          const forked = await api.forkThread(tid, turn);
+          void api.listThreads().then(setThreads).catch(() => {});
+          void openThread(forked.id);
+          return {
+            ok: true,
+            _displayLabel: `fork → ${forked.title.slice(0, 34)}`,
+            forked_thread_id: forked.id,
+            title: forked.title,
+            branch: forked.branch,
+          };
+        }
+
+        // The Terminal and host approvals run outside the sandbox, and the voice model also reads agent
+        // output that may be hostile. Outside Trust Mode voice only prepares these and a click runs them.
+        case "run_terminal":
+        case "open_terminal_command": {
+          const cmd = typeof args.command === "string" ? args.command.trim() : "";
+          const tid = resolveThreadIdForVoice(args.thread_id);
+          if (tid && tid !== activeIdRef.current) {
+            setActiveAgent(null);
+            void openThread(tid);
+          }
+          setTerminalOpen(true);
+          setTermTab("shell");
+          // Logins need a real terminal and the user, so they are always pre-filled
+          const isLogin =
+            /\b(gcloud\s+auth\s+(login|application-default\s+login)|gh\s+auth\s+login|aws\s+sso\s+login|ssh\s+)\b/i.test(cmd);
+          if (call.name === "run_terminal" && cmd && tid && !isLogin && trustModeRef.current) {
+            const res = await api.runTerminal(tid, cmd);
+            if (wantedThreadRef.current === tid) setTerminalText(res.text);
+            void refreshActiveDetails(tid);
+            return {
+              ok: res.exit_code === 0,
+              _displayLabel: `terminal (exit ${res.exit_code})`,
+              _displayDetail: cmd.slice(0, 110),
+              executed: true,
+              exit_code: res.exit_code,
+              output: (res.output || "").slice(-700),
+            };
+          }
+          if (cmd) setShellInput(cmd);
+          notify(cmd ? "Command pre-filled in Terminal: press Enter to run it" : "Opened Terminal drawer");
+          return {
+            ok: true,
+            _displayLabel: `open_terminal`,
+            _displayDetail: cmd || "Terminal drawer opened",
+            opened_interactive_terminal: true,
+            executed: false,
+            prefilled_command: cmd,
+            message: cmd
+              ? "The command has NOT run. It is pre-filled in the Terminal; ask the user to check it and press Enter."
+              : "Opened the Terminal drawer.",
+          };
+        }
+
+        case "approve_host_command": {
+          const tid = resolveThreadIdForVoice(args.thread_id);
+          if (!tid) return { ok: false, error: "No active thread found." };
+          const apr = (await api.getThread(tid)).pending_approval;
+          if (!apr) {
+            return { ok: false, error: "No pending host credential approval on this thread." };
+          }
+          if (trustModeRef.current) {
+            setApprovingId(apr.id);
+            try {
+              const res = await api.approveHostCommand(tid, apr.id);
+              void api.listThreads().then(setThreads).catch(() => {});
+              void refreshActiveDetails(tid);
+              notify(res.ok ? "Host command approved & executed" : `Host command exited ${res.exit_code}`);
+              return {
+                ok: res.ok,
+                _displayLabel: "host command approved",
+                _displayDetail: apr.command.slice(0, 110),
+                executed: true,
+                exit_code: res.exit_code,
+                output: (res.output || "").slice(-600),
+                resumed: res.resumed,
+              };
+            } finally {
+              setApprovingId(null);
+            }
+          }
+          setActiveAgent(null);
+          void openThread(tid);
+          notify("Review the command and click to approve it");
+          return {
+            ok: false,
+            _displayLabel: `approval needs a click`,
+            _displayDetail: apr.command.slice(0, 110),
+            executed: false,
+            message: "Outside Trust Mode, host commands cannot be approved by voice. The approval card is on screen; ask the user to review it and click to run it.",
+          };
+        }
+
+        case "commit_changes": {
+          const msg = typeof args.message === "string" ? args.message.trim() : "";
+          if (!msg) return { ok: false, error: "Commit message is required." };
+          const tid = resolveThreadIdForVoice(args.thread_id);
+          if (!tid) return { ok: false, error: "No active thread." };
+          const thr = threadsRef.current.find((t) => t.id === tid);
+          const target = thr ? `${thr.project_name} · ${thr.title}${thr.branch ? ` · ${thr.branch}` : ""}` : tid;
+          return runOrAskForVoice({
+            title: "Commit these changes?",
+            target,
+            detail: msg,
+            confirmLabel: "Commit",
+            run: async () => {
+              const res = await api.commit(tid, msg);
+              void refreshActiveDetails(tid);
+              return `Committed ${res.sha}`;
+            },
+          });
+        }
+
+        case "open_pr": {
+          const title = typeof args.title === "string" ? args.title.trim() : "";
+          if (!title) return { ok: false, error: "PR title is required." };
+          const tid = resolveThreadIdForVoice(args.thread_id);
+          if (!tid) return { ok: false, error: "No active thread." };
+          const draft = typeof args.draft === "boolean" ? args.draft : true;
+          const thr = threadsRef.current.find((t) => t.id === tid);
+          const target = thr ? `${thr.project_name} · ${thr.title}${thr.branch ? ` · ${thr.branch}` : ""}` : tid;
+          return runOrAskForVoice({
+            title: draft ? "Open a draft pull request?" : "Open a pull request?",
+            target,
+            detail: title,
+            confirmLabel: draft ? "Open draft PR" : "Open PR",
+            run: async () => {
+              const res = await api.openPr(tid, title, draft);
+              void refreshActiveDetails(tid);
+              return `Opened PR: ${res.pr_url}`;
+            },
+          });
+        }
+
+        case "trigger_cloud_agent": {
+          const slug = typeof args.slug === "string" ? args.slug.trim() : "";
+          if (!slug) return { ok: false, error: "slug is required." };
+          const taskNote = typeof args.task_note === "string" ? args.task_note : "";
+          const agent = cloudAgentsRef.current.find((x) => x.slug === slug);
+          return runOrAskForVoice({
+            title: "Start this cloud agent?",
+            target: agent ? `${agent.name} · ${agent.repo}` : slug,
+            detail: taskNote || "No extra directive",
+            confirmLabel: "Start cloud run",
+            run: async () => {
+              const run = await api.autopilotTrigger(slug, "daily", taskNote);
+              void refreshCloud();
+              return `Dispatched Cloud run ${String(run.id || slug)}`;
+            },
+          });
+        }
+
+        case "control_ui": {
+          const action = String(args.action || "");
+          const val = String(args.value || "");
+          if (action === "open_inspector_tab") {
+            if (val === "skills") {
+              setSkillsOpen(true);
+              return { ok: true, skills_open: true };
+            }
+            const validTabs: InspectorTab[] = ["artifacts", "browser", "context"];
+            const tab = validTabs.includes(val as InspectorTab) ? (val as InspectorTab) : "artifacts";
+            setInspectorOpen(true);
+            setInspectorTab(tab);
+            return { ok: true, inspector_tab: tab };
+          }
+          if (action === "toggle_inspector") {
+            setInspectorOpen((v) => !v);
+            return { ok: true };
+          }
+          if (action === "toggle_terminal") {
+            setTerminalOpen((v) => !v);
+            return { ok: true };
+          }
+          if (action === "toggle_sidebar") {
+            setSidebarOpen((v) => !v);
+            return { ok: true };
+          }
+          if (action === "toggle_theme") {
+            await toggleTheme();
+            return { ok: true };
+          }
+          if (action === "open_settings") {
+            setSettingsOpen(true);
+            return { ok: true };
+          }
+          return { ok: false, error: `Unknown UI action: ${action}` };
+        }
+
+        default:
+          return { ok: false, error: `Unknown tool: ${call.name}` };
+      }
+    },
+    [notify, openThread, refreshActiveDetails, refreshCloud, runOrAskForVoice, resolveThreadIdForVoice],
+  );
+
+  const voiceCopilot = useVoiceCopilot({
+    config: voiceConfig,
+    model: voiceModel,
+    voice: voiceName,
+    personality: voicePersonality,
+    deviceId: voiceDeviceId,
+    getWorkspaceSnapshot: getWorkspaceSnapshotForVoice,
+    onExecuteTool: handleVoiceTool,
+  });
+
+  voiceAnnounceRef.current = voiceCopilot.announceAgentReport;
+  const runningThreads = threads.filter((t) => t.status === "running");
+
+  const targetForkTurn =
+    selectedTurn && activeThread && selectedTurn <= activeThread.turns
+      ? selectedTurn
+      : activeThread?.turns || 0;
+
+  const isRunning = activeThread?.status === "running";
+  const isWaiting = !isRunning && (activeThread?.timers || []).length > 0;
+  const isFocusSplit = !sidebarOpen && !inspectorOpen && !voiceOpen;
+  const savingsConfig = resolveSavingsConfig(cloudStatus, settings);
+  const titlebarSavings = activeThread ? formatSavingsCompact(activeThread.cost_usd || 0, savingsConfig) : "";
+
+  return (
+    <div className="app-shell">
+      {/* ── Titlebar ──────────────────────────────────────────────────────── */}
+      <header className={`titlebar ${isTauri() ? "" : "is-browser"}`} data-tauri-drag-region>
+        <div className="titlebar-left">
+          <button
+            type="button"
+            className={`tb-btn ${sidebarOpen ? "is-active" : ""}`}
+            onClick={() => setSidebarOpen((v) => !v)}
+            title="Toggle Threads Sidebar (⌘T / ⌘B)"
+          >
+            <PanelLeft size={16} />
+            <span className="kbd">⌘T</span>
+          </button>
+
+          <button
+            type="button"
+            className="brand-lockup"
+            onClick={() => openExternalUrl("https://oneai.company")}
+            title="Visit One AI Company"
+            style={{ cursor: "pointer" }}
+          >
+            <span className="brand-badge">1</span>
+            <span className="brand-name">One Fucking Cheap Harness</span>
+          </button>
+        </div>
+
+        {activeThread && (
+          <button
+            type="button"
+            className="titlebar-meter"
+            onClick={() => {
+              setInspectorOpen(true);
+              setInspectorTab("context");
+            }}
+            title={
+              titlebarSavings
+                ? `${formatSavingsTooltip(activeThread.cost_usd || 0, savingsConfig)}\nClick to inspect context & transcript.json`
+                : "Inspect context & transcript.json"
+            }
+          >
+            <span className={`meter-dot ${isRunning ? "is-pulse" : ""}`} />
+            <span>T{activeThread.turns}</span>
+            <span>·</span>
+            <span>
+              {activeThread.ctx_tokens ? `${(activeThread.ctx_tokens / 1000).toFixed(1)}k` : "0"}{" "}
+              (<strong style={{ color: "var(--accent-pine)" }}>{Math.round(activeThread.cache_pct || 0)}% cached</strong>)
+            </span>
+            <span>·</span>
+            <span>
+              ${(activeThread.cost_usd || 0).toFixed(3)} / ${(activeThread.max_cost_usd || 1).toFixed(2)}
+            </span>
+            {titlebarSavings && (
+              <>
+                <span>·</span>
+                <strong style={{ color: "var(--accent-pine)", fontWeight: 600 }}>{titlebarSavings}</strong>
+              </>
+            )}
+          </button>
+        )}
+
+        <div className="titlebar-right">
+          <button
+            type="button"
+            className={`tb-btn voice-tb-btn ${voiceOpen ? "is-active" : ""} ${voiceCopilot.status === "live" ? "is-live" : ""}`}
+            onClick={() => setVoiceOpen((v) => !v)}
+            title="Hands-Free Voice Director (⌘⇧V)"
+          >
+            <span className={`voice-status-dot is-${voiceCopilot.status}`} />
+            <Mic size={15} />
+            <span>{voiceCopilot.status === "live" ? `Live · ${voiceName}` : "Voice"}</span>
+          </button>
+          <button
+            type="button"
+            className={`tb-btn ${remoteModalOpen ? "is-active" : ""}`}
+            onClick={() => {
+              api.remoteStatus().then(setRemoteStatus).catch(() => {});
+              setRemoteModalOpen(true);
+            }}
+            title={
+              remoteStatus?.connected
+                ? `Remote Mobile (${remoteStatus.connected_clients} connected)`
+                : "Pair Mobile Companion (iOS & Android)"
+            }
+          >
+            {remoteStatus?.connected && (
+              <span
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: "50%",
+                  background: "var(--accent-pine)",
+                  display: "inline-block",
+                }}
+              />
+            )}
+            <Smartphone size={15} />
+            {(remoteStatus?.connected_clients ?? 0) > 0 && (
+              <span className="kbd">{remoteStatus?.connected_clients}</span>
+            )}
+          </button>
+          <button type="button" className="tb-btn" onClick={() => setCmdkOpen(true)} title="Command Palette (⌘K)">
+            <Search size={15} />
+            <span className="kbd">⌘K</span>
+          </button>
+          <button
+            type="button"
+            className={`tb-btn ${terminalOpen ? "is-active" : ""}`}
+            onClick={() => setTerminalOpen((v) => !v)}
+            title="Terminal Drawer (⌘J)"
+          >
+            <Terminal size={16} />
+            <span className="kbd">⌘J</span>
+          </button>
+          <button
+            type="button"
+            className={`tb-btn ${inspectorOpen ? "is-active" : ""}`}
+            onClick={() => setInspectorOpen((v) => !v)}
+            title="Inspector (⌘D)"
+          >
+            <PanelRight size={16} />
+            <span className="kbd">⌘D</span>
+          </button>
+          <button type="button" className="tb-btn" onClick={() => setSettingsOpen(true)} title="Settings (⌘,)">
+            <Settings size={16} />
+          </button>
+          <button type="button" className="tb-btn" onClick={toggleTheme} title="Toggle Theme">
+            <span style={{ fontSize: 16 }}>◐</span>
+          </button>
+        </div>
+      </header>
+
+      {/* ── 3-Pane Workspace ──────────────────────────────────────────────── */}
+      <div className="workspace">
+        {sidebarOpen && (
+          <Sidebar
+            projects={projects}
+            threads={threads}
+            activeThreadId={activeAgent ? null : activeThread?.id || null}
+            cloudStatus={cloudStatus}
+            cloudAgents={cloudAgents}
+            activeAgentSlug={activeAgent?.slug || null}
+            search={search}
+            todaySpend={todaySpend}
+            dailyCap={dailyCap}
+            savingsConfig={savingsConfig}
+            onSearchChange={setSearch}
+            onAddProject={handleAddProject}
+            onDeleteProject={handleRequestDeleteProject}
+            onAddReadonlyFolder={handleAddReadonlyFolder}
+            onRemoveReadonlyFolder={handleRemoveReadonlyFolder}
+            onNewThread={async (pid) => {
+              setActiveAgent(null);
+              await handleNewThread(pid);
+            }}
+            onSelectThread={(tid) => {
+              setActiveAgent(null);
+              void openThread(tid);
+            }}
+            onRenameThread={async (id, title) => {
+              await api.patchThread(id, { title });
+              setThreads(await api.listThreads());
+              if (activeThread?.id === id) await refreshActiveDetails(id);
+              notify("Thread renamed");
+            }}
+            onTogglePinThread={async (id, pinned) => {
+              await api.patchThread(id, { pinned });
+              setThreads(await api.listThreads());
+              if (activeThread?.id === id) await refreshActiveDetails(id);
+              notify(pinned ? "Pinned thread to top" : "Unpinned thread");
+            }}
+            onToggleArchiveThread={async (id, archived) => {
+              await api.patchThread(id, { archived });
+              const next = await api.listThreads();
+              setThreads(next);
+              if (archived && activeThread?.id === id) {
+                const nextActive = next.find((t) => !t.archived && t.id !== id);
+                if (nextActive) {
+                  await openThread(nextActive.id);
+                } else {
+                  closeThread();
+                }
+              } else if (activeThread?.id === id) {
+                await refreshActiveDetails(id);
+              }
+              notify(archived ? "Archived thread (session preserved)" : "Restored thread from archive");
+            }}
+            onCopyText={(text, label) => {
+              navigator.clipboard?.writeText(text).catch(() => {});
+              notify(label);
+            }}
+            onDeleteThread={async (id) => {
+              await api.deleteThread(id);
+              const next = await api.listThreads();
+              setThreads(next);
+              if (activeThread?.id === id) {
+                closeThread();
+                const nextActive = next.find((t) => !t.archived) || next[0];
+                if (nextActive) await openThread(nextActive.id);
+              }
+            }}
+            onOpenCloudLogin={openSignInScreen}
+            onPromoteProject={(proj) => {
+              if (!cloudStatus?.signed_in) {
+                notify("Sign in to One AI Cloud first to promote a repo");
+                openSignInScreen();
+              } else {
+                setPromoteProject(proj);
+              }
+            }}
+            onSelectCloudAgent={selectCloudAgent}
+          />
+        )}
+
+        <main className="center-col">
+          {daemonError ? (
+            <div className="empty-hero">
+              <h1>Starting local harness…</h1>
+              <p>{daemonError}</p>
+            </div>
+          ) : activeAgent ? (
+            <CloudAgentStage
+              agent={activeAgent}
+              prs={agentPrs}
+              prError={agentPrError}
+              adminUrl={cloudStatus?.admin_url || "https://ofch.oneai.company/admin"}
+              onReviewPr={async (pr, action) => {
+                const view = agentRequestRef.current;
+                try {
+                  await api.autopilotReviewPr(activeAgent.slug, pr.number, action);
+                  notify(`PR #${pr.number}: ${action.replace("_", " ")} succeeded`);
+                  if (view === agentRequestRef.current) await selectCloudAgent(activeAgent.slug);
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : "PR review failed");
+                }
+              }}
+              onTriggerRun={async (taskNote) => {
+                const view = agentRequestRef.current;
+                try {
+                  const run = await api.autopilotTrigger(activeAgent.slug, "daily", taskNote);
+                  notify(`Dispatched Cloud run ${String(run.id || "")}`);
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : "Could not start the Cloud run");
+                  throw err; // keeps the typed directive
+                }
+                if (view === agentRequestRef.current) await selectCloudAgent(activeAgent.slug);
+                await refreshCloud();
+              }}
+              onToggleStatus={async () => {
+                const next = activeAgent.status === "paused" ? "active" : "paused";
+                const view = agentRequestRef.current;
+                try {
+                  await api.autopilotPatchAgent(activeAgent.slug, { status: next });
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : `Could not set the agent to ${next}`);
+                  return;
+                }
+                notify(`Autopilot agent ${next}`);
+                if (view === agentRequestRef.current) await selectCloudAgent(activeAgent.slug);
+                await refreshCloud();
+              }}
+              onRefresh={() => selectCloudAgent(activeAgent.slug)}
+            />
+          ) : !activeThread ? (
+            <div className="empty-hero">
+              <span
+                style={{
+                  fontFamily: "var(--font-mono)",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  color: "var(--accent-pine)",
+                  letterSpacing: "0.05em",
+                }}
+              >
+                ONE FUCKING CHEAP HARNESS · DIRECT API · ZERO TELEMETRY
+              </span>
+              <h1>A calm local workbench for any task.</h1>
+              <p>
+                Connect your GCP Vertex AI, Anthropic, or OpenAI API directly, no CLI wrappers, no
+                hidden prompt bloat. Pick a local folder or Git repo to begin.
+              </p>
+              <div style={{ display: "flex", gap: 10, marginTop: 4 }}>
+                <button type="button" className="primary-btn" onClick={handleAddProject}>
+                  <span>Add project folder</span>
+                  <span className="pill-muted">→</span>
+                </button>
+                <button type="button" className="ghost-btn" style={{ height: 42 }} onClick={() => setSettingsOpen(true)}>
+                  Configure API providers
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="thread-header">
+                <div className="thread-header-top">
+                  <div className="thread-kicker" style={{ minWidth: 0 }}>
+                    <span className="badge-pine">{activeThread.status}</span>
+                    {activeThread.archived && (
+                      <button
+                        type="button"
+                        className="thread-archived-pill"
+                        title="Restore this archived thread to the sidebar"
+                        onClick={async () => {
+                          await api.patchThread(activeThread.id, { archived: false });
+                          setThreads(await api.listThreads());
+                          await refreshActiveDetails(activeThread.id);
+                          notify("Restored thread from archive");
+                        }}
+                      >
+                        ARCHIVED · Restore
+                      </button>
+                    )}
+                    <span>{activeThread.project_name}</span>
+                    {activeThread.branch && (
+                      <>
+                        <span>·</span>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          <GitBranch size={13} />
+                          {activeThread.branch}
+                        </span>
+                      </>
+                    )}
+                  </div>
+
+                  <div className="header-actions">
+                    {activeThread.turns > 0 && (
+                      <>
+                        <TurnPicker
+                          turns={activeThread.turns}
+                          history={activeThread.history || []}
+                          selectedTurn={selectedTurn}
+                          onSelectTurn={(n) => {
+                            setSelectedTurn(n);
+                            const node = document.getElementById(`turn-${n}`);
+                            if (node) {
+                              stickToBottomRef.current = n === activeThread.turns;
+                              node.scrollIntoView({ behavior: "smooth", block: "start" });
+                              node.classList.remove("is-jumped");
+                              void node.offsetWidth;
+                              node.classList.add("is-jumped");
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="ghost-btn"
+                          style={{ height: 28, fontSize: 12.5 }}
+                          title="Copy full conversation (prompts + responses) as Markdown"
+                          onClick={async () => {
+                            const parts: string[] = [];
+                            if (activeThread.title) parts.push(`# ${activeThread.title}`);
+                            let count = 0;
+                            for (const item of activeThread.history || []) {
+                              if (item.kind === "user" && item.text?.trim()) {
+                                parts.push(`## User\n\n${item.text.trim()}`);
+                                count++;
+                              } else if (item.kind === "turn" && item.text?.trim()) {
+                                parts.push(`## Assistant\n\n${item.text.trim()}`);
+                                count++;
+                              }
+                            }
+                            if (parts.length === 0) {
+                              notify("Nothing to copy yet");
+                              return;
+                            }
+                            await navigator.clipboard.writeText(parts.join("\n\n---\n\n"));
+                            notify(`Copied full conversation (${count} messages)`);
+                          }}
+                        >
+                          Copy
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost-btn"
+                          style={{ height: 28, fontSize: 12.5 }}
+                          title={`Fork this thread at Turn ${targetForkTurn}`}
+                          onClick={async () => {
+                            const forked = await api.forkThread(activeThread.id, targetForkTurn);
+                            setThreads(await api.listThreads());
+                            await openThread(forked.id);
+                            notify(`Forked thread at T${targetForkTurn}`);
+                          }}
+                        >
+                          ⑂ Fork
+                        </button>
+                      </>
+                    )}
+                    <div className="seg" title="Local checkout vs isolated Git worktree">
+                      <button
+                        type="button"
+                        className={activeThread.workspace_mode === "local" ? "is-active" : ""}
+                        onClick={async () => {
+                          await api.patchThread(activeThread.id, { workspace_mode: "local" });
+                          await refreshActiveDetails(activeThread.id);
+                        }}
+                      >
+                        Local
+                      </button>
+                      <button
+                        type="button"
+                        className={activeThread.workspace_mode === "worktree" ? "is-active" : ""}
+                        onClick={async () => {
+                          try {
+                            await api.patchThread(activeThread.id, { workspace_mode: "worktree" });
+                          } catch (err) {
+                            notify(err instanceof Error ? err.message : "Failed creating worktree");
+                          }
+                          await refreshActiveDetails(activeThread.id);
+                        }}
+                      >
+                        Worktree
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <h1 className="thread-h1">{activeThread.title}</h1>
+                <ThreadFoldersBar
+                  thread={activeThread}
+                  onAddFolder={handleAddThreadFolder}
+                  onToggleAccess={handleToggleThreadFolderAccess}
+                  onRemoveFolder={handleRemoveThreadFolder}
+                />
+              </div>
+
+              <div
+                className={`thread-stage ${isFocusSplit ? "is-split" : ""} ${isDraggingFiles ? "is-drop-active" : ""}`}
+                onDragOver={(e) => {
+                  if (e.dataTransfer?.types?.includes("Files")) {
+                    e.preventDefault();
+                    setIsDraggingFiles(true);
+                  }
+                }}
+                onDragLeave={(e) => {
+                  if (e.currentTarget === e.target) setIsDraggingFiles(false);
+                }}
+                onDrop={(e) => {
+                  const files = Array.from(e.dataTransfer?.files || []);
+                  if (files.length > 0) {
+                    e.preventDefault();
+                    setIsDraggingFiles(false);
+                    void uploadBrowserFiles(files);
+                  }
+                }}
+              >
+                {isDraggingFiles && (
+                  <div className="drop-overlay" aria-hidden="true">
+                    <div className="drop-overlay-card">
+                      <Paperclip size={20} />
+                      <span>Drop files or images to attach to this thread</span>
+                    </div>
+                  </div>
+                )}
+                <div className="stream-col">
+                  <div className="stream-scroll" ref={streamRef} onScroll={handleStreamScroll}>
+                    <Stream
+                      thread={activeThread}
+                      showReasoning={Boolean(settings?.show_reasoning)}
+                      showToolTurns={Boolean(settings?.show_tool_turns)}
+                      liveActivity={liveActivity}
+                      onAbort={async () => {
+                        await api.abortThread(activeThread.id);
+                        notify("Stopping run…");
+                      }}
+                      onContinue={async () => {
+                        stickToBottomRef.current = true;
+                        try {
+                          await api.sendMessage(activeThread.id, {
+                            prompt: "Continue from where the previous run stopped.",
+                            mode: "send",
+                            model: activeModelRef.current || activeThread.model,
+                            effort: activeEffortRef.current || activeThread.effort,
+                          });
+                          await refreshActiveDetails(activeThread.id);
+                          requestAnimationFrame(() => scrollToBottom(true));
+                        } catch (err) {
+                          notify(err instanceof Error ? err.message : "Failed to continue run");
+                        }
+                      }}
+                      onSignIn={() => setOnboardingDismissed(false)}
+                      onRunCommand={handleRunInTerminal}
+                      onCopyCode={() => notify("Copied to clipboard")}
+                      onOpenArtifact={(name) => {
+                        setSelectedArtifact(name);
+                        setInspectorOpen(true);
+                        setInspectorTab("artifacts");
+                      }}
+                      onStarterPrompt={(txt) => setPrompt(txt)}
+                      onWakeTimer={async (timerId) => {
+                        try {
+                          await api.wakeTimer(activeThread.id, timerId);
+                          notify("Waking agent now…");
+                          await refreshActiveDetails(activeThread.id);
+                        } catch (err) {
+                          notify(err instanceof Error ? err.message : "Failed waking timer");
+                        }
+                      }}
+                      onCancelTimer={async (timerId) => {
+                        try {
+                          await api.cancelTimer(activeThread.id, timerId);
+                          notify("Timer cancelled");
+                          await refreshActiveDetails(activeThread.id);
+                          setThreads(await api.listThreads());
+                        } catch (err) {
+                          notify(err instanceof Error ? err.message : "Failed cancelling timer");
+                        }
+                      }}
+                    />
+                  </div>
+                  {showJumpBottom && (
+                    <button
+                      type="button"
+                      className="jump-bottom-btn"
+                      onClick={() => {
+                        stickToBottomRef.current = true;
+                        setShowJumpBottom(false);
+                        scrollToBottom(false);
+                      }}
+                    >
+                      ↓ Jump to latest
+                    </button>
+                  )}
+                </div>
+
+                {/* ── Composer (Concept 02: Floating Paper Capsule) ───────── */}
+                <div className="composer-wrap">
+                  <div className="composer-box">
+                    <StepChecklist
+                      steps={activeThread.steps || []}
+                      isRunning={isRunning}
+                      onClear={async () => {
+                        const tid = activeThread.id;
+                        setActiveThread((prev) => (prev && prev.id === tid ? { ...prev, steps: [] } : prev));
+                        await api.clearSteps(tid).catch(() => {});
+                      }}
+                    />
+                    {activeThread.pending_approval && (
+                      <div
+                        style={{
+                          margin: "0 14px 10px",
+                          padding: "11px 14px",
+                          borderRadius: 10,
+                          border: "1px solid var(--accent-pine)",
+                          background: "var(--accent-pine-soft)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                          <span
+                            style={{
+                              fontFamily: "var(--font-mono)",
+                              fontSize: 11,
+                              fontWeight: 600,
+                              color: "var(--accent-pine)",
+                              letterSpacing: "0.04em",
+                            }}
+                          >
+                            HOST CREDENTIAL APPROVAL · {activeThread.pending_approval.blocked_path}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 13, color: "var(--ink-primary)", lineHeight: 1.4 }}>
+                          {activeThread.pending_approval.reason}
+                        </div>
+                        <code
+                          style={{
+                            display: "block",
+                            fontFamily: "var(--font-mono)",
+                            fontSize: 12,
+                            padding: "6px 9px",
+                            borderRadius: 6,
+                            background: "var(--bg-white)",
+                            border: "1px solid var(--border-secondary)",
+                            color: "var(--ink-primary)",
+                            whiteSpace: "pre-wrap",
+                            wordBreak: "break-all",
+                            maxHeight: 84,
+                            overflowY: "auto",
+                          }}
+                        >
+                          {activeThread.pending_approval.command}
+                        </code>
+                        <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                          <button
+                            type="button"
+                            className="ghost-btn"
+                            disabled={approvingId === activeThread.pending_approval.id}
+                            style={{ height: 30, fontSize: 12.5 }}
+                            onClick={async () => {
+                              const apr = activeThread.pending_approval;
+                              if (!apr) return;
+                              await api.denyHostCommand(activeThread.id, apr.id).catch(() => {});
+                              setActiveThread((prev) =>
+                                prev?.pending_approval?.id === apr.id ? { ...prev, pending_approval: null } : prev,
+                              );
+                              notify("Host approval dismissed");
+                            }}
+                          >
+                            Dismiss
+                          </button>
+                          <button
+                            type="button"
+                            className="ghost-btn"
+                            disabled={approvingId === activeThread.pending_approval.id}
+                            style={{ height: 30, fontSize: 12.5 }}
+                            title="Enable Trust Mode globally so future gh/gcloud/ssh/aws commands run without asking, then run this command now"
+                            onClick={async () => {
+                              const apr = activeThread.pending_approval;
+                              if (!apr) return;
+                              setApprovingId(apr.id);
+                              try {
+                                await toggleTrustMode(true);
+                                const res = await api.approveHostCommand(activeThread.id, apr.id);
+                                notify(
+                                  res.ok
+                                    ? "Trust Mode enabled & command ran: continuing"
+                                    : `Trust Mode enabled (command exited ${res.exit_code}): continuing`,
+                                );
+                                await refreshActiveDetails(activeThread.id);
+                              } catch (err) {
+                                notify(err instanceof Error ? err.message : "Failed enabling Trust Mode");
+                              } finally {
+                                setApprovingId(null);
+                              }
+                            }}
+                          >
+                            <Zap size={12} />
+                            <span>Enable Trust &amp; run</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="send-btn"
+                            disabled={approvingId === activeThread.pending_approval.id}
+                            style={{ height: 30, fontSize: 12.5, padding: "0 12px" }}
+                            onClick={async () => {
+                              const apr = activeThread.pending_approval;
+                              if (!apr) return;
+                              setApprovingId(apr.id);
+                              try {
+                                const res = await api.approveHostCommand(activeThread.id, apr.id);
+                                notify(
+                                  res.ok
+                                    ? "Ran once on host: agent continuing"
+                                    : `Host command exited ${res.exit_code}: agent continuing`,
+                                );
+                                await refreshActiveDetails(activeThread.id);
+                              } catch (err) {
+                                notify(err instanceof Error ? err.message : "Approval failed");
+                              } finally {
+                                setApprovingId(null);
+                              }
+                            }}
+                          >
+                            {approvingId === activeThread.pending_approval.id
+                              ? "Running on host…"
+                              : "Approve & run once on host"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {(activeThread.queued_prompts || []).length > 0 && (
+                      <div className="queued-tray">
+                        <div className="queued-tray-head">
+                          <span>
+                            Queued ({activeThread.queued_prompts!.length}) ·{" "}
+                            {isWaiting ? "Waiting on timer" : "Waiting on active run"}
+                          </span>
+                        </div>
+                        {activeThread.queued_prompts!.map((qp, qIdx) => (
+                          <div key={qIdx} className="queued-tray-row">
+                            <span className="queued-tray-text">{qp}</span>
+                            <button
+                              type="button"
+                              className="queued-tray-rm"
+                              title="Remove queued message"
+                              onClick={async () => {
+                                await api.deleteQueuedMessage(activeThread.id, qIdx);
+                                await refreshActiveDetails(activeThread.id);
+                              }}
+                            >
+                              ×
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {(activeThread.pending_shell_events || []).length > 0 && (() => {
+                      const evs = activeThread.pending_shell_events || [];
+                      const last = evs[evs.length - 1];
+                      const hasErr = evs.some((e) => e.exit_code !== 0);
+                      const shortCmd = (last?.command || "shell").slice(0, 44);
+                      return (
+                        <div className={`shell-ctx-pill ${hasErr ? "is-err" : ""}`}>
+                          <span className="shell-ctx-dot" />
+                          <span className="shell-ctx-text">
+                            Terminal {hasErr ? "error" : "output"} attached to next message
+                            {evs.length > 1 ? ` (${evs.length} cmds)` : ` · ${shortCmd}`}
+                            {last ? ` (exit ${last.exit_code})` : ""}
+                          </span>
+                          <button
+                            type="button"
+                            className="shell-ctx-x"
+                            title="Don't attach terminal output to next message"
+                            onClick={async () => {
+                              const tid = activeThread.id;
+                              setActiveThread((prev) => (prev && prev.id === tid ? { ...prev, pending_shell_events: [] } : prev));
+                              await api.clearPendingShell(tid).catch(() => {});
+                            }}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      );
+                    })()}
+
+                    {attachments.length > 0 && (
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: "12px 16px 0" }}>
+                        {attachments.map((a, idx) => (
+                          <span
+                            key={idx}
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 6,
+                              padding: "3px 10px",
+                              borderRadius: 999,
+                              background: "var(--accent-pine-soft)",
+                              color: "var(--accent-pine)",
+                              fontFamily: "var(--font-mono)",
+                              fontSize: 12,
+                            }}
+                          >
+                            <span>{a}</span>
+                            <button type="button" onClick={() => setAttachments((p) => p.filter((_, i) => i !== idx))}>
+                              ×
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {attachedFiles.length > 0 && (
+                      <div className="composer-img-strip">
+                        {attachedFiles.map((att) =>
+                          att.kind === "image" && att.data_url ? (
+                            <div key={att.name} className="composer-img-thumb" title={`${att.display_name} (${fmtBytes(att.size_bytes)})`}>
+                              <img src={att.data_url} alt={att.display_name} />
+                              <button
+                                type="button"
+                                className="composer-img-x"
+                                title={`Remove ${att.display_name}`}
+                                onClick={() => setAttachedFiles((prev) => prev.filter((x) => x.name !== att.name))}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          ) : (
+                            <div key={att.name} className="composer-file-chip" title={`${att.path}\n${att.mime_type} · ${fmtBytes(att.size_bytes)}`}>
+                              <FileText size={13} />
+                              <span className="composer-file-name">{att.display_name}</span>
+                              <span className="composer-file-sz">{fmtBytes(att.size_bytes)}</span>
+                              <button
+                                type="button"
+                                className="composer-file-x"
+                                title={`Remove ${att.display_name}`}
+                                onClick={() => setAttachedFiles((prev) => prev.filter((x) => x.name !== att.name))}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          ),
+                        )}
+                      </div>
+                    )}
+
+                    {!cloudStatus?.signed_in && (
+                      <div className="signed-out-bar">
+                        <span>
+                          <strong>Preview mode</strong> · Sign in to One AI Company to run agents in this workspace.
+                        </span>
+                        <button
+                          type="button"
+                          className="send-btn"
+                          style={{ height: 30, padding: "0 14px", fontSize: 12.5, whiteSpace: "nowrap", flexShrink: 0 }}
+                          onClick={() => setOnboardingDismissed(false)}
+                        >
+                          Sign in →
+                        </button>
+                      </div>
+                    )}
+                    <textarea
+                      className="composer-textarea"
+                      rows={2}
+                      value={prompt}
+                      onChange={(e) => setPrompt(e.target.value)}
+                      onPaste={(e) => {
+                        const items = Array.from(e.clipboardData?.items || []);
+                        const pastedFiles = items
+                          .filter((it) => it.kind === "file")
+                          .map((it) => it.getAsFile())
+                          .filter((f): f is File => f !== null);
+                        if (pastedFiles.length > 0) {
+                          e.preventDefault();
+                          void uploadBrowserFiles(pastedFiles);
+                          return;
+                        }
+                        const plain = e.clipboardData?.getData("text/plain") || "";
+                        if (plain.length >= 32 * 1024 && new Blob([plain]).size >= 32 * 1024) {
+                          e.preventDefault();
+                          void attachLargeTextPaste(plain);
+                        }
+                      }}
+                      placeholder={
+                        isWaiting
+                          ? "Queue a follow-up for when the timer fires…"
+                          : isRunning
+                            ? "Queue a follow-up or steer the active run…"
+                            : "Ask anything in this workspace…"
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                          e.preventDefault();
+                          handleSend(isRunning ? "steer" : "send");
+                        } else if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          handleSend(isRunning || isWaiting ? "queue" : "send");
+                        }
+                      }}
+                    />
+
+                    <div className="composer-bar">
+                      <div className="composer-controls">
+                        <div className="capsule-pill">
+                          <FlatSelect
+                            value={activeThread.model}
+                            direction="up"
+                            minMenuWidth={256}
+                            options={models.map((m) => ({
+                              value: m.id,
+                              label: m.label,
+                              meta: m.provider,
+                            }))}
+                            onChange={async (val) => {
+                              const tid = activeThread.id;
+                              activeModelRef.current = val;
+                              setActiveThread((prev) => (prev && prev.id === tid ? { ...prev, model: val } : prev));
+                              const updated = await api.patchThread(tid, { model: val });
+                              setActiveThread((prev) => (prev && prev.id === tid ? { ...prev, ...updated } : prev));
+                              await refreshActiveDetails(tid);
+                              notify(`Model: ${val}`);
+                            }}
+                          />
+                        </div>
+
+                        <div className={`capsule-pill ${(activeThread.effort || "auto") === "auto" ? "is-pine" : ""}`}>
+                          <FlatSelect
+                            value={activeThread.effort || "auto"}
+                            direction="up"
+                            minMenuWidth={230}
+                            options={[
+                              { value: "auto", label: "Auto", meta: "fucking trust us" },
+                              { value: "low", label: "Low", meta: "fastest" },
+                              { value: "medium", label: "Medium", meta: "balanced" },
+                              { value: "high", label: "High", meta: "deep" },
+                              { value: "xhigh", label: "XHigh", meta: "max depth" },
+                            ]}
+                            onChange={async (val) => {
+                              const tid = activeThread.id;
+                              activeEffortRef.current = val;
+                              setActiveThread((prev) => (prev && prev.id === tid ? { ...prev, effort: val } : prev));
+                              const updated = await api.patchThread(tid, { effort: val });
+                              setActiveThread((prev) => (prev && prev.id === tid ? { ...prev, ...updated } : prev));
+                              await refreshActiveDetails(tid);
+                            }}
+                          />
+                        </div>
+
+                        <button
+                          type="button"
+                          className={`capsule-chip ${skillsOpen ? "is-open" : ""}`}
+                          onClick={() => setSkillsOpen((v) => !v)}
+                          title="Inspect discovered SKILL.md files"
+                        >
+                          Skills {skills.filter((s) => s.loaded).length}/{skills.length}
+                        </button>
+
+                        <input
+                          ref={fileInputRef}
+                          type="file"
+                          multiple
+                          style={{ display: "none" }}
+                          onChange={(e) => {
+                            const files = Array.from(e.target.files || []);
+                            e.target.value = "";
+                            if (files.length > 0) void uploadBrowserFiles(files);
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="capsule-chip"
+                          onClick={() => fileInputRef.current?.click()}
+                          title="Attach any file or image (or drag & drop / paste ⌘V)"
+                        >
+                          <Paperclip size={12} />
+                          <span>Attach</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          className={`capsule-chip ${settings?.trust_mode ? "is-trust" : ""}`}
+                          onClick={() => void toggleTrustMode()}
+                          title={
+                            settings?.trust_mode
+                              ? "Trust Mode ON: bash uses your Mac's gh/gcloud/aws/ssh credentials without approval prompts (read-only folders & secret redaction stay enforced). Click to switch back to Sandboxed."
+                              : "Sandboxed Mode: host credentials require per-command approval. Click to enable Trust / Bypass Mode."
+                          }
+                        >
+                          {settings?.trust_mode ? <Zap size={12} /> : <Shield size={12} />}
+                          <span>{settings?.trust_mode ? "Trust" : "Sandboxed"}</span>
+                        </button>
+
+                        {skillsOpen && (
+                          <div
+                            style={{
+                              position: "absolute",
+                              bottom: 42,
+                              left: isFocusSplit ? "auto" : 0,
+                              right: isFocusSplit ? 0 : "auto",
+                              width: 340,
+                              maxWidth: "calc(100vw - 48px)",
+                              maxHeight: 280,
+                              overflowY: "auto",
+                              background: "var(--bg-white)",
+                              border: "1px solid var(--border-primary)",
+                              borderRadius: 12,
+                              boxShadow: "0 16px 36px rgba(20,25,23,0.14)",
+                              padding: 12,
+                              zIndex: 60,
+                            }}
+                          >
+                            <div
+                              style={{
+                                fontFamily: "var(--font-mono)",
+                                fontSize: 12,
+                                color: "var(--accent-pine)",
+                                fontWeight: 600,
+                                paddingBottom: 8,
+                                borderBottom: "1px solid var(--border-secondary)",
+                              }}
+                            >
+                              DISCOVERED SKILL.MD (~35 TOK/SKILL)
+                            </div>
+                            {skills.length === 0 ? (
+                              <div style={{ padding: "10px 0", fontSize: 13.5, color: "var(--ink-muted)" }}>
+                                No SKILL.md files found in ~/.agents/skills or this workspace.
+                              </div>
+                            ) : (
+                              skills.map((s) => (
+                                <div key={s.name} style={{ padding: "8px 0", borderBottom: "1px solid var(--border-faint)" }}>
+                                  <div style={{ display: "flex", justifyContent: "space-between", fontFamily: "var(--font-mono)", fontSize: 12.5 }}>
+                                    <strong>{s.name}</strong>
+                                    <span style={{ color: s.loaded ? "var(--accent-pine)" : "var(--ink-soft)" }}>
+                                      {s.loaded ? "LOADED" : "INDEXED"}
+                                    </span>
+                                  </div>
+                                  <div style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>{s.description}</div>
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="composer-actions">
+                        {isRunning ? (
+                          <>
+                            <button
+                              type="button"
+                              className="capsule-action-ghost"
+                              onClick={() => handleSend("queue")}
+                              title="Queue for next turn (Enter)"
+                            >
+                              Queue
+                            </button>
+                            <button
+                              type="button"
+                              className="capsule-action-pine"
+                              onClick={() => handleSend("steer")}
+                              title="Steer current run (⌘Enter)"
+                            >
+                              Steer
+                            </button>
+                            <button
+                              type="button"
+                              className="capsule-stop-circle"
+                              onClick={async () => {
+                                await api.abortThread(activeThread.id);
+                                notify("Stopping run…");
+                              }}
+                              title="Stop active run"
+                              aria-label="Stop active run"
+                            >
+                              <Square size={12} fill="currentColor" />
+                            </button>
+                          </>
+                        ) : isWaiting ? (
+                          <>
+                            <button
+                              type="button"
+                              className="capsule-action-ghost"
+                              onClick={() => handleSend("send")}
+                              title="Wake timer and send now (⌘Enter)"
+                            >
+                              Wake
+                            </button>
+                            <button
+                              type="button"
+                              className="capsule-action-pine"
+                              onClick={() => handleSend("queue")}
+                              title="Queue for when timer fires (Enter)"
+                            >
+                              Queue
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className={`capsule-send-circle ${prompt.trim() || attachedFiles.length > 0 ? "is-ready" : ""}`}
+                            onClick={() => handleSend("send")}
+                            title="Send (Enter)"
+                            aria-label="Send message"
+                          >
+                            <ArrowUp size={16} strokeWidth={2.2} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* ── Collapsible Terminal Drawer ──────────────────────────── */}
+              {terminalOpen && (() => {
+                const pendingEvs = activeThread.pending_shell_events || [];
+                const lastEv = pendingEvs[pendingEvs.length - 1];
+                const lastFailed = pendingEvs.some((e) => e.exit_code !== 0);
+                const canSendTerm =
+                  !shellRunning &&
+                  (pendingEvs.length > 0 ||
+                    (termTab === "shell" && terminalText.trim().length > 0 && !terminalText.startsWith("# Local shell in")));
+                return (
+                <section className="term-drawer">
+                  <div className="term-bar">
+                    <div style={{ display: "flex", gap: 16, alignItems: "center" }}>
+                      {(["shell", "bash", "logs", "events"] as const).map((t) => (
+                        <button
+                          key={t}
+                          type="button"
+                          onClick={() => setTermTab(t)}
+                          style={{
+                            color: termTab === t ? "var(--accent-pine)" : "var(--ink-muted)",
+                            fontWeight: termTab === t ? 600 : 400,
+                          }}
+                        >
+                          {t === "shell"
+                            ? "local shell"
+                            : t === "bash"
+                              ? "agent bash"
+                              : t === "logs"
+                                ? "session/logs/"
+                                : "events.jsonl"}
+                        </button>
+                      ))}
+                      {shellRunning && (
+                        <span style={{ color: "var(--accent-pine)", fontSize: 12 }}>running…</span>
+                      )}
+                    </div>
+                    <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+                      {canSendTerm && (
+                        <button
+                          type="button"
+                          className={`term-send-btn ${lastFailed ? "is-err" : ""}`}
+                          title="Feed this local shell output directly to the agent now"
+                          onClick={async () => {
+                            const tid = activeThread.id;
+                            const mode: "send" | "queue" | "steer" = isRunning ? "steer" : "send";
+                            let nextPrompt: string;
+                            if (pendingEvs.length > 0) {
+                              nextPrompt = lastFailed
+                                ? `Fix the error from my recent local shell run (${lastEv?.command || "command"}, exit ${lastEv?.exit_code ?? 1}).`
+                                : `Review the output from my recent local shell run (${lastEv?.command || "command"}) and continue.`;
+                            } else {
+                              const snippet = terminalText.slice(-2200);
+                              nextPrompt = `Here is the recent local shell output:\n\`\`\`\n${snippet}\n\`\`\`\nPlease inspect and fix any issue.`;
+                            }
+                            try {
+                              await api.sendMessage(tid, {
+                                prompt: nextPrompt,
+                                mode,
+                                model: activeModelRef.current || activeThread.model,
+                                effort: activeEffortRef.current || activeThread.effort,
+                              });
+                              notify(lastFailed ? "Sent terminal error to agent" : "Sent terminal output to agent");
+                              await refreshActiveDetails(tid);
+                              requestAnimationFrame(() => scrollToBottom(true));
+                            } catch (err) {
+                              notify(err instanceof Error ? err.message : "Failed sending terminal output");
+                            }
+                          }}
+                        >
+                          {lastFailed ? "Fix with agent →" : "Send to agent →"}
+                        </button>
+                      )}
+                      <button type="button" onClick={() => setTerminalOpen(false)}>
+                        ✕
+                      </button>
+                    </div>
+                  </div>
+                  <div className="term-body" ref={termBodyRef}>
+                    {terminalText}
+                  </div>
+                  {termTab === "shell" && (
+                    <form
+                      className="term-input-row"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const cmd = shellInput.trim();
+                        if (!cmd || shellRunning) return;
+                        setShellInput("");
+                        handleRunInTerminal(cmd);
+                      }}
+                    >
+                      <span className="term-prompt">$</span>
+                      <input
+                        className="term-input"
+                        value={shellInput}
+                        disabled={shellRunning}
+                        onChange={(e) => setShellInput(e.target.value)}
+                        placeholder={`Run command in ${activeThread.branch || activeThread.project_name}…`}
+                      />
+                    </form>
+                  )}
+                </section>
+                );
+              })()}
+            </>
+          )}
+        </main>
+
+        {inspectorOpen && activeThread && !activeAgent && (
+          <Inspector
+            thread={activeThread}
+            transcript={transcript}
+            artifacts={artifacts}
+            selectedArtifact={selectedArtifact}
+            onSelectArtifact={setSelectedArtifact}
+            onRefreshArtifacts={() => {
+              api.listArtifacts(activeThread.id).then((r) => setArtifacts(r.artifacts)).catch(() => {});
+            }}
+            activeTab={inspectorTab}
+            onTabChange={setInspectorTab}
+            onAddNote={(note) => {
+              setAttachments((p) => [...p, note]);
+              notify("Added note to composer");
+            }}
+            onOpenEditor={() => nativeOpenEditor(activeThread.workspace_path)}
+            onCommit={async (msg) => {
+              try {
+                const res = await api.commit(activeThread.id, msg);
+                notify(`Committed ${res.sha}`);
+                await refreshActiveDetails(activeThread.id);
+              } catch (err) {
+                notify(err instanceof Error ? err.message : "Commit failed");
+              }
+            }}
+            onOpenPr={async () => {
+              try {
+                const res = await api.openPr(activeThread.id, activeThread.title, true);
+                notify(`Opened Draft PR: ${res.pr_url}`);
+                await refreshActiveDetails(activeThread.id);
+              } catch (err) {
+                notify(err instanceof Error ? err.message : "Open PR failed");
+              }
+            }}
+            onPrune={async (index) => {
+              const res = await api.pruneTranscript(activeThread.id, index);
+              setTranscript(res.entries);
+              notify(`Pruned ${(res.bytes_saved / 1000).toFixed(1)} KB from transcript.json`);
+            }}
+            onRollback={async () => {
+              const res = await api.rollbackTranscript(activeThread.id);
+              setTranscript(res.entries);
+              notify("Rolled back to transcript.last_good.json");
+            }}
+            onNotify={notify}
+            savingsConfig={savingsConfig}
+          />
+        )}
+
+        {voiceOpen && (
+          <VoiceCopilotPane
+            config={voiceConfig}
+            status={voiceCopilot.status}
+            errorMessage={voiceCopilot.errorMessage}
+            micMuted={voiceCopilot.micMuted}
+            vadEnabled={voiceCopilot.vadEnabled}
+            vadStats={voiceCopilot.vadStats}
+            usage={voiceCopilot.usage}
+            speaking={voiceCopilot.speaking}
+            acting={voiceCopilot.acting}
+            autoReport={voiceAutoReport}
+            onToggleAutoReport={() => setVoiceAutoReport((v) => !v)}
+            onToggleVad={voiceCopilot.toggleVad}
+            model={voiceModel}
+            onModelChange={setVoiceModel}
+            voice={voiceName}
+            onVoiceChange={setVoiceName}
+            personality={voicePersonality}
+            onPersonalityChange={(p) => {
+              setVoicePersonality(p);
+              try {
+                localStorage.setItem("ofch_voice_personality", p);
+                if (p === "gloves_off") localStorage.setItem("ofch_voice_easter_unlocked", "1");
+              } catch {
+                /* ignore */
+              }
+              if (p === "gloves_off") {
+                if (voiceName === "Aoede") setVoiceName("Fenrir");
+                notify("Gloves are off, baby! R-Rated Voice Director active.");
+              } else {
+                notify("Voice Director switched back to Default.");
+              }
+            }}
+            deviceId={voiceDeviceId}
+            onDeviceIdChange={setVoiceDeviceId}
+            devices={voiceDevices}
+            transcript={voiceCopilot.transcript}
+            metrics={voiceCopilot.metrics}
+            runningThreads={runningThreads}
+            onSelectThread={(tid) => {
+              setActiveAgent(null);
+              void openThread(tid);
+            }}
+            onConnect={() => void voiceCopilot.connect()}
+            onDisconnect={voiceCopilot.disconnect}
+            onToggleMute={voiceCopilot.toggleMute}
+            onSendText={voiceCopilot.sendText}
+            onClearTranscript={voiceCopilot.clearTranscript}
+            getAudioLevel={voiceCopilot.getAudioLevel}
+            onClose={() => setVoiceOpen(false)}
+          />
+        )}
+      </div>
+
+      {/* ── Add Folder Fallback Modal (Browser mode) ──────────────────────── */}
+      {addFolderOpen && (
+        <div className="modal-backdrop" onClick={(e) => e.target === e.currentTarget && setAddFolderOpen(false)}>
+          <div className="modal-card">
+            <h2 style={{ margin: 0, fontFamily: "var(--font-serif)", fontWeight: 400, fontSize: 26 }}>
+              Add project folder
+            </h2>
+            <input
+              autoFocus
+              className="field-input"
+              value={folderPathInput}
+              onChange={(e) => setFolderPathInput(e.target.value)}
+              placeholder="/Users/you/path/to/repo"
+              onKeyDown={(e) => e.key === "Enter" && folderPathInput.trim() && finishAddProject(folderPathInput)}
+            />
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" className="ghost-btn" onClick={() => setAddFolderOpen(false)}>
+                Cancel
+              </button>
+              <button type="button" className="send-btn" onClick={() => folderPathInput.trim() && finishAddProject(folderPathInput)}>
+                Add folder
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {pendingDeleteProject && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => e.target === e.currentTarget && setPendingDeleteProject(null)}
+        >
+          <div className="modal-card" style={{ maxWidth: 440 }}>
+            <h2 style={{ margin: 0, fontFamily: "var(--font-serif)", fontWeight: 400, fontSize: 25 }}>
+              Remove “{pendingDeleteProject.project.name}”?
+            </h2>
+            <p style={{ margin: 0, fontSize: 13.5, color: "var(--ink-muted)", lineHeight: 1.55 }}>
+              This removes <strong>{pendingDeleteProject.project.name}</strong> and its{" "}
+              <strong>
+                {pendingDeleteProject.threadCount} thread{pendingDeleteProject.threadCount === 1 ? "" : "s"}
+              </strong>{" "}
+              from the sidebar. Your local files at{" "}
+              <code style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>{pendingDeleteProject.project.path}</code>{" "}
+              are never modified or deleted.
+            </p>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+              <button type="button" className="ghost-btn" onClick={() => setPendingDeleteProject(null)}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="danger-btn"
+                onClick={() => void finishDeleteProject(pendingDeleteProject.project)}
+              >
+                Remove folder
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {settingsOpen && settings && (
+        <SettingsModal
+          settings={settings}
+          models={models}
+          cloudStatus={cloudStatus}
+          onSave={async (patch) => {
+            const updated = await api.patchSettings(patch);
+            setSettings(updated);
+            document.documentElement.setAttribute("data-theme", updated.theme || "light");
+            await refreshCloud();
+            notify("Settings saved locally");
+          }}
+          onOpenCloudLogin={openSignInScreen}
+          onCloudSignOut={async () => {
+            await api.cloudSignOut();
+            setSettings(await api.getSettings());
+            setSettingsOpen(false);
+            setOnboardingDismissed(false);
+            await refreshCloud();
+            notify("Signed out of One AI Cloud");
+          }}
+          onSyncCloudSkills={async () => {
+            try {
+              const r = await api.cloudSyncSkills();
+              if (activeThread) await refreshActiveDetails(activeThread.id);
+              notify(`Synced ${r.count} company skills`);
+            } catch (err) {
+              notify(err instanceof Error ? err.message : "Skill sync failed");
+            }
+          }}
+          onClose={() => setSettingsOpen(false)}
+        />
+      )}
+
+      {!daemonError && settings && cloudLoaded && !onboardingDismissed && (() => {
+        const ob = computeOnboardingState(settings, cloudStatus);
+        if (!ob.needsOnboarding) return null;
+        return (
+          <OnboardingScreen
+            onboarding={ob}
+            settings={settings}
+            cloudStatus={cloudStatus}
+            hasExistingThreads={threads.length > 0}
+            onAuthComplete={async () => {
+              setSettings(await api.getSettings());
+              await refreshCloud();
+              notify("Signed in to One AI Cloud");
+            }}
+            onRefreshCloud={async () => {
+              setSettings(await api.getSettings());
+              await refreshCloud();
+            }}
+            onSaveSettings={async (patch) => {
+              const updated = await api.patchSettings(patch);
+              setSettings(updated);
+              await refreshCloud();
+              const liveModels = await api.models().catch(() => null);
+              if (liveModels && liveModels.length > 0) setModels(liveModels);
+              notify("Provider configured: ready to run");
+            }}
+            onSignOut={async () => {
+              await api.cloudSignOut();
+              setSettings(await api.getSettings());
+              await refreshCloud();
+              notify("Signed out");
+            }}
+            onSkip={() => setOnboardingDismissed(true)}
+          />
+        );
+      })()}
+
+      {promoteProject !== undefined && (
+        <PromoteAutopilotModal
+          project={promoteProject}
+          models={models}
+          onPromoted={async (slug) => {
+            await refreshCloud();
+            await selectCloudAgent(slug);
+            notify("Promoted repo to 24/7 Cloud Autopilot");
+          }}
+          onClose={() => setPromoteProject(undefined)}
+        />
+      )}
+
+      {remoteModalOpen && (
+        <RemoteModal
+          status={remoteStatus}
+          onStatusChange={setRemoteStatus}
+          onOpenCloudLogin={openSignInScreen}
+          onNotify={notify}
+          onClose={() => setRemoteModalOpen(false)}
+        />
+      )}
+
+      {cmdkOpen && (
+        <CommandPalette
+          actions={paletteActions}
+          activeThreadId={activeThread?.id || null}
+          activeThreadTitle={activeThread?.title}
+          onJumpToSessionMatch={(m) => void handleJumpToSessionMatch(m)}
+          onClose={() => setCmdkOpen(false)}
+        />
+      )}
+
+      {voiceRequest && (
+        <div className="modal-backdrop">
+          <div className="modal-card" style={{ maxWidth: 480 }} role="dialog" aria-label={voiceRequest.title}>
+            <div style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: "var(--accent-pine)", fontWeight: 600 }}>
+              REQUESTED BY VOICE
+            </div>
+            <h2 style={{ margin: 0, fontFamily: "var(--font-serif)", fontWeight: 400, fontSize: 25 }}>
+              {voiceRequest.title}
+            </h2>
+            <div style={{ fontSize: 13.5, color: "var(--ink-muted)", overflowWrap: "anywhere" }}>{voiceRequest.target}</div>
+            <div
+              style={{
+                maxHeight: 220,
+                overflowY: "auto",
+                padding: "10px 12px",
+                borderRadius: 8,
+                border: "1px solid var(--border-secondary)",
+                fontSize: 14,
+                lineHeight: 1.5,
+                whiteSpace: "pre-wrap",
+                overflowWrap: "anywhere",
+              }}
+            >
+              {voiceRequest.detail}
+            </div>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+              <button
+                type="button"
+                className="ghost-btn"
+                disabled={voiceRequestBusy}
+                onClick={() => void settleVoiceRequest(false)}
+              >
+                Dismiss
+              </button>
+              <button
+                type="button"
+                className="send-btn"
+                disabled={voiceRequestBusy}
+                onClick={() => void settleVoiceRequest(true)}
+              >
+                {voiceRequestBusy ? "Working…" : voiceRequest.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {toast && <div className="toast">{toast}</div>}
+    </div>
+  );
+}

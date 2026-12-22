@@ -1,0 +1,38 @@
+{
+  "name": "oneai-harness",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "One AI Harness — Compiled native macOS thin local executor for One AI Company (Tauri v2 + Rust + React)",
+  "scripts": {
+    "dev": "node scripts/sync-vad-assets.mjs && vite",
+    "build": "node scripts/sync-vad-assets.mjs && tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "tauri": "tauri",
+    "tauri:dev": "tauri dev",
+    "tauri:build": "tauri build",
+    "test:rust": "cd src-tauri && cargo test",
+    "release:macos": "bash scripts/release-macos.sh"
+  },
+  "dependencies": {
+    "@ricky0123/vad-web": "^0.0.31",
+    "@tauri-apps/api": "^2.2.0",
+    "lucide-react": "^0.475.0",
+    "mermaid": "^13.0.0",
+    "onnxruntime-web": "^1.31.1",
+    "qrcode": "^1.5.4",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-markdown": "^10.1.0",
+    "remark-gfm": "^4.0.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.2.7",
+    "@types/qrcode": "^1.5.6",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0"
+  }
+}

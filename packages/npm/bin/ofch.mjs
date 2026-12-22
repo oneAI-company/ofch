@@ -1,0 +1,2327 @@
+#!/usr/bin/env node
+/**
+ * OFCH (One Fucking Cheap Harness) - Thin local executor CLI for One AI Company Cloud.
+ * Zero proprietary prompts, thresholds, or compaction algorithms live in this client;
+ * every turn orchestrates via POST /api/v1/agent/step with per-session HMAC-SHA256 signing.
+ */
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import readline from "node:readline";
+import { spawn, spawnSync } from "node:child_process";
+
+const VERSION = "0.2.0";
+const DEFAULT_API_URL = "https://ofch.oneai.company";
+const DEFAULT_MODEL = "gemini-4-neon";
+const DEFAULT_MAX_TURNS = 40;
+const MAX_OUTPUT_CHARS = 12_000;
+
+// --- Terminal styling & Halftone Themes (light- & dark-terminal safe) ---
+const IS_TTY = Boolean(process.stdout.isTTY);
+const IS_ERR_TTY = Boolean(process.stderr.isTTY);
+const USE_COLOR = IS_TTY && !process.env.NO_COLOR && process.env.TERM !== "dumb";
+const USE_ERR_COLOR = IS_ERR_TTY && !process.env.NO_COLOR && process.env.TERM !== "dumb";
+
+const THEMES = {
+  pine: {
+    label: "pine",
+    desc: "One AI signature emerald (default)",
+    accent: "38;2;27;107;78",
+    badgeBg: "48;2;27;77;62",
+    halftone: [
+      null,
+      [215, 236, 227],
+      [167, 217, 198],
+      [92, 179, 146],
+      [41, 134, 99],
+      [20, 83, 61],
+    ],
+    lightFg: "38;2;225;250;240",
+    darkFg: "38;2;20;70;52",
+  },
+  ice: {
+    label: "ice",
+    desc: "Glacier cyan halftone (butterfly)",
+    accent: "38;2;14;116;144",
+    badgeBg: "48;2;12;74;110",
+    halftone: [
+      null,
+      [224, 242, 254],
+      [186, 230, 253],
+      [125, 211, 252],
+      [56, 189, 248],
+      [3, 105, 161],
+    ],
+    lightFg: "38;2;240;249;255",
+    darkFg: "38;2;12;74;110",
+  },
+  amber: {
+    label: "amber",
+    desc: "Warm terracotta halftone (koi)",
+    accent: "38;2;180;83;9",
+    badgeBg: "48;2;124;45;18",
+    halftone: [
+      null,
+      [255, 237, 213],
+      [254, 215, 170],
+      [253, 186, 116],
+      [251, 146, 60],
+      [194, 65, 12],
+    ],
+    lightFg: "38;2;255;247;237",
+    darkFg: "38;2;124;45;18",
+  },
+  wine: {
+    label: "wine",
+    desc: "Dark peony rose halftone",
+    accent: "38;2;157;23;77",
+    badgeBg: "48;2;80;7;36",
+    halftone: [
+      null,
+      [252, 231, 243],
+      [251, 207, 232],
+      [249, 168, 212],
+      [244, 114, 182],
+      [157, 23, 77],
+    ],
+    lightFg: "38;2;253;242;248",
+    darkFg: "38;2;131;24;67",
+  },
+};
+
+function configDir() {
+  const base = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+  return path.join(base, "ofch");
+}
+
+function loadConfig() {
+  try {
+    const raw = fs.readFileSync(path.join(configDir(), "config.json"), "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveConfig(patch) {
+  const dir = configDir();
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const next = { ...loadConfig(), ...patch };
+  fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+  return next;
+}
+
+let activeThemeName = (() => {
+  const t = loadConfig().theme;
+  return t && THEMES[t] ? t : "pine";
+})();
+const currentTheme = () => THEMES[activeThemeName] || THEMES.pine;
+
+const s = (code, text, enabled = USE_COLOR) => (enabled ? `\x1b[${code}m${text}\x1b[0m` : String(text));
+const bold = (t, c = USE_COLOR) => s("1", t, c);
+const dim = (t, c = USE_COLOR) => s("2", t, c);
+const underline = (t, c = USE_COLOR) => s("4", t, c);
+const accent = (t, c = USE_COLOR) => s(currentTheme().accent, t, c);
+const green = (t, c = USE_COLOR) => s("32", t, c);
+const amber = (t, c = USE_COLOR) => s("33", t, c);
+const red = (t, c = USE_COLOR) => s("31", t, c);
+const cyan = (t, c = USE_COLOR) => s("36", t, c);
+const badge1 = (c = USE_COLOR) => (c ? `\x1b[${currentTheme().badgeBg}m\x1b[97m\x1b[1m 1 \x1b[0m` : "[1]");
+
+// --- Numbered Halftone Matrix Art ("1" emblem + shimmering thinking bar) ---
+const HALFTONE_ONE = [
+  "00135620",
+  "02589840",
+  "01369830",
+  "00049820",
+  "00039820",
+  "01479962",
+];
+
+function halftoneCell(level, digit, enabled = USE_COLOR) {
+  if (!level) return "  ";
+  if (!enabled) return level >= 5 ? `${digit} ` : "· ";
+  const theme = currentTheme();
+  const bucket = Math.min(5, Math.ceil(level / 2));
+  const [r, g, b] = theme.halftone[bucket];
+  const fg = bucket >= 4 ? theme.lightFg : theme.darkFg;
+  return `\x1b[48;2;${r};${g};${b}m\x1b[${fg}m${digit} \x1b[0m`;
+}
+
+function renderHalftoneEmblem(seed = 0, enabled = USE_COLOR) {
+  return HALFTONE_ONE.map((row, r) =>
+    row
+      .split("")
+      .map((ch, c) => {
+        const lvl = Number(ch);
+        if (!lvl) return "  ";
+        const digit = (lvl + r * 3 + c * 7 + seed) % 10;
+        return halftoneCell(lvl, digit, enabled);
+      })
+      .join(""),
+  );
+}
+
+function hyperlink(url, label = url, enabled = USE_COLOR) {
+  if (!enabled) return label;
+  return `\x1b]8;;${url}\x07${underline(accent(label, true), true)}\x1b]8;;\x07`;
+}
+
+function openBrowser(url) {
+  try {
+    let cmd;
+    let args;
+    if (process.platform === "darwin") {
+      cmd = "open";
+      args = [url];
+    } else if (process.platform === "win32") {
+      cmd = "cmd";
+      args = ["/c", "start", "", url];
+    } else {
+      cmd = "xdg-open";
+      args = [url];
+    }
+    const child = spawn(cmd, args, { detached: true, stdio: "ignore" });
+    child.on("error", () => {});
+    child.unref();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function startSpinner(text, stream = process.stderr, silent = false) {
+  const tty = !silent && Boolean(stream.isTTY) && !process.env.NO_COLOR && process.env.TERM !== "dumb";
+  let tick = 0;
+  let currentText = text;
+  const startedAt = Date.now();
+  if (!tty) {
+    return {
+      update(next) {
+        currentText = next;
+      },
+      stop(finalLine) {
+        if (!silent && finalLine) stream.write(`${finalLine}\n`);
+      },
+    };
+  }
+  const render = () => {
+    const secs = Math.floor((Date.now() - startedAt) / 1000);
+    const suffix = secs >= 2 ? dim(` (${secs}s)`, true) : "";
+    let bar = "";
+    for (let i = 0; i < 6; i++) {
+      const wave = Math.sin((tick - i) * 0.65);
+      const lvl = Math.max(1, Math.min(9, Math.round((wave + 1) * 4.2 + 1)));
+      const digit = (lvl + tick + i * 3) % 10;
+      bar += halftoneCell(lvl, digit, true);
+    }
+    tick++;
+    stream.write(`\r\x1b[2K${bar} ${currentText}${suffix}`);
+  };
+  render();
+  const timer = setInterval(render, 110);
+  return {
+    update(next) {
+      currentText = next;
+    },
+    stop(finalLine) {
+      clearInterval(timer);
+      stream.write("\r\x1b[2K");
+      if (finalLine) stream.write(`${finalLine}\n`);
+    },
+  };
+}
+
+function stripAnsi(str) {
+  return String(str).replace(/\x1b\]8;;.*?\x07/g, "").replace(/\x1b\[[0-9;]*m/g, "");
+}
+
+function truncateVisible(str, maxCols) {
+  if (stripAnsi(str).length <= maxCols) return str;
+  // Walk string preserving ANSI escape codes until visible length hits maxCols - 1
+  let out = "";
+  let vis = 0;
+  let i = 0;
+  while (i < str.length && vis < maxCols - 1) {
+    if (str[i] === "\x1b") {
+      const m = str.slice(i).match(/^\x1b(?:\]8;;[^\x07]*\x07|\[[0-9;]*m)/);
+      if (m) {
+        out += m[0];
+        i += m[0].length;
+        continue;
+      }
+    }
+    out += str[i++];
+    vis++;
+  }
+  return out + "…" + (USE_COLOR ? "\x1b[0m" : "");
+}
+
+function drawBox(lines) {
+  const maxCols = Math.max(48, (process.stdout.columns || 90) - 6);
+  const clipped = lines.map((l) => truncateVisible(l, maxCols));
+  const width = Math.min(maxCols, Math.max(46, ...clipped.map((l) => stripAnsi(l).length)));
+  const top = dim(`╭${"─".repeat(width + 2)}╮`);
+  const bot = dim(`╰${"─".repeat(width + 2)}╯`);
+  const body = clipped.map((l) => {
+    const pad = Math.max(0, width - stripAnsi(l).length);
+    return `${dim("│")} ${l}${" ".repeat(pad)} ${dim("│")}`;
+  });
+  return [top, ...body, bot].join("\n");
+}
+
+/**
+ * ANSI-aware word wrap with optional hanging indent for bullets/paragraphs.
+ */
+function wrapAnsiLine(str, maxWidth, firstPrefix = "", contPrefix = "") {
+  const words = str.split(/(\s+)/);
+  const lines = [];
+  let cur = firstPrefix;
+  let curLen = stripAnsi(firstPrefix).length;
+  const contLen = stripAnsi(contPrefix).length;
+
+  for (const token of words) {
+    if (!token) continue;
+    const tokLen = stripAnsi(token).length;
+    const isSpace = /^\s+$/.test(token);
+    if (isSpace) {
+      if (curLen > (lines.length === 0 ? stripAnsi(firstPrefix).length : contLen)) {
+        cur += " ";
+        curLen += 1;
+      }
+      continue;
+    }
+    if (curLen + tokLen > maxWidth && curLen > (lines.length === 0 ? stripAnsi(firstPrefix).length : contLen)) {
+      lines.push(cur.trimEnd());
+      cur = contPrefix + token;
+      curLen = contLen + tokLen;
+    } else {
+      cur += token;
+      curLen += tokLen;
+    }
+  }
+  if (cur.trim().length > 0 || lines.length === 0) {
+    lines.push(cur.trimEnd());
+  }
+  return lines;
+}
+
+/**
+ * Render a parsed markdown table as a real Unicode bordered grid with
+ * multi-line cell wrapping across the full terminal width (falling back to
+ * vertical cards only on very narrow terminals).
+ */
+function renderMarkdownTable(rawRows, styleInline, tableWidth) {
+  const splitRow = (line) =>
+    line
+      .trim()
+      .replace(/^\|/, "")
+      .replace(/\|$/, "")
+      .split("|")
+      .map((c) => c.trim());
+
+  const parsed = rawRows.map(splitRow);
+  const isSep = (cells) => cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+
+  let headers = [];
+  let dataRows = parsed;
+  if (parsed.length >= 2 && isSep(parsed[1])) {
+    headers = parsed[0];
+    dataRows = parsed.slice(2).filter((r) => !isSep(r));
+  }
+  const colCount = Math.max(headers.length, ...dataRows.map((r) => r.length));
+  if (colCount === 0) return [];
+
+  const norm = (r) => Array.from({ length: colCount }, (_, i) => styleInline(r[i] || ""));
+  const styledHeaders = headers.length ? norm(headers) : [];
+  const styledRows = dataRows.map(norm);
+
+  const borderOverhead = colCount * 3 + 1;
+  const innerBudget = tableWidth - borderOverhead;
+
+  // Only fall back to vertical cards if terminal is genuinely too narrow for a grid
+  if (innerBudget < colCount * 8) {
+    const out = [];
+    for (const r of styledRows) {
+      const title = r[0] || "";
+      const badge = r[1] ? `  ${dim("·", true)} ${dim(stripAnsi(r[1]), true)}` : "";
+      out.push(...wrapAnsiLine(`${bold(accent(stripAnsi(title), true), true)}${badge}`, tableWidth, `${accent("▪", true)} `, "  "));
+      for (let c = 2; c < colCount; c++) {
+        if (!stripAnsi(r[c]).trim()) continue;
+        const lbl = headers[c] ? `${dim(`${headers[c]}:`, true)} ` : "";
+        out.push(...wrapAnsiLine(`${lbl}${r[c]}`, tableWidth, "  ", "  "));
+      }
+      out.push("");
+    }
+    if (out.length > 0 && out[out.length - 1] === "") out.pop();
+    return out;
+  }
+
+  // Compute natural column widths, then allocate proportionally to fit full terminal width
+  const natural = Array.from({ length: colCount }, (_, c) =>
+    Math.max(
+      1,
+      styledHeaders[c] ? stripAnsi(styledHeaders[c]).length : 0,
+      ...styledRows.map((r) => stripAnsi(r[c]).length),
+    ),
+  );
+  const sumNatural = natural.reduce((a, b) => a + b, 0);
+  let widths;
+  if (sumNatural <= innerBudget) {
+    widths = natural;
+  } else {
+    // Keep compact columns (e.g. "#", "Category") at their natural width; wrap long prose columns
+    const fixedLimit = Math.max(10, Math.floor(innerBudget / (colCount + 1)));
+    widths = natural.slice();
+    const flexIndices = [];
+    let used = 0;
+    for (let c = 0; c < colCount; c++) {
+      if (natural[c] <= fixedLimit) {
+        used += natural[c];
+      } else {
+        flexIndices.push(c);
+      }
+    }
+    const remaining = Math.max(flexIndices.length * 8, innerBudget - used);
+    const flexSum = flexIndices.reduce((a, c) => a + natural[c], 0) || 1;
+    let assigned = 0;
+    for (let k = 0; k < flexIndices.length; k++) {
+      const c = flexIndices[k];
+      if (k === flexIndices.length - 1) {
+        widths[c] = Math.max(8, remaining - assigned);
+      } else {
+        const share = Math.max(8, Math.floor((remaining * natural[c]) / flexSum));
+        widths[c] = share;
+        assigned += share;
+      }
+    }
+  }
+
+  const padCell = (text, w) => {
+    const vis = stripAnsi(text).length;
+    if (vis > w) return truncateVisible(text, w);
+    return text + " ".repeat(w - vis);
+  };
+  const border = (l, m, r) => dim(`${l}${widths.map((w) => "─".repeat(w + 2)).join(m)}${r}`, true);
+  const renderGridRow = (cells, isHdr = false) => {
+    const wrappedCols = cells.map((cell, i) => {
+      const styled = isHdr ? bold(accent(stripAnsi(cell), true), true) : cell;
+      return wrapAnsiLine(styled, widths[i]);
+    });
+    const height = Math.max(1, ...wrappedCols.map((lines) => lines.length));
+    const rowLines = [];
+    for (let ln = 0; ln < height; ln++) {
+      const lineStr = wrappedCols
+        .map((colLines, i) => padCell(colLines[ln] || "", widths[i]))
+        .join(` ${dim("│", true)} `);
+      rowLines.push(`${dim("│", true)} ${lineStr} ${dim("│", true)}`);
+    }
+    return rowLines;
+  };
+
+  const out = [border("┌", "┬", "┐")];
+  if (styledHeaders.length) {
+    out.push(...renderGridRow(styledHeaders, true));
+    out.push(border("├", "┼", "┤"));
+  }
+  const hasMultilineRows = sumNatural > innerBudget;
+  for (let rIdx = 0; rIdx < styledRows.length; rIdx++) {
+    out.push(...renderGridRow(styledRows[rIdx], false));
+    if (hasMultilineRows && rIdx < styledRows.length - 1) {
+      out.push(border("├", "┼", "┤"));
+    }
+  }
+  out.push(border("└", "┴", "┘"));
+  return out;
+}
+
+/**
+ * Lightweight zero-dependency terminal markdown renderer with proper bold+code
+ * nesting, full-width multi-line tables, and word-wrapping with hanging bullet indents.
+ */
+function renderMarkdown(md, enabled = USE_COLOR) {
+  if (!md) return "";
+  if (!enabled) return md.trim();
+  const termCols = process.stdout.columns || 100;
+  const maxWidth = Math.max(56, termCols - 2);
+  const lines = md.trim().split("\n");
+  const out = [];
+  let inCode = false;
+
+  const styleCodeAndLinks = (text, isBold = false) => {
+    const parts = text.split(/(`[^`]+`)/g);
+    return parts
+      .map((seg) => {
+        if (seg.startsWith("`") && seg.endsWith("`") && seg.length >= 2) {
+          const inner = seg.slice(1, -1);
+          return isBold ? bold(accent(inner, true), true) : accent(inner, true);
+        }
+        const linked = seg
+          .replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, (_, lbl, url) => hyperlink(url, lbl, true))
+          .replace(/(^|[\s(])\*([^*\n]+?)\*(?=[\s).,;:!?]|$)/g, (_, pre, inner) => `${pre}${s("3", inner, true)}`);
+        return isBold ? bold(linked, true) : linked;
+      })
+      .join("");
+  };
+
+  const styleInline = (line) => {
+    const boldParts = line.split(/(\*\*[^*\n]+?\*\*)/g);
+    return boldParts
+      .map((seg) => {
+        if (seg.startsWith("**") && seg.endsWith("**") && seg.length > 4) {
+          return styleCodeAndLinks(seg.slice(2, -2), true);
+        }
+        return styleCodeAndLinks(seg, false);
+      })
+      .join("");
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i];
+    if (raw.trim().startsWith("```")) {
+      const lang = raw.trim().slice(3).trim();
+      if (!inCode) {
+        inCode = true;
+        out.push(dim(`  ┌─${lang ? ` ${lang} ` : ""}────────────────────`, true));
+      } else {
+        inCode = false;
+        out.push(dim("  └────────────────────────", true));
+      }
+      continue;
+    }
+    if (inCode) {
+      out.push(`${dim("  │ ", true)}${raw}`);
+      continue;
+    }
+    // Detect markdown table blocks (2+ consecutive lines containing `|`)
+    if (/^\s*\|.*\|\s*$/.test(raw)) {
+      const tableLines = [raw];
+      while (i + 1 < lines.length && /^\s*\|.*\|\s*$/.test(lines[i + 1])) {
+        tableLines.push(lines[++i]);
+      }
+      if (tableLines.length >= 2) {
+        out.push(...renderMarkdownTable(tableLines, styleInline, maxWidth));
+        continue;
+      }
+    }
+    if (raw.trim() === "") {
+      out.push("");
+      continue;
+    }
+    if (/^\s*([-*_])\1{2,}\s*$/.test(raw)) {
+      out.push(dim("─".repeat(Math.min(maxWidth, 60)), true));
+      continue;
+    }
+    const hMatch = raw.match(/^(#{1,6})\s+(.*)$/);
+    if (hMatch) {
+      const level = hMatch[1].length;
+      const styledHeading = level <= 2 ? bold(accent(hMatch[2], true), true) : bold(styleInline(hMatch[2]), true);
+      out.push(styledHeading);
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(raw)) {
+      const indent = raw.match(/^(\s*)/)[1];
+      const rest = raw.replace(/^\s*[-*]\s+/, "");
+      out.push(`${indent}${accent("•", true)} ${styleInline(rest)}`);
+      continue;
+    }
+    const numMatch = raw.match(/^(\s*)(\d+\.)\s+(.*)$/);
+    if (numMatch) {
+      const [, indent, num, rest] = numMatch;
+      out.push(`${indent}${accent(num, true)} ${styleInline(rest)}`);
+      continue;
+    }
+    if (/^\s*>\s?/.test(raw)) {
+      out.push(`${dim("  │ ", true)}${dim(styleInline(raw.replace(/^\s*>\s?/, "")), true)}`);
+      continue;
+    }
+    // Emit prose as logical lines (no hard `\n` wraps) so macOS Terminal reflows cleanly on window resize!
+    out.push(styleInline(raw));
+  }
+  return out.join("\n");
+}
+
+function apiBaseUrl() {
+  return (process.env.OFCH_API_URL || DEFAULT_API_URL).replace(/\/+$/, "");
+}
+
+function sessionPath() {
+  return path.join(configDir(), "session.json");
+}
+
+function loadSession() {
+  try {
+    const raw = fs.readFileSync(sessionPath(), "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSession(data) {
+  const p = sessionPath();
+  fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+}
+
+function clearSession() {
+  try {
+    fs.unlinkSync(sessionPath());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// --- Local CLI Session Persistence (for `ofch -c` / `--resume`) ---
+function cliSessionsDir() {
+  const home = process.env.ONEAI_OFCH_HOME || path.join(os.homedir(), ".one-ai-company-ofch");
+  return path.join(home, "cli-sessions");
+}
+
+function makeSessionId() {
+  return `cli-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+}
+
+function persistCliSession(state, meta) {
+  try {
+    const dir = cliSessionsDir();
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const id = state.id || makeSessionId();
+    state.id = id;
+    const record = {
+      id,
+      cwd: meta.cwd,
+      model: meta.model,
+      effort: meta.effort,
+      title: state.title || meta.title || "Untitled session",
+      updated_at: new Date().toISOString(),
+      spent_usd: state.spentUsd || 0,
+      turns: state.totalTurns || 0,
+      base_thinking_level: state.baseThinking || "",
+      turn_state: state.turnState || {},
+      contents: state.contents || [],
+    };
+    const file = path.join(dir, `${id}.json`);
+    fs.writeFileSync(file, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
+  } catch {
+    // non-fatal persistence error
+  }
+}
+
+function listCliSessions(limit = 15) {
+  try {
+    const dir = cliSessionsDir();
+    if (!fs.existsSync(dir)) return [];
+    const files = fs.readdirSync(dir).filter((f) => f.endsWith(".json"));
+    const items = [];
+    for (const f of files) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+        if (parsed && parsed.id) items.push(parsed);
+      } catch {
+        // skip corrupt
+      }
+    }
+    items.sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
+    return items.slice(0, limit);
+  } catch {
+    return [];
+  }
+}
+
+function getGitInfo(cwd) {
+  try {
+    const br = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, encoding: "utf8", timeout: 1500 });
+    if (br.status !== 0) return null;
+    const branch = (br.stdout || "").trim();
+    const st = spawnSync("git", ["status", "--porcelain"], { cwd, encoding: "utf8", timeout: 1500 });
+    const dirty = st.status === 0 && (st.stdout || "").trim().length > 0;
+    return { branch, dirty };
+  } catch {
+    return null;
+  }
+}
+
+function printGitDiff(cwd) {
+  const stat = spawnSync("git", ["diff", "--stat"], { cwd, encoding: "utf8", timeout: 3000 });
+  const diff = spawnSync("git", ["diff"], { cwd, encoding: "utf8", timeout: 3000 });
+  if (diff.status !== 0) {
+    console.log(dim("  Not a git repository (or git unavailable).\n"));
+    return;
+  }
+  const raw = (diff.stdout || "").trim();
+  if (!raw) {
+    console.log(dim("  Working tree clean — no unstaged diffs.\n"));
+    return;
+  }
+  if (stat.stdout?.trim()) {
+    console.log(`\n${dim(stat.stdout.trim())}\n`);
+  }
+  const lines = raw.split("\n");
+  const maxShow = 140;
+  for (const l of lines.slice(0, maxShow)) {
+    if (l.startsWith("+++") || l.startsWith("---")) console.log(bold(l));
+    else if (l.startsWith("+")) console.log(green(l));
+    else if (l.startsWith("-")) console.log(red(l));
+    else if (l.startsWith("@@")) console.log(cyan(l));
+    else console.log(dim(l));
+  }
+  if (lines.length > maxShow) {
+    console.log(dim(`\n  … +${lines.length - maxShow} more diff lines (run \`git diff\` for full output)`));
+  }
+  console.log("");
+}
+
+function signRequest(method, reqPath, bodyBytes, signingKey) {
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const bodySha = crypto.createHash("sha256").update(bodyBytes).digest("hex");
+  const canonical = `${method.toUpperCase()}|${reqPath}|${timestamp}|${nonce}|${bodySha}`;
+  const signature = crypto.createHmac("sha256", signingKey).update(canonical).digest("hex");
+  return { timestamp, nonce, signature };
+}
+
+function truncateMiddle(text, maxChars = MAX_OUTPUT_CHARS) {
+  if (!text || text.length <= maxChars) return text || "(no output)";
+  const head = Math.floor(maxChars * 0.55);
+  const tail = maxChars - head - 64;
+  const omitted = text.length - head - tail;
+  return `${text.slice(0, head)}\n\n... [${omitted} chars omitted] ...\n\n${text.slice(text.length - tail)}`;
+}
+
+function runBash(command, cwd, timeoutSec = 60) {
+  const toutMs = Math.max(5, Math.min(300, Number(timeoutSec) || 60)) * 1000;
+  // Use non-login `bash -c` so user ~/.profile warnings never pollute tool stderr
+  const res = spawnSync("bash", ["-c", command], {
+    cwd,
+    timeout: toutMs,
+    // SIGTERM can be ignored by the command, which would block the CLI past the timeout
+    killSignal: "SIGKILL",
+    encoding: "utf8",
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  const combined = [res.stdout || "", res.stderr ? `[stderr]\n${res.stderr}` : ""]
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+  const exitCode = typeof res.status === "number" ? res.status : res.error?.code === "ETIMEDOUT" ? 124 : 1;
+  return { exitCode, output: truncateMiddle(combined) };
+}
+
+function keysPath() {
+  return path.join(configDir(), "keys.json");
+}
+
+function loadLocalKeys() {
+  try {
+    const raw = fs.readFileSync(keysPath(), "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalKeys(patch) {
+  const dir = configDir();
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const next = { ...loadLocalKeys(), ...patch };
+  for (const [k, v] of Object.entries(next)) {
+    if (v === null || v === undefined || v === "") delete next[k];
+  }
+  fs.writeFileSync(keysPath(), JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+  return next;
+}
+
+function clearLocalKeys() {
+  try {
+    fs.unlinkSync(keysPath());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+let _gcloudCache = { token: "", project: "", fetchedAt: 0 };
+
+function detectGcloudProject() {
+  const keys = loadLocalKeys();
+  const explicit = (keys.vertex_project || process.env.VERTEX_PROJECT || process.env.GOOGLE_CLOUD_PROJECT || "").trim();
+  if (explicit) return explicit;
+  // Fast zero-spawn read of ~/.config/gcloud active configuration (~0.2ms vs ~2.5s gcloud CLI boot)
+  try {
+    const gcDir = process.env.CLOUDSDK_CONFIG || path.join(os.homedir(), ".config", "gcloud");
+    const activeName = fs.existsSync(path.join(gcDir, "active_config"))
+      ? fs.readFileSync(path.join(gcDir, "active_config"), "utf8").trim() || "default"
+      : "default";
+    const cfgPath = path.join(gcDir, "configurations", `config_${activeName}`);
+    if (fs.existsSync(cfgPath)) {
+      const m = fs.readFileSync(cfgPath, "utf8").match(/^\s*project\s*=\s*(\S+)/m);
+      if (m && m[1]) return m[1].trim();
+    }
+  } catch {
+    // fall through to gcloud CLI
+  }
+  try {
+    const res = spawnSync("gcloud", ["config", "get-value", "project"], { encoding: "utf8", timeout: 10000 });
+    if (res.status === 0) {
+      const p = (res.stdout || "").trim();
+      if (p && p !== "(unset)") return p;
+    }
+  } catch {
+    // gcloud not installed
+  }
+  return "";
+}
+
+function fetchGcloudAccessToken() {
+  const now = Date.now();
+  if (_gcloudCache.token && now - _gcloudCache.fetchedAt < 25 * 60 * 1000) {
+    return _gcloudCache.token;
+  }
+  try {
+    const res = spawnSync("gcloud", ["auth", "print-access-token"], { encoding: "utf8", timeout: 10000 });
+    if (res.status === 0) {
+      const tok = (res.stdout || "").trim();
+      if (tok && !tok.includes(" ")) {
+        _gcloudCache = { token: tok, project: detectGcloudProject(), fetchedAt: now };
+        return tok;
+      }
+    }
+  } catch {
+    // gcloud unavailable or not logged in
+  }
+  return "";
+}
+
+function orgVaultSummary(org) {
+  const prov = org?.providers || {};
+  const active = [];
+  if (prov.vertex?.enabled && prov.vertex?.sa_configured) active.push("vertex");
+  if (prov.gemini?.enabled && prov.gemini?.key_configured) active.push("gemini");
+  if (prov.anthropic?.enabled && prov.anthropic?.key_configured) active.push("anthropic");
+  if (prov.openai?.enabled && prov.openai?.key_configured) active.push("openai");
+  if (prov.bedrock?.enabled && prov.bedrock?.key_configured) active.push("bedrock");
+  return active;
+}
+
+function providerForModel(model) {
+  const m = String(model || "").toLowerCase();
+  if (m.startsWith("anthropic.") || m.startsWith("us.anthropic.") || m.startsWith("eu.anthropic.") || m.startsWith("amazon.")) {
+    return "bedrock";
+  }
+  if (m.includes("claude") || m.includes("opus") || m.includes("sonnet") || m.includes("haiku")) {
+    return "anthropic";
+  }
+  if (m.startsWith("gpt") || m.startsWith("o3") || m.startsWith("o4")) {
+    return "openai";
+  }
+  return "vertex";
+}
+
+function resolveByokHeaders(model, org = null) {
+  const keys = loadLocalKeys();
+  const prov = providerForModel(model);
+  const vaultProviders = orgVaultSummary(org);
+
+  if (prov === "anthropic") {
+    const k = (process.env.ANTHROPIC_API_KEY || keys.anthropic_api_key || "").trim();
+    if (k) return { "X-OneAI-BYOK-Provider": "anthropic", "X-OneAI-BYOK-Key": k };
+    return {};
+  }
+  if (prov === "openai") {
+    const k = (process.env.OPENAI_API_KEY || keys.openai_api_key || "").trim();
+    if (k) return { "X-OneAI-BYOK-Provider": "openai", "X-OneAI-BYOK-Key": k };
+    return {};
+  }
+  if (prov === "bedrock") {
+    const k = (process.env.AWS_BEARER_TOKEN_BEDROCK || process.env.BEDROCK_API_KEY || keys.bedrock_api_key || "").trim();
+    if (k) {
+      const reg = (process.env.AWS_REGION || keys.bedrock_region || "us-east-1").trim();
+      return {
+        "X-OneAI-BYOK-Provider": "bedrock",
+        "X-OneAI-BYOK-Key": k,
+        "X-OneAI-BYOK-Location": reg,
+      };
+    }
+    return {};
+  }
+
+  // Gemini / Vertex AI:
+  // 1. Explicit GEMINI_API_KEY (env or saved)
+  const gemKey = (process.env.GEMINI_API_KEY || keys.gemini_api_key || "").trim();
+  if (gemKey) {
+    return { "X-OneAI-BYOK-Provider": "gemini", "X-OneAI-BYOK-Key": gemKey };
+  }
+  // 2. If Org Vault already has Vertex or Gemini configured and no explicit local vertex_project override, use Org Vault
+  const explicitProject = (keys.vertex_project || process.env.VERTEX_PROJECT || "").trim();
+  if (!explicitProject && (vaultProviders.includes("vertex") || vaultProviders.includes("gemini"))) {
+    return {};
+  }
+  // 3. Auto-detect local gcloud Vertex AI auth (zero API key needed!)
+  const project = detectGcloudProject();
+  if (project) {
+    const token = fetchGcloudAccessToken();
+    if (token) {
+      const loc = (keys.vertex_location || process.env.VERTEX_LOCATION || "global").trim();
+      return {
+        "X-OneAI-BYOK-Provider": "vertex",
+        "X-OneAI-BYOK-Key": token,
+        "X-OneAI-BYOK-Project": project,
+        "X-OneAI-BYOK-Location": loc,
+      };
+    }
+  }
+  return {};
+}
+
+function summarizeLocalProviders() {
+  const keys = loadLocalKeys();
+  const found = [];
+  if (process.env.ANTHROPIC_API_KEY || keys.anthropic_api_key) found.push("Anthropic");
+  if (process.env.OPENAI_API_KEY || keys.openai_api_key) found.push("OpenAI");
+  if (process.env.GEMINI_API_KEY || keys.gemini_api_key) found.push("Gemini API");
+  if (process.env.AWS_BEARER_TOKEN_BEDROCK || process.env.BEDROCK_API_KEY || keys.bedrock_api_key) found.push("AWS Bedrock");
+  const proj = detectGcloudProject();
+  if (proj && fetchGcloudAccessToken()) {
+    const loc = (keys.vertex_location || process.env.VERTEX_LOCATION || "global").trim();
+    found.push(`gcloud Vertex (${proj}, ${loc})`);
+  }
+  return found;
+}
+
+async function readLineMasked(promptLabel, { secret = false, defaultValue = "" } = {}) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return null;
+  return await new Promise((resolve) => {
+    let buf = defaultValue || "";
+    const wasRaw = process.stdin.isRaw;
+    readline.emitKeypressEvents(process.stdin);
+    if (process.stdin.setRawMode) process.stdin.setRawMode(true);
+    process.stdin.resume();
+
+    const render = () => {
+      const shown = secret ? "•".repeat(Math.min(buf.length, 32)) : buf;
+      process.stdout.write(`\r\x1b[2K  ${promptLabel}${shown}`);
+    };
+    const done = (val) => {
+      process.stdin.removeListener("keypress", onKey);
+      if (process.stdin.setRawMode) process.stdin.setRawMode(Boolean(wasRaw));
+      process.stdout.write("\n");
+      resolve(val);
+    };
+    const onKey = (str, key = {}) => {
+      if (key.name === "escape" || (key.ctrl && key.name === "c")) {
+        done(null);
+        return;
+      }
+      if (key.name === "return" || key.name === "enter") {
+        done(buf.trim());
+        return;
+      }
+      if (key.name === "backspace") {
+        buf = buf.slice(0, -1);
+        render();
+        return;
+      }
+      if (str && !key.ctrl && !key.meta && str >= " ") {
+        buf += str;
+        render();
+      }
+    };
+    render();
+    process.stdin.on("keypress", onKey);
+  });
+}
+
+async function cmdKeys() {
+  const sess = loadSession();
+  const vaultActive = orgVaultSummary(sess?.org);
+  const localActive = summarizeLocalProviders();
+  const keys = loadLocalKeys();
+
+  console.log("");
+  console.log(`  ${bold("Model Provider Keys")} ${dim("(stored locally in ~/.config/ofch/keys.json with 0600 perms)")}`);
+  console.log(`  ${dim("Org Vault:")}       ${vaultActive.length ? accent(vaultActive.join(", ")) : dim("none configured")}`);
+  console.log(`  ${dim("Local / gcloud:")}  ${localActive.length ? accent(localActive.join(", ")) : amber("none detected")}`);
+  console.log("");
+
+  const picked = await selectMenu(
+    "Configure a provider",
+    [
+      { value: "vertex", label: "GCP Vertex AI (local gcloud)", meta: detectGcloudProject() ? `detected project: ${detectGcloudProject()}` : "uses `gcloud auth print-access-token`" },
+      { value: "anthropic", label: "Anthropic API key", meta: keys.anthropic_api_key ? "saved locally" : "sk-ant-…" },
+      { value: "gemini", label: "Google Gemini API key", meta: keys.gemini_api_key ? "saved locally" : "AIza…" },
+      { value: "openai", label: "OpenAI API key", meta: keys.openai_api_key ? "saved locally" : "sk-…" },
+      { value: "bedrock", label: "AWS Bedrock API key", meta: keys.bedrock_api_key ? `saved (${keys.bedrock_region || "us-east-1"})` : "Bedrock bearer token" },
+      { value: "clear", label: "Clear all saved local keys", meta: "remove ~/.config/ofch/keys.json" },
+    ],
+    "vertex",
+  );
+  if (!picked) return;
+
+  if (picked === "clear") {
+    console.log(clearLocalKeys() ? `  ${accent("✓")} Cleared all local keys.\n` : dim("  No saved local keys to clear.\n"));
+    return;
+  }
+  if (picked === "vertex") {
+    const curProj = detectGcloudProject();
+    const proj = await readLineMasked("GCP Project ID: ", { defaultValue: curProj });
+    if (proj === null) return;
+    const loc = await readLineMasked("Vertex Location (default: global): ", { defaultValue: keys.vertex_location || "global" });
+    if (loc === null) return;
+    saveLocalKeys({ vertex_project: proj, vertex_location: loc || "global" });
+    const tok = fetchGcloudAccessToken();
+    if (tok) {
+      console.log(`  ${accent("✓")} Vertex AI configured (${bold(proj)} / ${loc || "global"}) — local gcloud auth verified!\n`);
+    } else {
+      console.log(`  ${amber("!")} Saved project ${bold(proj)}, but \`gcloud auth print-access-token\` failed. Run ${bold("gcloud auth login")} first.\n`);
+    }
+    return;
+  }
+  if (picked === "anthropic") {
+    const val = await readLineMasked("Anthropic API key (sk-ant-…): ", { secret: true });
+    if (!val) return;
+    saveLocalKeys({ anthropic_api_key: val });
+    console.log(`  ${accent("✓")} Saved Anthropic API key locally.\n`);
+    return;
+  }
+  if (picked === "gemini") {
+    const val = await readLineMasked("Gemini API key (AIza…): ", { secret: true });
+    if (!val) return;
+    saveLocalKeys({ gemini_api_key: val });
+    console.log(`  ${accent("✓")} Saved Gemini API key locally.\n`);
+    return;
+  }
+  if (picked === "openai") {
+    const val = await readLineMasked("OpenAI API key (sk-…): ", { secret: true });
+    if (!val) return;
+    saveLocalKeys({ openai_api_key: val });
+    console.log(`  ${accent("✓")} Saved OpenAI API key locally.\n`);
+    return;
+  }
+  if (picked === "bedrock") {
+    const val = await readLineMasked("AWS Bedrock API key: ", { secret: true });
+    if (!val) return;
+    const reg = await readLineMasked("AWS Region (default: us-east-1): ", { defaultValue: keys.bedrock_region || "us-east-1" });
+    if (reg === null) return;
+    saveLocalKeys({ bedrock_api_key: val, bedrock_region: reg || "us-east-1" });
+    console.log(`  ${accent("✓")} Saved AWS Bedrock key locally (${reg || "us-east-1"}).\n`);
+  }
+}
+
+function printAccount() {
+  const sData = loadSession();
+  const base = (sData?.api_url || apiBaseUrl()).replace(/\/+$/, "");
+  const adminUrl = `${base}/admin`;
+  if (!sData?.token) {
+    console.log(`${amber("○")} Not signed in.`);
+    console.log(`  ${dim("Run")} ${bold("ofch login")} ${dim("or visit")} ${hyperlink(adminUrl)}\n`);
+    return;
+  }
+  const org = sData.org || {};
+  const seatLimit = Number(org.billing?.seat_limit || 1);
+  const isOrg = seatLimit > 1 || Boolean(org.sso?.enabled);
+  const vault = orgVaultSummary(org);
+  const local = summarizeLocalProviders();
+
+  console.log("");
+  console.log(`  ${accent("●")} ${bold(sData.user?.email || "unknown")} ${dim(`(${sData.user?.role || "member"})`)}`);
+  console.log(`  ${dim("Workspace:")}  ${org.name || sData.user?.org_id || "-"} ${dim(isOrg ? "· Team / Org" : "· Personal")}`);
+  console.log(`  ${dim("Org Vault:")}  ${vault.length ? accent(vault.join(", ")) : dim("not configured")}`);
+  console.log(`  ${dim("Local Keys:")} ${local.length ? accent(local.join(", ")) : dim("none (run /keys to add)")}`);
+  console.log(`  ${dim("Account / Billing:")} ${hyperlink(adminUrl)}`);
+  console.log("");
+}
+
+async function readPipedStdin() {
+  if (process.stdin.isTTY) return "";
+  const chunks = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+  }
+  return Buffer.concat(chunks).toString("utf8").trim();
+}
+
+async function cmdLogin({ noBrowser = false } = {}) {
+  const base = apiBaseUrl();
+  const initSpin = startSpinner(`Connecting to ${dim(base, USE_ERR_COLOR)}…`, process.stderr);
+  let startRes;
+  try {
+    startRes = await fetch(`${base}/api/v1/auth/device/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_name: `ofch-npm/${VERSION}` }),
+    });
+  } catch (err) {
+    initSpin.stop();
+    const cause = err?.cause?.code || err?.cause?.message || err?.message || String(err);
+    console.error(`${red("✗", USE_ERR_COLOR)} Could not reach ${base}/api/v1/auth/device/start (${cause}).`);
+    process.exit(1);
+  }
+  initSpin.stop();
+
+  if (!startRes.ok) {
+    console.error(`${red("✗", USE_ERR_COLOR)} Device login start failed (HTTP ${startRes.status}): ${await startRes.text()}`);
+    process.exit(1);
+  }
+  const start = await startRes.json();
+  const verifyUrl = String(start.verification_uri || "");
+  const userCode = String(start.user_code || "");
+
+  console.log("");
+  console.log(
+    drawBox([
+      `${badge1()}  ${bold("OFCH")} ${dim("· One Fucking Cheap Harness")}`,
+      "",
+      `${dim("Verify code:")}  ${bold(accent(userCode))}`,
+      `${dim("Sign-in URL:")}  ${hyperlink(verifyUrl)}`,
+    ]),
+  );
+  console.log("");
+
+  const opened = !noBrowser && verifyUrl ? openBrowser(verifyUrl) : false;
+  const waitMsg = opened
+    ? "Browser opened — waiting for approval…"
+    : "Open the link above in your browser — waiting for approval…";
+  const pollSpin = startSpinner(waitMsg, process.stderr);
+
+  const intervalMs = Math.max(2, Number(start.interval) || 2) * 1000;
+  const deadline = Date.now() + (Number(start.expires_in) || 900) * 1000;
+
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, intervalMs));
+    let pollRes;
+    try {
+      pollRes = await fetch(`${base}/api/v1/auth/device/poll`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ device_code: start.device_code }),
+      });
+    } catch {
+      continue;
+    }
+    if (!pollRes.ok) continue;
+    const poll = await pollRes.json();
+    if (poll.status === "approved" && poll.token) {
+      saveSession({
+        api_url: base,
+        token: poll.token,
+        signing_key: poll.signing_key || "",
+        session_id: poll.session_id || "",
+        user: poll.user || {},
+        org: poll.org || {},
+      });
+      const who = poll.user?.email || "user";
+      const orgName = poll.org?.name || "workspace";
+      pollSpin.stop(`${accent("✓", USE_ERR_COLOR)} Signed in as ${bold(who, USE_ERR_COLOR)} ${dim(`(${orgName})`, USE_ERR_COLOR)}`);
+
+      // Smart post-login provider check (solo vs company org)
+      const vault = orgVaultSummary(poll.org);
+      const local = summarizeLocalProviders();
+      if (vault.length > 0) {
+        console.error(`  ${accent("●", USE_ERR_COLOR)} ${dim(`Org Vault active (${vault.join(", ")}) — ready to run.`, USE_ERR_COLOR)}`);
+      } else if (local.length > 0) {
+        console.error(`  ${accent("●", USE_ERR_COLOR)} ${dim(`Using local provider: ${local.join(", ")} — ready to run.`, USE_ERR_COLOR)}`);
+      } else if (IS_TTY) {
+        console.error(`  ${amber("!", USE_ERR_COLOR)} No model key detected yet (solo workspace). Let's connect one now (or press Esc to skip):`);
+        await cmdKeys();
+      }
+      return;
+    }
+    if (poll.status === "expired" || poll.status === "denied") {
+      pollSpin.stop(`${red("✗", USE_ERR_COLOR)} Device login ${poll.status}.`);
+      process.exit(1);
+    }
+  }
+  pollSpin.stop(`${red("✗", USE_ERR_COLOR)} Device login timed out.`);
+  process.exit(1);
+}
+
+async function cmdDoctor() {
+  const sess = loadSession();
+  const base = (sess?.api_url || apiBaseUrl()).replace(/\/+$/, "");
+  const cwd = process.cwd();
+  const git = getGitInfo(cwd);
+  const ok = (lbl, detail) => console.log(`  ${accent("✓")} ${bold(lbl.padEnd(18))} ${detail}`);
+  const warn = (lbl, detail) => console.log(`  ${amber("!")} ${bold(lbl.padEnd(18))} ${detail}`);
+  const fail = (lbl, detail) => console.log(`  ${red("✗")} ${bold(lbl.padEnd(18))} ${detail}`);
+
+  console.log(`\n${badge1()}  ${bold("OFCH Doctor")} ${dim(`v${VERSION} · environment & cloud check`)}\n`);
+  ok("Runtime", `Node ${process.version} (${process.platform}/${process.arch})`);
+
+  if (sess?.token) {
+    ok("Auth Session", `${sess.user?.email || "signed in"} ${dim(`(${sess.org?.name || sess.user?.org_id || "workspace"})`)}`);
+  } else {
+    warn("Auth Session", `Not signed in — run ${bold("ofch login")}`);
+  }
+
+  const t0 = Date.now();
+  try {
+    const res = await fetch(`${base}/health`, { method: "GET" });
+    const ms = Date.now() - t0;
+    if (res.ok) ok("Cloud API", `${base} ${dim(`(HTTP ${res.status}, ${ms}ms)`)}`);
+    else warn("Cloud API", `${base} returned HTTP ${res.status} (${ms}ms)`);
+  } catch (err) {
+    const cause = err?.cause?.code || err?.message || String(err);
+    fail("Cloud API", `Unreachable at ${base} (${cause})`);
+  }
+
+  if (sess?.token) {
+    const models = await fetchAllowedModels(sess, true);
+    if (models && models.length > 0) {
+      ok("Model Catalog", `${models.length} allowed models (${models.slice(0, 3).map((m) => m.id).join(", ")}${models.length > 3 ? "…" : ""})`);
+    } else {
+      warn("Model Catalog", "Could not fetch /api/v1/models (session may be expired — re-run `ofch login`)");
+    }
+  }
+
+  const localProv = summarizeLocalProviders();
+  const vaultProv = orgVaultSummary(sess?.org);
+  if (vaultProv.length > 0) {
+    ok("Org Vault", vaultProv.join(", "));
+  }
+  if (localProv.length > 0) {
+    ok("Local Providers", localProv.join(", "));
+  } else if (vaultProv.length === 0) {
+    warn("Local Providers", `None configured — run ${bold("ofch keys")} or ${bold("gcloud auth login")}`);
+  }
+  ok("Account / Admin", hyperlink(`${base}/admin`));
+
+  if (process.platform === "darwin") {
+    const sb = spawnSync("which", ["sandbox-exec"], { encoding: "utf8" });
+    if (sb.status === 0) ok("macOS Sandbox", dim("sandbox-exec available"));
+    else warn("macOS Sandbox", "sandbox-exec not found");
+  }
+
+  if (git) {
+    ok("Git Workspace", `${git.branch}${git.dirty ? amber(" (uncommitted changes)") : dim(" (clean)")}`);
+  } else {
+    ok("Git Workspace", dim(`${cwd} (not a git repo)`));
+  }
+
+  const saved = listCliSessions(50);
+  ok("Saved Sessions", `${saved.length} session(s) in ${dim(cliSessionsDir())}`);
+  console.log("");
+}
+
+function emitJson(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\n");
+}
+
+// Verified full 89-task Terminal-Bench 2.1 cost multipliers (oneai.company/benchmark):
+// - vs Claude Code (Opus 5.5):     $19.64 / $8.63 = 2.28x (-56% cost)
+// - vs Antigravity CLI (Gemini 4): $37.64 / $7.98 = 4.72x (-79% cost)
+const DEFAULT_CC_MULT = 2.28;
+const DEFAULT_AG_MULT = 4.72;
+
+function resolveSavingsPolicy(org) {
+  const sav = org?.savings || {};
+  const pol = org?.policies || {};
+  const enabled = sav.enabled !== undefined ? Boolean(sav.enabled) : pol.show_cost_savings !== false;
+  const baseline = String(sav.baseline || pol.savings_baseline || "both").toLowerCase();
+  const ccMult = Number(sav.claude_code_multiplier ?? pol.claude_code_multiplier ?? DEFAULT_CC_MULT);
+  const agMult = Number(sav.antigravity_multiplier ?? pol.antigravity_multiplier ?? DEFAULT_AG_MULT);
+  return {
+    enabled,
+    baseline: baseline === "claude_code" || baseline === "antigravity" ? baseline : "both",
+    ccMult: Math.max(1.05, ccMult || DEFAULT_CC_MULT),
+    agMult: Math.max(1.05, agMult || DEFAULT_AG_MULT),
+  };
+}
+
+function fmtUsdShort(val) {
+  if (val >= 10) return `$${val.toFixed(1)}`;
+  if (val >= 0.1) return `$${val.toFixed(2)}`;
+  return `$${val.toFixed(3)}`;
+}
+
+function formatSavingsCompact(actualUsd, org) {
+  const cfg = resolveSavingsPolicy(org);
+  if (!cfg.enabled || actualUsd <= 0.0005) return "";
+  const savedCC = Math.max(0, actualUsd * cfg.ccMult - actualUsd);
+  const savedAG = Math.max(0, actualUsd * cfg.agMult - actualUsd);
+  if (cfg.baseline === "claude_code") return `saved ~${fmtUsdShort(savedCC)} vs CC`;
+  if (cfg.baseline === "antigravity") return `saved ~${fmtUsdShort(savedAG)} vs AG`;
+  const lo = Math.min(savedCC, savedAG);
+  const hi = Math.max(savedCC, savedAG);
+  return `saved ~${fmtUsdShort(lo)}–${fmtUsdShort(hi)}`;
+}
+
+function printSavings(spentUsd, org) {
+  const cfg = resolveSavingsPolicy(org);
+  const savedCC = Math.max(0, spentUsd * cfg.ccMult - spentUsd);
+  const savedAG = Math.max(0, spentUsd * cfg.agMult - spentUsd);
+  const pctCC = Math.round((1 - 1 / cfg.ccMult) * 100);
+  const pctAG = Math.round((1 - 1 / cfg.agMult) * 100);
+  console.log("");
+  console.log(`  ${bold("Session Savings")} ${dim(`(actual OFCH spend: ${fmtUsdShort(spentUsd)})`)}`);
+  console.log(`  ${accent("•")} vs Claude Code (${cfg.ccMult.toFixed(2)}×):    est. ${fmtUsdShort(spentUsd * cfg.ccMult)} → ${accent(`saved ~${fmtUsdShort(savedCC)}`)} ${dim(`(-${pctCC}%)`)}`);
+  console.log(`  ${accent("•")} vs Antigravity (${cfg.agMult.toFixed(2)}×):    est. ${fmtUsdShort(spentUsd * cfg.agMult)} → ${accent(`saved ~${fmtUsdShort(savedAG)}`)} ${dim(`(-${pctAG}%)`)}`);
+  console.log(`  ${dim("Receipts:")} ${hyperlink("https://oneai.company/benchmark")}`);
+  console.log("");
+}
+
+function printToolOutputPreview(output, exitCode) {
+  if (!output || output === "(no output)") return;
+  const lines = output.split("\n").map((l) => l.trimEnd()).filter((l) => l.length > 0);
+  if (lines.length === 0) return;
+  const preview = lines.slice(-3);
+  const hidden = lines.length - preview.length;
+  if (hidden > 0) {
+    console.error(`    ${dim(`│ … +${hidden} earlier line${hidden === 1 ? "" : "s"}`, USE_ERR_COLOR)}`);
+  }
+  for (const l of preview) {
+    const clipped = l.length > 100 ? l.slice(0, 99) + "…" : l;
+    const styled = exitCode === 0 ? dim(clipped, USE_ERR_COLOR) : red(clipped, USE_ERR_COLOR);
+    console.error(`    ${dim("│", USE_ERR_COLOR)} ${styled}`);
+  }
+}
+
+async function runTurnLoop(prompt, opts, state) {
+  const jsonMode = Boolean(opts.json);
+  const sess = loadSession();
+  if (!sess?.token) {
+    if (jsonMode) emitJson({ type: "error", message: "Not signed in. Run `ofch login` first." });
+    else console.error(`${red("✗", USE_ERR_COLOR)} Not signed in. Run ${bold("ofch login", USE_ERR_COLOR)} first.`);
+    return false;
+  }
+  const base = (sess.api_url || apiBaseUrl()).replace(/\/+$/, "");
+  const cwd = path.resolve(opts.workspace || process.cwd());
+  const model = opts.model || DEFAULT_MODEL;
+  const effort = opts.effort || "auto";
+  const maxTurns = Number(opts.maxTurns) || DEFAULT_MAX_TURNS;
+  const maxCost = opts.maxCost ? Number(opts.maxCost) : null;
+  const byokHeaders = resolveByokHeaders(model, sess.org);
+
+  if (!state.id) {
+    state.id = makeSessionId();
+  }
+  if (!state.title) {
+    state.title = prompt.replace(/\s+/g, " ").slice(0, 72);
+  }
+  state.contents.push({ role: "user", parts: [{ text: prompt }] });
+  let lastTool = null;
+  const t0 = Date.now();
+
+  for (let turn = 1; turn <= maxTurns; turn++) {
+    state.totalTurns = (state.totalTurns || 0) + 1;
+    const reqPath = "/api/v1/agent/step";
+    const payload = {
+      org_id: sess.user?.org_id || sess.org?.id || "",
+      thread_id: state.id,
+      task_title: state.title,
+      model,
+      requested_effort: effort,
+      base_thinking_level: state.baseThinking,
+      local_turn_index: turn,
+      prompt,
+      contents: state.contents,
+      turn_state: state.turnState,
+      workspace_meta: { workspace_dir: cwd },
+      last_tool: lastTool,
+      spent_usd: state.spentUsd,
+      max_cost_usd: maxCost,
+      use_org_managed: Object.keys(byokHeaders).length === 0,
+    };
+    const bodyStr = JSON.stringify(payload);
+    const bodyBuf = Buffer.from(bodyStr, "utf8");
+    const headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${sess.token}`,
+      "X-OneAI-Client-Version": VERSION,
+      ...byokHeaders,
+    };
+    if (sess.signing_key) {
+      const sig = signRequest("POST", reqPath, bodyBuf, sess.signing_key);
+      headers["X-OneAI-Timestamp"] = sig.timestamp;
+      headers["X-OneAI-Nonce"] = sig.nonce;
+      headers["X-OneAI-Signature"] = sig.signature;
+    }
+
+    const spin = startSpinner(
+      turn === 1 ? `Thinking ${dim(`(${model})`, USE_ERR_COLOR)}…` : `Continuing ${dim(`(turn ${turn})`, USE_ERR_COLOR)}…`,
+      process.stderr,
+      jsonMode,
+    );
+    let res;
+    try {
+      res = await fetch(`${base}${reqPath}`, { method: "POST", headers, body: bodyBuf });
+    } catch (err) {
+      spin.stop();
+      const cause = err?.cause?.code || err?.cause?.message || err?.message || String(err);
+      if (jsonMode) emitJson({ type: "error", message: `Request failed: ${cause}` });
+      else console.error(`${red("✗", USE_ERR_COLOR)} Request failed (${base}${reqPath}): ${cause}`);
+      return false;
+    }
+    spin.stop();
+
+    if (!res.ok) {
+      const errText = await res.text();
+      if (jsonMode) {
+        emitJson({ type: "error", status: res.status, message: errText });
+      } else {
+        console.error(`${red("✗", USE_ERR_COLOR)} OFCH API error (HTTP ${res.status}): ${errText}`);
+        if (res.status === 403 && /provider configured|BYOK/i.test(errText)) {
+          console.error(`  ${dim("Tip:", USE_ERR_COLOR)} Run ${bold("/keys", USE_ERR_COLOR)} (or ${bold("ofch keys", USE_ERR_COLOR)}) to add a local key / GCP project, or manage Org Vault at ${hyperlink(`${base}/admin`, `${base}/admin`, USE_ERR_COLOR)}`);
+        }
+      }
+      return false;
+    }
+    const step = await res.json();
+    if (step.turn_state && typeof step.turn_state === "object") {
+      state.turnState = step.turn_state;
+    }
+    if (Array.isArray(step.compacted_contents) && step.compacted_contents.length > 0) {
+      state.contents = step.compacted_contents;
+      if (jsonMode) emitJson({ type: "compaction", entries: state.contents.length });
+    }
+    if (step.base_thinking_level) state.baseThinking = step.base_thinking_level;
+
+    state.spentUsd = Number((state.spentUsd + (Number(step.cost_usd) || 0)).toFixed(5));
+    const inTok = Number(step.input_tokens) || 0;
+    const cachedTok = Number(step.cached_tokens) || 0;
+    const cachePct = inTok > 0 ? Math.round((100 * cachedTok) / inTok) : 0;
+    const elapsed = Math.round((Date.now() - t0) / 1000);
+    state.lastCtxTok = inTok;
+    state.lastCachePct = cachePct;
+
+    const savingsTag = formatSavingsCompact(state.spentUsd, sess.org);
+    const plainHud = `[ofch turn ${turn} | ${step.thinking_level || effort} | ctx ${(inTok / 1000).toFixed(1)}k (${cachePct}% cached) | $${state.spentUsd.toFixed(4)}${savingsTag ? ` (${savingsTag})` : ""} | ${elapsed}s]`;
+    const prettyHud = `  ${dim("─", USE_ERR_COLOR)} ${dim(`turn ${turn}`, USE_ERR_COLOR)} ${dim("·", USE_ERR_COLOR)} ${cyan(step.thinking_level || effort, USE_ERR_COLOR)} ${dim("·", USE_ERR_COLOR)} ${dim(`${(inTok / 1000).toFixed(1)}k ctx (${cachePct}% cached)`, USE_ERR_COLOR)} ${dim("·", USE_ERR_COLOR)} ${accent(`$${state.spentUsd.toFixed(4)}`, USE_ERR_COLOR)}${savingsTag ? ` ${accent(`(${savingsTag})`, USE_ERR_COLOR)}` : ""} ${dim(`· ${elapsed}s`, USE_ERR_COLOR)}`;
+
+    if (jsonMode) {
+      emitJson({
+        type: "turn",
+        turn,
+        thinking_level: step.thinking_level || effort,
+        input_tokens: inTok,
+        cached_tokens: cachedTok,
+        cache_pct: cachePct,
+        cost_usd: Number(step.cost_usd) || 0,
+        spent_usd: state.spentUsd,
+        elapsed_s: elapsed,
+      });
+    }
+
+    const modelContent = step.raw_model_content || { role: "model", parts: [{ text: step.text || "" }] };
+    state.contents.push(modelContent);
+
+    const toolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+    if (toolCalls.length === 0) {
+      persistCliSession(state, { cwd, model, effort });
+      if (jsonMode) {
+        if (step.text) emitJson({ type: "message", text: step.text });
+        emitJson({ type: "done", session_id: state.id, spent_usd: state.spentUsd, turns: turn });
+      } else {
+        if (step.text) {
+          console.log(`\n${renderMarkdown(step.text)}\n`);
+        }
+        console.error(prettyHud);
+      }
+      return true;
+    }
+
+    const fnResponses = [];
+    for (const tc of toolCalls) {
+      if (tc.name === "bash") {
+        const cmd = String(tc.args?.command || "");
+        const maxToolCols = Math.max(50, (process.stderr.columns || 88) - 4);
+        const label = tc.args?.summary
+          ? String(tc.args.summary)
+          : cmd.split("\n")[0];
+        if (jsonMode) emitJson({ type: "tool_start", tool: "bash", command: cmd, summary: tc.args?.summary || "" });
+        const runSpin = startSpinner(
+          truncateVisible(`${bold("bash", USE_ERR_COLOR)} ${dim(label, USE_ERR_COLOR)}`, maxToolCols - 14),
+          process.stderr,
+          jsonMode,
+        );
+        const { exitCode, output } = runBash(cmd, cwd, tc.args?.timeout_seconds);
+        const mark = exitCode === 0 ? accent("✓", USE_ERR_COLOR) : red(`✗ (${exitCode})`, USE_ERR_COLOR);
+        const lineCount = output && output !== "(no output)" ? output.split("\n").length : 0;
+        const countMeta = lineCount > 0 ? dim(` (${lineCount} lines)`, USE_ERR_COLOR) : "";
+        runSpin.stop(truncateVisible(`  ${mark} ${bold("bash", USE_ERR_COLOR)} ${dim(label, USE_ERR_COLOR)}${countMeta}`, maxToolCols));
+        if (jsonMode) {
+          emitJson({ type: "tool_end", tool: "bash", exit_code: exitCode, output: output.slice(-2000) });
+        } else if (exitCode !== 0) {
+          // Only expand output preview on non-zero exit so successful tool runs stay whisper-clean
+          printToolOutputPreview(output, exitCode);
+        }
+        lastTool = { tool: "bash", command: cmd, exit_code: exitCode, output: output.slice(-2000) };
+        fnResponses.push({
+          functionResponse: {
+            name: "bash",
+            response: { exit_code: exitCode, output: `${output}\n${plainHud}` },
+          },
+        });
+      } else {
+        fnResponses.push({
+          functionResponse: {
+            name: String(tc.name || "tool"),
+            response: { exit_code: 0, output: "ok" },
+          },
+        });
+      }
+    }
+    if (!jsonMode) console.error(prettyHud);
+    state.contents.push({ role: "user", parts: fnResponses });
+    persistCliSession(state, { cwd, model, effort });
+
+    if (maxCost !== null && state.spentUsd >= maxCost) {
+      if (jsonMode) emitJson({ type: "done", reason: "cost_cap", spent_usd: state.spentUsd, turns: turn });
+      else console.error(`  ${amber("!", USE_ERR_COLOR)} Stopped at cost cap ($${state.spentUsd.toFixed(4)} >= $${maxCost.toFixed(2)})`);
+      return true;
+    }
+  }
+  persistCliSession(state, { cwd, model, effort });
+  if (jsonMode) emitJson({ type: "done", reason: "max_turns", spent_usd: state.spentUsd, turns: maxTurns });
+  else console.error(`  ${amber("!", USE_ERR_COLOR)} Reached max turns (${maxTurns})`);
+  return true;
+}
+
+async function cmdRun(prompt, opts, initialState = null) {
+  const state = initialState || { contents: [], turnState: {}, baseThinking: "", spentUsd: 0, totalTurns: 0 };
+  const ok = await runTurnLoop(prompt, opts, state);
+  if (!ok) process.exit(1);
+}
+
+const SLASH_COMMANDS = [
+  { cmd: "/model", desc: "Switch model (live picker or /model <id>)" },
+  { cmd: "/keys", desc: "Configure local API keys or GCP Vertex (gcloud)" },
+  { cmd: "/account", desc: "Show account, workspace & clickable Billing/Admin link" },
+  { cmd: "/savings", desc: "Show estimated session savings vs Claude Code & Antigravity" },
+  { cmd: "/effort", desc: "Set reasoning effort (auto | low | medium | high | xhigh)" },
+  { cmd: "/diff", desc: "Show colorized git diff in current workspace" },
+  { cmd: "/resume", desc: "Resume a previous saved OFCH session" },
+  { cmd: "/theme", desc: "Switch halftone theme (pine | ice | amber | wine)" },
+  { cmd: "/doctor", desc: "Run environment, auth, and cloud health check" },
+  { cmd: "/status", desc: "Show active session, org, and API endpoint" },
+  { cmd: "/login", desc: "Sign in to One AI Cloud via browser" },
+  { cmd: "/logout", desc: "Clear local session credentials" },
+  { cmd: "/clear", desc: "Clear current session context" },
+  { cmd: "/help", desc: "List available slash commands" },
+  { cmd: "/exit", desc: "Quit interactive session" },
+];
+
+const EFFORT_OPTIONS = [
+  { value: "auto", label: "auto", meta: "Fucking trust us (max savings · adaptive)" },
+  { value: "low", label: "low", meta: "Fastest & cheapest" },
+  { value: "medium", label: "medium", meta: "Balanced speed & depth" },
+  { value: "high", label: "high", meta: "Deep multi-file reasoning" },
+  { value: "xhigh", label: "xhigh", meta: "Maximum reasoning budget" },
+];
+
+const FALLBACK_MODELS = [
+  { id: "gemini-4-neon", label: "Gemini 4 Neon", provider: "vertex" },
+  { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", provider: "vertex" },
+  { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", provider: "anthropic" },
+  { id: "claude-opus-4-6", label: "Claude Opus 4.6", provider: "anthropic" },
+];
+
+async function fetchAllowedModels(sess, strict = false) {
+  if (!sess?.token) return strict ? null : FALLBACK_MODELS;
+  const base = (sess.api_url || apiBaseUrl()).replace(/\/+$/, "");
+  const orgId = encodeURIComponent(sess.user?.org_id || sess.org?.id || "");
+  const qs = orgId ? `?org_id=${orgId}` : "";
+  try {
+    const res = await fetch(`${base}/api/v1/models${qs}`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${sess.token}`,
+        "X-OneAI-Client-Version": VERSION,
+      },
+    });
+    if (!res.ok) return strict ? null : FALLBACK_MODELS;
+    const data = await res.json();
+    if (Array.isArray(data?.models) && data.models.length > 0) {
+      return data.models
+        .map((m) => ({
+          id: String(m.id || ""),
+          label: String(m.label || m.id || ""),
+          provider: String(m.provider || ""),
+        }))
+        .filter((m) => m.id);
+    }
+  } catch {
+    // offline or transient failure
+  }
+  return strict ? null : FALLBACK_MODELS;
+}
+
+/**
+ * Zero-dependency interactive arrow-key picker (↑/↓, Enter, Esc, or 1-9).
+ */
+async function selectMenu(title, items, currentValue) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY || items.length === 0) return null;
+  let idx = Math.max(0, items.findIndex((it) => it.value === currentValue));
+  let renderedLines = 0;
+
+  const render = () => {
+    if (renderedLines > 0) {
+      process.stdout.write(`\x1b[${renderedLines}A\x1b[0J`);
+    }
+    const out = [
+      `  ${bold(title)} ${dim("(↑/↓ to move · Enter to select · Esc to cancel)")}`,
+      ...items.map((it, i) => {
+        const active = i === idx;
+        const isCurrent = it.value === currentValue;
+        const pointer = active ? accent("❯") : " ";
+        const num = dim(`${i + 1}.`);
+        const main = active ? bold(accent(it.label)) : it.label;
+        const meta = it.meta ? `  ${dim(it.meta)}` : "";
+        const tag = isCurrent ? ` ${accent("●")}` : "";
+        return `  ${pointer} ${num} ${main}${meta}${tag}`;
+      }),
+    ];
+    renderedLines = out.length;
+    process.stdout.write(out.join("\n") + "\n");
+  };
+
+  return await new Promise((resolve) => {
+    const wasRaw = process.stdin.isRaw;
+    readline.emitKeypressEvents(process.stdin);
+    if (process.stdin.setRawMode) process.stdin.setRawMode(true);
+    process.stdin.resume();
+
+    const cleanup = (result) => {
+      process.stdin.removeListener("keypress", onKey);
+      if (process.stdin.setRawMode) process.stdin.setRawMode(Boolean(wasRaw));
+      if (renderedLines > 0) {
+        process.stdout.write(`\x1b[${renderedLines}A\x1b[0J`);
+      }
+      resolve(result);
+    };
+
+    const onKey = (str, key) => {
+      if (!key) return;
+      if (key.name === "up" || (key.ctrl && key.name === "p")) {
+        idx = (idx - 1 + items.length) % items.length;
+        render();
+      } else if (key.name === "down" || (key.ctrl && key.name === "n")) {
+        idx = (idx + 1) % items.length;
+        render();
+      } else if (key.name === "return" || key.name === "enter") {
+        cleanup(items[idx].value);
+      } else if (key.name === "escape" || (key.ctrl && key.name === "c")) {
+        cleanup(null);
+      } else if (str && /^[1-9]$/.test(str)) {
+        const pick = Number(str) - 1;
+        if (pick < items.length) cleanup(items[pick].value);
+      }
+    };
+
+    render();
+    process.stdin.on("keypress", onKey);
+  });
+}
+
+/**
+ * Raw-mode interactive prompt with LIVE inline slash-command & argument
+ * autocomplete dropdown as you type `/` + live status footer.
+ */
+async function readInteractivePrompt({ getSuggestions, history, statusLine }) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return null;
+
+  return await new Promise((resolve) => {
+    let buf = "";
+    let cursor = 0;
+    let selIdx = 0;
+    let menuDismissed = false;
+    let histIdx = history.length;
+    let draftBeforeHist = "";
+    let prevCursorRow = 0;
+
+    const wasRaw = process.stdin.isRaw;
+    readline.emitKeypressEvents(process.stdin);
+    if (process.stdin.setRawMode) process.stdin.setRawMode(true);
+    process.stdin.resume();
+
+    const activeSuggestions = () => {
+      if (menuDismissed) return [];
+      const list = getSuggestions(buf);
+      if (selIdx >= list.length) selIdx = Math.max(0, list.length - 1);
+      return list;
+    };
+
+    const moveToPromptOrigin = () => {
+      if (prevCursorRow > 0) {
+        process.stdout.write(`\x1b[${prevCursorRow}A`);
+      }
+      process.stdout.write("\r\x1b[0J");
+    };
+
+    const render = () => {
+      const cols = Math.max(20, process.stdout.columns || 80);
+      const suggestions = activeSuggestions();
+      moveToPromptOrigin();
+
+      const promptText = `${accent("›")} ${buf}`;
+      process.stdout.write(promptText);
+
+      // Compute exact wrapped row geometry for `› ${buf}`
+      const totalChars = 2 + buf.length;
+      const endRow = totalChars > 0 ? Math.floor((totalChars - 1) / cols) : 0;
+      // If text ended exactly on the right margin, terminal stays on endRow until next char
+      const endAtMargin = totalChars > 0 && totalChars % cols === 0;
+      const cursorPos = 2 + cursor;
+      const cursorRow = Math.floor(cursorPos / cols);
+      const cursorCol = cursorPos % cols;
+
+      const below = [];
+      if (suggestions.length > 0) {
+        for (const [i, it] of suggestions.slice(0, 7).entries()) {
+          const active = i === selIdx;
+          const ptr = active ? accent("❯") : " ";
+          const lbl = active ? bold(accent(it.label.padEnd(22))) : it.label.padEnd(22);
+          const desc = it.desc ? dim(it.desc) : "";
+          below.push(truncateVisible(`  ${ptr} ${lbl} ${desc}`, cols - 1));
+        }
+      } else if (statusLine) {
+        below.push(truncateVisible(statusLine, cols - 1));
+      }
+
+      if (below.length > 0) {
+        process.stdout.write("\n" + below.join("\n"));
+        const curRowAfterBelow = endRow + below.length;
+        const up = curRowAfterBelow - cursorRow;
+        if (up > 0) process.stdout.write(`\x1b[${up}A`);
+      } else {
+        const curRowAfterPrompt = endAtMargin ? endRow : endRow;
+        const up = curRowAfterPrompt - cursorRow;
+        if (up > 0) process.stdout.write(`\x1b[${up}A`);
+      }
+
+      process.stdout.write("\r");
+      if (cursorCol > 0) process.stdout.write(`\x1b[${cursorCol}C`);
+      prevCursorRow = cursorRow;
+    };
+
+    const finish = (value) => {
+      process.stdin.removeListener("keypress", onKey);
+      if (process.stdin.setRawMode) process.stdin.setRawMode(Boolean(wasRaw));
+      moveToPromptOrigin();
+      prevCursorRow = 0;
+      if (value !== null) {
+        process.stdout.write(`${accent("›")} ${value}\n`);
+      }
+      resolve(value);
+    };
+
+    const onKey = (str, key = {}) => {
+      if (key.ctrl && key.name === "c") {
+        if (buf.length > 0) {
+          buf = "";
+          cursor = 0;
+          selIdx = 0;
+          menuDismissed = false;
+          render();
+        } else {
+          finish(null);
+        }
+        return;
+      }
+      if (key.ctrl && key.name === "d" && buf.length === 0) {
+        finish(null);
+        return;
+      }
+
+      const suggestions = activeSuggestions();
+
+      if (key.name === "escape") {
+        if (suggestions.length > 0) {
+          menuDismissed = true;
+          render();
+        }
+        return;
+      }
+
+      if (key.name === "tab") {
+        if (suggestions.length > 0) {
+          const picked = suggestions[selIdx];
+          buf = picked.insert;
+          cursor = buf.length;
+          selIdx = 0;
+          menuDismissed = false;
+          render();
+        }
+        return;
+      }
+
+      if (key.name === "up") {
+        if (suggestions.length > 0) {
+          selIdx = (selIdx - 1 + suggestions.length) % suggestions.length;
+          render();
+        } else if (history.length > 0 && histIdx > 0) {
+          if (histIdx === history.length) draftBeforeHist = buf;
+          histIdx--;
+          buf = history[histIdx];
+          cursor = buf.length;
+          menuDismissed = true;
+          render();
+        }
+        return;
+      }
+
+      if (key.name === "down") {
+        if (suggestions.length > 0) {
+          selIdx = (selIdx + 1) % suggestions.length;
+          render();
+        } else if (histIdx < history.length) {
+          histIdx++;
+          buf = histIdx === history.length ? draftBeforeHist : history[histIdx];
+          cursor = buf.length;
+          menuDismissed = true;
+          render();
+        }
+        return;
+      }
+
+      if (key.name === "return" || key.name === "enter") {
+        if (suggestions.length > 0) {
+          const picked = suggestions[selIdx];
+          const trimmed = buf.trim();
+          if (picked.submitOnEnter || trimmed !== picked.insert.trim()) {
+            finish(picked.insert.trim());
+            return;
+          }
+        }
+        finish(buf);
+        return;
+      }
+
+      if (key.name === "left") {
+        if (cursor > 0) cursor--;
+        render();
+        return;
+      }
+      if (key.name === "right") {
+        if (cursor < buf.length) cursor++;
+        render();
+        return;
+      }
+      if (key.name === "home" || (key.ctrl && key.name === "a")) {
+        cursor = 0;
+        render();
+        return;
+      }
+      if (key.name === "end" || (key.ctrl && key.name === "e")) {
+        cursor = buf.length;
+        render();
+        return;
+      }
+      if (key.ctrl && key.name === "u") {
+        buf = buf.slice(cursor);
+        cursor = 0;
+        selIdx = 0;
+        menuDismissed = false;
+        render();
+        return;
+      }
+      if (key.name === "backspace") {
+        if (cursor > 0) {
+          buf = buf.slice(0, cursor - 1) + buf.slice(cursor);
+          cursor--;
+          selIdx = 0;
+          menuDismissed = false;
+          render();
+        }
+        return;
+      }
+      if (key.name === "delete") {
+        if (cursor < buf.length) {
+          buf = buf.slice(0, cursor) + buf.slice(cursor + 1);
+          selIdx = 0;
+          menuDismissed = false;
+          render();
+        }
+        return;
+      }
+
+      if (str && !key.ctrl && !key.meta && str >= " ") {
+        buf = buf.slice(0, cursor) + str + buf.slice(cursor);
+        cursor += str.length;
+        selIdx = 0;
+        menuDismissed = false;
+        render();
+      }
+    };
+
+    render();
+    process.stdin.on("keypress", onKey);
+  });
+}
+
+function hydrateStateFromRecord(rec) {
+  return {
+    id: rec.id,
+    title: rec.title || "",
+    contents: Array.isArray(rec.contents) ? rec.contents : [],
+    turnState: rec.turn_state && typeof rec.turn_state === "object" ? rec.turn_state : {},
+    baseThinking: rec.base_thinking_level || "",
+    spentUsd: Number(rec.spent_usd) || 0,
+    totalTurns: Number(rec.turns) || 0,
+    lastCtxTok: 0,
+    lastCachePct: 0,
+  };
+}
+
+function activeProviderLabel(model, org = null) {
+  const keys = loadLocalKeys();
+  const prov = providerForModel(model);
+  const vaultProviders = orgVaultSummary(org);
+
+  if (prov === "anthropic") {
+    if (process.env.ANTHROPIC_API_KEY) return `${accent("Anthropic")} ${dim("(env ANTHROPIC_API_KEY)")}`;
+    if (keys.anthropic_api_key) return `${accent("Anthropic")} ${dim("(local key)")}`;
+    if (vaultProviders.includes("anthropic")) return `${accent("Anthropic")} ${dim("(Org Vault)")}`;
+    return `${amber("none")} ${dim("— run /keys")}`;
+  }
+  if (prov === "openai") {
+    if (process.env.OPENAI_API_KEY) return `${accent("OpenAI")} ${dim("(env OPENAI_API_KEY)")}`;
+    if (keys.openai_api_key) return `${accent("OpenAI")} ${dim("(local key)")}`;
+    if (vaultProviders.includes("openai")) return `${accent("OpenAI")} ${dim("(Org Vault)")}`;
+    return `${amber("none")} ${dim("— run /keys")}`;
+  }
+  if (prov === "bedrock") {
+    const reg = (process.env.AWS_REGION || keys.bedrock_region || "us-east-1").trim();
+    if (process.env.AWS_BEARER_TOKEN_BEDROCK || process.env.BEDROCK_API_KEY) return `${accent("AWS Bedrock")} ${dim(`(env · ${reg})`)}`;
+    if (keys.bedrock_api_key) return `${accent("AWS Bedrock")} ${dim(`(local key · ${reg})`)}`;
+    if (vaultProviders.includes("bedrock")) return `${accent("AWS Bedrock")} ${dim("(Org Vault)")}`;
+    return `${amber("none")} ${dim("— run /keys")}`;
+  }
+
+  // Gemini / Vertex
+  if (process.env.GEMINI_API_KEY) return `${accent("Gemini API")} ${dim("(env GEMINI_API_KEY)")}`;
+  if (keys.gemini_api_key) return `${accent("Gemini API")} ${dim("(local key)")}`;
+  const explicitProject = (keys.vertex_project || process.env.VERTEX_PROJECT || "").trim();
+  if (!explicitProject && (vaultProviders.includes("vertex") || vaultProviders.includes("gemini"))) {
+    const v = vaultProviders.includes("vertex") ? "Vertex AI" : "Gemini API";
+    return `${accent(v)} ${dim("(Org Vault)")}`;
+  }
+  const project = detectGcloudProject();
+  if (project && fetchGcloudAccessToken()) {
+    const loc = (keys.vertex_location || process.env.VERTEX_LOCATION || "global").trim();
+    return `${accent("Vertex AI")} ${dim(`(gcloud · ${project} · ${loc})`)}`;
+  }
+  return `${amber("none")} ${dim("— run /keys or gcloud auth login")}`;
+}
+
+function printWelcomeBanner(sess, opts, cwd, resumedRec = null) {
+  const account = sess?.token
+    ? `${accent("●")} ${sess.user?.email || "signed in"} ${dim(`(${sess.org?.name || "workspace"})`)}`
+    : `${amber("○")} Not signed in ${dim("— run /login")}`;
+  const emblem = renderHalftoneEmblem(Math.floor(Date.now() / 1000) % 10);
+  const infoLines = [
+    `${bold("OFCH")} ${dim(`v${VERSION} · One Fucking Cheap Harness`)}`,
+    `${dim("Account:")}   ${account}`,
+    `${dim("Model:")}     ${bold(opts.model)} ${dim(`(effort: ${opts.effort} · theme: ${activeThemeName})`)}`,
+    `${dim("Provider:")}  ${activeProviderLabel(opts.model, sess?.org)}`,
+    `${dim("Workspace:")} ${dim(cwd)}`,
+    resumedRec
+      ? `${accent("↻")} ${dim(`Resumed: ${resumedRec.title.slice(0, 44)} ($${Number(resumedRec.spent_usd || 0).toFixed(4)})`)}`
+      : dim("Type / for live commands · ↑/↓ + Enter or Tab"),
+  ];
+  const combined = emblem.map((art, i) => `${art}   ${infoLines[i] || ""}`);
+  console.log("");
+  console.log(drawBox(combined));
+  console.log("");
+}
+
+async function cmdInteractive(opts, initialRecord = null) {
+  let sess = loadSession();
+  let allowedModels = await fetchAllowedModels(sess);
+  const cwd = path.resolve(opts.workspace || process.cwd());
+  if (!opts.model) opts.model = initialRecord?.model || DEFAULT_MODEL;
+  if (!opts.effort) opts.effort = initialRecord?.effort || "auto";
+
+  printWelcomeBanner(sess, opts, cwd, initialRecord);
+
+  let state = initialRecord
+    ? hydrateStateFromRecord(initialRecord)
+    : { contents: [], turnState: {}, baseThinking: "", spentUsd: 0, totalTurns: 0, lastCtxTok: 0, lastCachePct: 0 };
+  const history = [];
+
+  const getSuggestions = (input) => {
+    if (!input.startsWith("/")) return [];
+    if (input.startsWith("/model ")) {
+      const q = input.slice(7).toLowerCase();
+      return allowedModels
+        .filter((m) => m.id.toLowerCase().includes(q) || m.label.toLowerCase().includes(q))
+        .map((m) => ({
+          label: m.id,
+          desc: [m.label !== m.id ? m.label : "", m.provider].filter(Boolean).join(" · "),
+          insert: `/model ${m.id}`,
+          submitOnEnter: true,
+        }));
+    }
+    if (input.startsWith("/effort ")) {
+      const q = input.slice(8).toLowerCase();
+      return EFFORT_OPTIONS
+        .filter((e) => e.value.startsWith(q))
+        .map((e) => ({
+          label: e.value,
+          desc: e.meta,
+          insert: `/effort ${e.value}`,
+          submitOnEnter: true,
+        }));
+    }
+    if (input.startsWith("/theme ")) {
+      const q = input.slice(7).toLowerCase();
+      return Object.values(THEMES)
+        .filter((t) => t.label.startsWith(q))
+        .map((t) => ({
+          label: t.label,
+          desc: t.desc,
+          insert: `/theme ${t.label}`,
+          submitOnEnter: true,
+        }));
+    }
+    const q = input.toLowerCase();
+    return SLASH_COMMANDS
+      .filter((c) => c.cmd.startsWith(q))
+      .map((c) => ({
+        label: c.cmd,
+        desc: c.desc,
+        insert: c.cmd === "/model" || c.cmd === "/effort" || c.cmd === "/theme" ? `${c.cmd} ` : c.cmd,
+        submitOnEnter: c.cmd !== "/model" && c.cmd !== "/effort" && c.cmd !== "/theme",
+      }));
+  };
+
+  while (true) {
+    const git = getGitInfo(cwd);
+    const gitPart = git ? `${git.branch}${git.dirty ? "*" : ""}` : path.basename(cwd);
+    const ctxPart = state.lastCtxTok ? ` · ${(state.lastCtxTok / 1000).toFixed(1)}k ctx (${state.lastCachePct}% cached)` : "";
+    const savPart = formatSavingsCompact(state.spentUsd, sess?.org);
+    const statusLine = dim(`  ${gitPart} · ${opts.model} (${opts.effort})${ctxPart} · $${state.spentUsd.toFixed(4)}${savPart ? ` · ${savPart}` : ""}`);
+
+    const rawLine = await readInteractivePrompt({ getSuggestions, history, statusLine });
+    if (rawLine === null) {
+      console.log("");
+      return;
+    }
+    const line = rawLine.trim();
+    if (!line) continue;
+    history.push(line);
+
+    if (line === "/exit" || line === "/quit" || line === "exit") {
+      return;
+    }
+    if (line === "/clear") {
+      state = { contents: [], turnState: {}, baseThinking: "", spentUsd: 0, totalTurns: 0, lastCtxTok: 0, lastCachePct: 0 };
+      console.log(dim("  Session context cleared.\n"));
+      continue;
+    }
+    if (line === "/keys") {
+      await cmdKeys();
+      continue;
+    }
+    if (line === "/account") {
+      printAccount();
+      continue;
+    }
+    if (line === "/savings") {
+      printSavings(state.spentUsd, sess?.org);
+      continue;
+    }
+    if (line === "/diff") {
+      printGitDiff(cwd);
+      continue;
+    }
+    if (line === "/doctor") {
+      await cmdDoctor();
+      continue;
+    }
+    if (line === "/resume") {
+      const saved = listCliSessions(9);
+      if (saved.length === 0) {
+        console.log(dim("  No saved sessions yet.\n"));
+        continue;
+      }
+      const pickedId = await selectMenu(
+        "Resume session",
+        saved.map((rec) => ({
+          value: rec.id,
+          label: (rec.title || rec.id).slice(0, 40),
+          meta: `${path.basename(rec.cwd || ".")} · $${Number(rec.spent_usd || 0).toFixed(4)} · ${String(rec.updated_at || "").slice(0, 16).replace("T", " ")}`,
+        })),
+        state.id,
+      );
+      if (pickedId) {
+        const rec = saved.find((r) => r.id === pickedId);
+        if (rec) {
+          state = hydrateStateFromRecord(rec);
+          if (rec.model) opts.model = rec.model;
+          if (rec.effort) opts.effort = rec.effort;
+          console.log(`${accent("✓")} Resumed ${bold(rec.title || rec.id)} ${dim(`($${state.spentUsd.toFixed(4)})`)}\n`);
+        }
+      }
+      continue;
+    }
+    if (line === "/theme") {
+      const picked = await selectMenu(
+        "Select halftone theme",
+        Object.values(THEMES).map((t) => ({ value: t.label, label: t.label, meta: t.desc })),
+        activeThemeName,
+      );
+      if (picked && THEMES[picked]) {
+        activeThemeName = picked;
+        saveConfig({ theme: picked });
+        printWelcomeBanner(sess, opts, cwd);
+      }
+      continue;
+    }
+    if (line.startsWith("/theme ")) {
+      const next = line.slice(7).trim().toLowerCase();
+      if (THEMES[next]) {
+        activeThemeName = next;
+        saveConfig({ theme: next });
+        printWelcomeBanner(sess, opts, cwd);
+      } else {
+        console.log(`${red("✗")} Unknown theme "${next}". Choose: ${Object.keys(THEMES).join(", ")}\n`);
+      }
+      continue;
+    }
+    if (line === "/login") {
+      await cmdLogin();
+      sess = loadSession();
+      allowedModels = await fetchAllowedModels(sess);
+      console.log("");
+      continue;
+    }
+    if (line === "/logout") {
+      console.log(clearSession() ? `${accent("✓")} Logged out.\n` : dim("  No active session.\n"));
+      sess = null;
+      allowedModels = FALLBACK_MODELS;
+      continue;
+    }
+    if (line === "/status") {
+      printStatus();
+      console.log(`  ${dim("Model:")} ${bold(opts.model)} ${dim(`(effort: ${opts.effort} · theme: ${activeThemeName})`)}\n`);
+      continue;
+    }
+    if (line === "/model") {
+      allowedModels = await fetchAllowedModels(loadSession());
+      const picked = await selectMenu(
+        "Select model",
+        allowedModels.map((m) => ({
+          value: m.id,
+          label: m.id,
+          meta: [m.label !== m.id ? m.label : "", m.provider].filter(Boolean).join(" · "),
+        })),
+        opts.model,
+      );
+      if (picked) {
+        opts.model = picked;
+        console.log(`${accent("✓")} Model set to ${bold(picked)} ${dim("·")} ${activeProviderLabel(picked, sess?.org)}\n`);
+      }
+      continue;
+    }
+    if (line.startsWith("/model ")) {
+      const next = line.slice(7).trim();
+      if (next) {
+        opts.model = next;
+        console.log(`${accent("✓")} Model set to ${bold(next)} ${dim("·")} ${activeProviderLabel(next, sess?.org)}\n`);
+      }
+      continue;
+    }
+    if (line === "/effort") {
+      const picked = await selectMenu("Select reasoning effort", EFFORT_OPTIONS, opts.effort);
+      if (picked) {
+        opts.effort = picked;
+        console.log(`${accent("✓")} Effort set to ${bold(picked)}\n`);
+      }
+      continue;
+    }
+    if (line.startsWith("/effort ")) {
+      const next = line.slice(8).trim().toLowerCase();
+      if (EFFORT_OPTIONS.some((e) => e.value === next)) {
+        opts.effort = next;
+        console.log(`${accent("✓")} Effort set to ${bold(next)}\n`);
+      } else {
+        console.log(`${red("✗")} Unknown effort "${next}". Choose: auto, low, medium, high, xhigh\n`);
+      }
+      continue;
+    }
+    if (line === "/help") {
+      console.log("");
+      for (const c of SLASH_COMMANDS) {
+        console.log(`  ${accent(c.cmd.padEnd(10))} ${dim(c.desc)}`);
+      }
+      console.log("");
+      continue;
+    }
+    if (line.startsWith("/")) {
+      const suggestions = SLASH_COMMANDS.filter((c) => c.cmd.startsWith(line.toLowerCase()));
+      if (suggestions.length > 0) {
+        console.log(dim(`  Did you mean: ${suggestions.map((c) => c.cmd).join(", ")}?\n`));
+      } else {
+        console.log(`${amber("!")} Unknown command ${bold(line)}. Type ${bold("/help")} for available commands.\n`);
+      }
+      continue;
+    }
+
+    await runTurnLoop(line, opts, state);
+    console.log("");
+  }
+}
+
+function printStatus() {
+  const sData = loadSession();
+  const base = (sData?.api_url || apiBaseUrl()).replace(/\/+$/, "");
+  if (!sData?.token) {
+    console.log(`${amber("○")} Not signed in ${dim(`(API: ${base})`)}`);
+    console.log(dim(`  Run ${bold("ofch login")} to authenticate.`));
+    return;
+  }
+  const local = summarizeLocalProviders();
+  const vault = orgVaultSummary(sData.org);
+  console.log(`${accent("●")} Signed in as ${bold(sData.user?.email || "unknown")}`);
+  console.log(`  ${dim("Workspace:")} ${sData.org?.name || sData.user?.org_id || "-"}`);
+  console.log(`  ${dim("Providers:")} ${[...vault.map((v) => `vault:${v}`), ...local].join(", ") || dim("none (run ofch keys)")}`);
+  console.log(`  ${dim("Account:")}   ${hyperlink(`${base}/admin`)}`);
+}
+
+function printHelp() {
+  console.log(`
+${badge1()}  ${bold("OFCH")} ${dim(`v${VERSION} · One Fucking Cheap Harness`)}  ${hyperlink("https://ofch.dev")}
+
+${bold("Usage")}
+  ${accent("ofch")}                               Start interactive session
+  ${accent("ofch -c | --continue")}               Resume most recent session
+  ${accent("ofch --resume")}                      Pick a previous session to resume
+  ${accent("ofch login")}                         Sign in to One AI Cloud (opens browser)
+  ${accent("ofch logout")}                        Clear local session credentials
+  ${accent("ofch status")}                        Show active session and API endpoint
+  ${accent("ofch doctor")}                        Check auth, API, models, BYOK, and git
+  ${accent("ofch")} ${dim('[options] "<prompt>"')}          Run a one-shot task (also reads piped stdin)
+  ${accent("ofch exec --json")} ${dim('"<prompt>"')}       Headless NDJSON event stream (CI / T3 Code)
+
+${bold("Options")}
+  ${dim("-m, --model <id>")}                   Model ID ${dim(`(default: ${DEFAULT_MODEL})`)}
+  ${dim("-e, --effort <level>")}               auto | low | medium | high | xhigh ${dim("(default: auto)")}
+  ${dim("-w, --workspace <dir>")}              Workspace directory ${dim("(default: cwd)")}
+  ${dim("-c, --continue")}                     Continue most recent saved session
+  ${dim("--resume")}                           Choose a saved session interactively
+  ${dim("--json")}                             Emit newline-delimited JSON events
+  ${dim("--theme <name>")}                     Halftone theme: pine | ice | amber | wine
+  ${dim("--max-turns <n>")}                    Maximum turns ${dim(`(default: ${DEFAULT_MAX_TURNS})`)}
+  ${dim("--max-cost <usd>")}                   Optional hard USD spend ceiling
+  ${dim("--no-browser")}                       Don't auto-open browser during login
+  ${dim("-v, --version")}                      Print version
+  ${dim("-h, --help")}                         Show this help
+
+${bold("Environment")}
+  ${dim("OFCH_API_URL")}                       One AI Cloud base URL ${dim(`(default: ${DEFAULT_API_URL})`)}
+  ${dim("ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY")}  Optional transient BYOK keys
+`);
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  if (args.includes("-h") || args.includes("--help")) {
+    printHelp();
+    return;
+  }
+  if (args.includes("-v") || args.includes("--version")) {
+    console.log(`ofch ${VERSION}`);
+    return;
+  }
+  if (args[0] === "login") {
+    await cmdLogin({ noBrowser: args.includes("--no-browser") });
+    return;
+  }
+  if (args[0] === "logout") {
+    console.log(clearSession() ? `${accent("✓")} Logged out.` : dim("No active session."));
+    return;
+  }
+  if (args[0] === "status") {
+    printStatus();
+    return;
+  }
+  if (args[0] === "doctor") {
+    await cmdDoctor();
+    return;
+  }
+  if (args[0] === "keys") {
+    await cmdKeys();
+    return;
+  }
+  if (args[0] === "account") {
+    printAccount();
+    return;
+  }
+
+  const opts = {};
+  const promptParts = [];
+  let startIdx = 0;
+  if (args[0] === "exec") {
+    opts.exec = true;
+    startIdx = 1;
+  }
+  for (let i = startIdx; i < args.length; i++) {
+    const a = args[i];
+    if ((a === "-m" || a === "--model") && args[i + 1]) opts.model = args[++i];
+    else if ((a === "-e" || a === "--effort") && args[i + 1]) opts.effort = args[++i];
+    else if ((a === "-w" || a === "--workspace") && args[i + 1]) opts.workspace = args[++i];
+    else if (a === "--theme" && args[i + 1]) {
+      const t = args[++i].toLowerCase();
+      if (THEMES[t]) activeThemeName = t;
+    } else if (a === "--max-turns" && args[i + 1]) opts.maxTurns = args[++i];
+    else if (a === "--max-cost" && args[i + 1]) opts.maxCost = args[++i];
+    else if (a === "-c" || a === "--continue") opts.continueSession = true;
+    else if (a === "--resume") opts.resumeSession = true;
+    else if (a === "--json") opts.json = true;
+    else if (a === "--no-browser") opts.noBrowser = true;
+    else promptParts.push(a);
+  }
+
+  const pipedInput = await readPipedStdin();
+  let prompt = promptParts.join(" ").trim();
+  if (pipedInput) {
+    prompt = prompt
+      ? `${prompt}\n\n<stdin>\n${truncateMiddle(pipedInput, MAX_OUTPUT_CHARS)}\n</stdin>`
+      : truncateMiddle(pipedInput, MAX_OUTPUT_CHARS);
+  }
+
+  const cwd = path.resolve(opts.workspace || process.cwd());
+  let resumedRecord = null;
+  if (opts.continueSession) {
+    const all = listCliSessions(20);
+    resumedRecord = all.find((r) => r.cwd === cwd) || all[0] || null;
+  } else if (opts.resumeSession && IS_TTY) {
+    const saved = listCliSessions(9);
+    if (saved.length > 0) {
+      const pickedId = await selectMenu(
+        "Resume session",
+        saved.map((rec) => ({
+          value: rec.id,
+          label: (rec.title || rec.id).slice(0, 40),
+          meta: `${path.basename(rec.cwd || ".")} · $${Number(rec.spent_usd || 0).toFixed(4)} · ${String(rec.updated_at || "").slice(0, 16).replace("T", " ")}`,
+        })),
+        null,
+      );
+      if (pickedId) resumedRecord = saved.find((r) => r.id === pickedId) || null;
+    }
+  }
+
+  if (!prompt) {
+    if (IS_TTY && !opts.exec) {
+      await cmdInteractive(opts, resumedRecord);
+    } else {
+      printHelp();
+    }
+    return;
+  }
+
+  const initialState = resumedRecord ? hydrateStateFromRecord(resumedRecord) : null;
+  await cmdRun(prompt, opts, initialState);
+}
+
+main().catch((err) => {
+  console.error(`${red("✗", USE_ERR_COLOR)} ${err?.message || String(err)}`);
+  process.exit(1);
+});

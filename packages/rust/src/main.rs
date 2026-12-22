@@ -1,0 +1,1977 @@
+//! OFCH (One Fucking Cheap Harness) - Native Rust thin local executor CLI for One AI Company Cloud.
+//! Zero proprietary prompts, thresholds, or compaction logic live in this binary.
+
+mod config;
+mod tier3;
+mod ui;
+
+use config::{
+    active_provider_label, api_base_url, base64_encode, capture_git_snapshot, clear_local_keys,
+    clear_session, cli_sessions_dir, detect_gcloud_project, discover_agents_and_skills,
+    extract_meaningful_commands, fetch_gcloud_access_token, fmt_usd_short, format_savings_compact,
+    get_git_info, index_workspace_files, list_cli_sessions, load_config, load_local_keys,
+    load_session, make_session_id, mime_for_path, notify_completion, org_vault_summary,
+    persist_cli_session, print_git_diff, resolve_byok_headers, resolve_savings_policy,
+    restore_git_snapshot, save_config_key, save_local_keys, save_session,
+    summarize_local_providers, GitSnapshot, DEFAULT_API_URL, DEFAULT_MODEL,
+};
+use reqwest::blocking::Client;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::env;
+use std::io::{self, IsTerminal, Read};
+use std::path::{Path, PathBuf};
+use std::process::{self, Child, Command, Stdio};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use ui::{
+    accent, amber, badge1, bold, confirm_bash_command, cyan, dim, draw_box, find_theme, hyperlink,
+    read_interactive_prompt, read_line_masked, red, render_halftone_emblem, render_markdown,
+    select_menu, stderr_color, stdout_color, term_cols, truncate_visible,
+    wait_rate_limit_countdown, ConfirmChoice, MenuItem, Spinner, Suggestion, Theme, THEMES,
+};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_MAX_TURNS: usize = 40;
+const MAX_OUTPUT_CHARS: usize = 12_000;
+
+struct SlashCmd {
+    cmd: &'static str,
+    desc: &'static str,
+    takes_arg: bool,
+}
+
+const SLASH_COMMANDS: &[SlashCmd] = &[
+    SlashCmd { cmd: "/model", desc: "Switch model (live picker or /model <id>)", takes_arg: true },
+    SlashCmd { cmd: "/keys", desc: "Configure local API keys or GCP Vertex (gcloud)", takes_arg: false },
+    SlashCmd { cmd: "/account", desc: "Show account, workspace & clickable Billing/Admin link", takes_arg: false },
+    SlashCmd { cmd: "/savings", desc: "Show estimated session savings vs Claude Code & Antigravity", takes_arg: false },
+    SlashCmd { cmd: "/effort", desc: "Set reasoning effort (auto | low | medium | high | xhigh)", takes_arg: true },
+    SlashCmd { cmd: "/undo", desc: "Revert last turn's chat context AND git file edits", takes_arg: false },
+    SlashCmd { cmd: "/rewind", desc: "Pick an earlier checkpoint to restore chat + files", takes_arg: false },
+    SlashCmd { cmd: "/diff", desc: "Show colorized git diff in current workspace", takes_arg: false },
+    SlashCmd { cmd: "/check", desc: "Run zero-config stack diagnostics (tsc, cargo, go, ruff)", takes_arg: false },
+    SlashCmd { cmd: "/autocheck", desc: "Toggle auto-diagnostics after edits (0 tokens when clean)", takes_arg: false },
+    SlashCmd { cmd: "/mcp", desc: "List configured zero-bloat MCP servers", takes_arg: false },
+    SlashCmd { cmd: "/resume", desc: "Resume a previous saved OFCH session", takes_arg: false },
+    SlashCmd { cmd: "/theme", desc: "Switch halftone theme (pine | ice | amber | wine)", takes_arg: true },
+    SlashCmd { cmd: "/notify", desc: "Toggle completion sound/bell on runs > 15s", takes_arg: false },
+    SlashCmd { cmd: "/confirm", desc: "Toggle bash command confirmation before execution", takes_arg: false },
+    SlashCmd { cmd: "/timestamps", desc: "Toggle [HH:MM:SS] timestamps on turn HUD", takes_arg: false },
+    SlashCmd { cmd: "/doctor", desc: "Run environment, auth, and cloud health check", takes_arg: false },
+    SlashCmd { cmd: "/status", desc: "Show active session, org, and API endpoint", takes_arg: false },
+    SlashCmd { cmd: "/login", desc: "Sign in to One AI Cloud via browser", takes_arg: false },
+    SlashCmd { cmd: "/logout", desc: "Clear local session credentials", takes_arg: false },
+    SlashCmd { cmd: "/clear", desc: "Clear current session context", takes_arg: false },
+    SlashCmd { cmd: "/help", desc: "List available slash commands", takes_arg: false },
+    SlashCmd { cmd: "/exit", desc: "Quit interactive session", takes_arg: false },
+];
+
+const EFFORT_OPTIONS: &[(&str, &str)] = &[
+    ("auto", "Fucking trust us (max savings · adaptive)"),
+    ("low", "Fastest & cheapest"),
+    ("medium", "Balanced speed & depth"),
+    ("high", "Deep multi-file reasoning"),
+    ("xhigh", "Maximum reasoning budget"),
+];
+
+#[derive(Clone)]
+struct ModelItem {
+    id: String,
+    label: String,
+    provider: String,
+}
+
+fn fallback_models() -> Vec<ModelItem> {
+    vec![
+        ModelItem { id: "gemini-4-neon".into(), label: "Gemini 4 Neon".into(), provider: "vertex".into() },
+        ModelItem { id: "gemini-2.5-pro".into(), label: "Gemini 2.5 Pro".into(), provider: "vertex".into() },
+        ModelItem { id: "claude-sonnet-4-6".into(), label: "Claude Sonnet 4.6".into(), provider: "anthropic".into() },
+        ModelItem { id: "claude-opus-4-6".into(), label: "Claude Opus 4.6".into(), provider: "anthropic".into() },
+    ]
+}
+
+fn fetch_allowed_models(sess: Option<&Value>, strict: bool) -> Option<Vec<ModelItem>> {
+    let Some(s) = sess else { return if strict { None } else { Some(fallback_models()) }; };
+    let token = s.get("token").and_then(|v| v.as_str()).unwrap_or("");
+    if token.is_empty() {
+        return if strict { None } else { Some(fallback_models()) };
+    }
+    let base = s.get("api_url").and_then(|v| v.as_str()).map(|x| x.trim_end_matches('/').to_string()).unwrap_or_else(api_base_url);
+    let org_id = s.pointer("/user/org_id").or_else(|| s.pointer("/org/id")).and_then(|v| v.as_str()).unwrap_or("");
+    let url = if org_id.is_empty() {
+        format!("{base}/api/v1/models")
+    } else {
+        format!("{base}/api/v1/models?org_id={org_id}")
+    };
+    let client = Client::builder().timeout(Duration::from_secs(10)).build().ok()?;
+    let resp = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("X-OneAI-Client-Version", VERSION)
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return if strict { None } else { Some(fallback_models()) };
+    }
+    let data: Value = resp.json().ok()?;
+    let models = data.get("models").and_then(|v| v.as_array())?;
+    let parsed: Vec<ModelItem> = models
+        .iter()
+        .filter_map(|m| {
+            let id = m.get("id")?.as_str()?.trim().to_string();
+            if id.is_empty() { return None; }
+            let label = m.get("label").and_then(|v| v.as_str()).unwrap_or(&id).to_string();
+            let provider = m.get("provider").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            Some(ModelItem { id, label, provider })
+        })
+        .collect();
+    if parsed.is_empty() {
+        if strict { None } else { Some(fallback_models()) }
+    } else {
+        Some(parsed)
+    }
+}
+
+pub fn sign_request(method: &str, req_path: &str, body: &[u8], signing_key: &str) -> (String, String, String) {
+    ofch_core::signing::sign_request(method, req_path, body, signing_key)
+}
+
+fn truncate_middle(text: &str, max_chars: usize) -> String {
+    if text.is_empty() {
+        return "(no output)".to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_string();
+    }
+    let head = (max_chars * 55) / 100;
+    let tail = max_chars.saturating_sub(head + 64);
+    let omitted = chars.len().saturating_sub(head + tail);
+    let h: String = chars[..head].iter().collect();
+    let t: String = chars[chars.len() - tail..].iter().collect();
+    format!("{h}\n\n... [{omitted} chars omitted] ...\n\n{t}")
+}
+
+const DEFAULT_BASH_TIMEOUT_S: u64 = 60;
+
+/// Read a pipe into a shared buffer. After `detached` is set the data is drained but dropped, so a
+/// background process keeps running without filling memory.
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+    detached: Arc<AtomicBool>,
+) -> (thread::JoinHandle<()>, Arc<Mutex<Vec<u8>>>) {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let sink = buf.clone();
+    let handle = thread::spawn(move || {
+        let Some(mut r) = pipe else { return };
+        let mut tmp = [0u8; 8192];
+        while let Ok(n) = r.read(&mut tmp) {
+            if n == 0 {
+                break;
+            }
+            if !detached.load(Ordering::Relaxed) {
+                sink.lock().unwrap().extend_from_slice(&tmp[..n]);
+            }
+        }
+    });
+    (handle, buf)
+}
+
+/// Kill bash and everything it started. The child stays in our process group so that Ctrl-C in the
+/// terminal still reaches it, which is why this walks the process tree instead of using killpg.
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(out) = Command::new("ps").args(["-axo", "pid=,ppid="]).output() {
+        let table: Vec<(u32, u32)> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| {
+                let mut it = l.split_whitespace().filter_map(|n| n.parse().ok());
+                Some((it.next()?, it.next()?))
+            })
+            .collect();
+        let mut tree = vec![child.id()];
+        let mut i = 0;
+        while i < tree.len() {
+            let parent = tree[i];
+            tree.extend(table.iter().filter(|(_, pp)| *pp == parent).map(|(p, _)| *p));
+            i += 1;
+        }
+        let _ = Command::new("kill")
+            .arg("-KILL")
+            .args(tree.iter().map(|p| p.to_string()))
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBool) -> (i32, String) {
+    let timeout_s = match timeout_s {
+        Some(t) if t > 0.0 => t.clamp(5.0, 300.0) as u64,
+        _ => DEFAULT_BASH_TIMEOUT_S,
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return (130, "[cancelled]".to_string());
+    }
+    // Use non-login `bash -c` so user ~/.profile warnings never pollute tool stderr
+    let spawned = Command::new("bash")
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(err) => return (1, format!("Failed to execute bash: {err}")),
+    };
+    let detached = Arc::new(AtomicBool::new(false));
+    let (t_out, out_buf) = spawn_pipe_reader(child.stdout.take(), detached.clone());
+    let (t_err, err_buf) = spawn_pipe_reader(child.stderr.take(), detached.clone());
+
+    let start = Instant::now();
+    let mut note = None;
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code().unwrap_or(1),
+            Ok(None) if cancel.load(Ordering::Relaxed) => {
+                kill_process_tree(&mut child);
+                note = Some("[cancelled]".to_string());
+                break 130;
+            }
+            Ok(None) if start.elapsed() >= Duration::from_secs(timeout_s) => {
+                kill_process_tree(&mut child);
+                note = Some(format!("[timed out after {timeout_s}s]"));
+                break 124;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(15)),
+            Err(_) => break 1,
+        }
+    };
+    // Background children (`server &`) inherit the pipes; do not wait for them to exit
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !(t_out.is_finished() && t_err.is_finished()) {
+        if Instant::now() >= deadline {
+            detached.store(true, Ordering::Relaxed);
+            note.get_or_insert_with(|| {
+                "[a background process is still running; its further output is not captured]".to_string()
+            });
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let stdout = String::from_utf8_lossy(&out_buf.lock().unwrap()).trim().to_string();
+    let stderr = String::from_utf8_lossy(&err_buf.lock().unwrap()).trim().to_string();
+    let mut parts = Vec::new();
+    if !stdout.is_empty() {
+        parts.push(stdout);
+    }
+    if !stderr.is_empty() {
+        parts.push(format!("[stderr]\n{stderr}"));
+    }
+    let mut output = truncate_middle(&parts.join("\n"), MAX_OUTPUT_CHARS);
+    if let Some(n) = note {
+        output = format!("{output}\n{n}");
+    }
+    (code, output)
+}
+
+fn open_browser(url: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    let res = Command::new("open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    #[cfg(target_os = "windows")]
+    let res = Command::new("cmd").args(["/c", "start", "", url]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let res = Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    res.is_ok()
+}
+
+fn read_piped_stdin() -> String {
+    if io::stdin().is_terminal() {
+        return String::new();
+    }
+    let mut s = String::new();
+    let _ = io::stdin().read_to_string(&mut s);
+    s.trim().to_string()
+}
+
+fn print_tool_error_preview(output: &str) {
+    let ec = stderr_color();
+    if output.is_empty() || output == "(no output)" {
+        return;
+    }
+    let lines: Vec<&str> = output.lines().map(|l| l.trim_end()).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        return;
+    }
+    let start = lines.len().saturating_sub(3);
+    if start > 0 {
+        eprintln!("    {}", dim(&format!("│ … +{start} earlier line{}", if start == 1 { "" } else { "s" }), ec));
+    }
+    for l in &lines[start..] {
+        let clipped: String = if l.chars().count() > 100 {
+            format!("{}…", l.chars().take(99).collect::<String>())
+        } else {
+            (*l).to_string()
+        };
+        eprintln!("    {} {}", dim("│", ec), red(&clipped, ec));
+    }
+}
+
+fn cmd_keys(theme: &Theme) {
+    let c = stdout_color();
+    let sess = load_session();
+    let vault = org_vault_summary(sess.as_ref().and_then(|s| s.get("org")));
+    let local = summarize_local_providers();
+    let keys = load_local_keys();
+
+    println!();
+    println!("  {} {}", bold("Model Provider Keys", c), dim("(stored locally in ~/.config/ofch/keys.json with 0600 perms)", c));
+    println!("  {}       {}", dim("Org Vault:", c), if vault.is_empty() { dim("none configured", c) } else { accent(&vault.join(", "), theme, c) });
+    println!("  {}  {}", dim("Local / gcloud:", c), if local.is_empty() { amber("none detected", c) } else { accent(&local.join(", "), theme, c) });
+    println!();
+
+    let gc_proj = detect_gcloud_project();
+    let items = vec![
+        MenuItem {
+            value: "vertex".into(),
+            label: "GCP Vertex AI (local gcloud)".into(),
+            meta: if gc_proj.is_empty() { "uses `gcloud auth print-access-token`".into() } else { format!("detected project: {gc_proj}") },
+        },
+        MenuItem {
+            value: "anthropic".into(),
+            label: "Anthropic API key".into(),
+            meta: if keys.contains_key("anthropic_api_key") { "saved locally".into() } else { "sk-ant-…".into() },
+        },
+        MenuItem {
+            value: "gemini".into(),
+            label: "Google Gemini API key".into(),
+            meta: if keys.contains_key("gemini_api_key") { "saved locally".into() } else { "AIza…".into() },
+        },
+        MenuItem {
+            value: "openai".into(),
+            label: "OpenAI API key".into(),
+            meta: if keys.contains_key("openai_api_key") { "saved locally".into() } else { "sk-…".into() },
+        },
+        MenuItem {
+            value: "bedrock".into(),
+            label: "AWS Bedrock API key".into(),
+            meta: if keys.contains_key("bedrock_api_key") { "saved locally".into() } else { "Bedrock bearer token".into() },
+        },
+        MenuItem {
+            value: "clear".into(),
+            label: "Clear all saved local keys".into(),
+            meta: "remove ~/.config/ofch/keys.json".into(),
+        },
+    ];
+
+    let Some(picked) = select_menu("Configure a provider", &items, Some("vertex"), theme) else { return; };
+    match picked.as_str() {
+        "clear" => {
+            if clear_local_keys() {
+                println!("  {} Cleared all local keys.\n", accent("✓", theme, c));
+            } else {
+                println!("{}", dim("  No saved local keys to clear.\n", c));
+            }
+        }
+        "vertex" => {
+            let Some(proj) = read_line_masked("GCP Project ID: ", false, &gc_proj) else { return; };
+            let cur_loc = keys.get("vertex_location").and_then(|v| v.as_str()).unwrap_or("global");
+            let Some(loc) = read_line_masked("Vertex Location (default: global): ", false, cur_loc) else { return; };
+            let loc = if loc.is_empty() { "global".to_string() } else { loc };
+            save_local_keys(&[("vertex_project", &proj), ("vertex_location", &loc)]);
+            if !fetch_gcloud_access_token().is_empty() {
+                println!("  {} Vertex AI configured ({} / {loc}) — local gcloud auth verified!\n", accent("✓", theme, c), bold(&proj, c));
+            } else {
+                println!("  {} Saved project {}, but `gcloud auth print-access-token` failed. Run {} first.\n", amber("!", c), bold(&proj, c), bold("gcloud auth login", c));
+            }
+        }
+        "anthropic" => {
+            if let Some(val) = read_line_masked("Anthropic API key (sk-ant-…): ", true, "") {
+                if !val.is_empty() {
+                    save_local_keys(&[("anthropic_api_key", &val)]);
+                    println!("  {} Saved Anthropic API key locally.\n", accent("✓", theme, c));
+                }
+            }
+        }
+        "gemini" => {
+            if let Some(val) = read_line_masked("Gemini API key (AIza…): ", true, "") {
+                if !val.is_empty() {
+                    save_local_keys(&[("gemini_api_key", &val)]);
+                    println!("  {} Saved Gemini API key locally.\n", accent("✓", theme, c));
+                }
+            }
+        }
+        "openai" => {
+            if let Some(val) = read_line_masked("OpenAI API key (sk-…): ", true, "") {
+                if !val.is_empty() {
+                    save_local_keys(&[("openai_api_key", &val)]);
+                    println!("  {} Saved OpenAI API key locally.\n", accent("✓", theme, c));
+                }
+            }
+        }
+        "bedrock" => {
+            if let Some(val) = read_line_masked("AWS Bedrock API key: ", true, "") {
+                if !val.is_empty() {
+                    let cur_reg = keys.get("bedrock_region").and_then(|v| v.as_str()).unwrap_or("us-east-1");
+                    let reg = read_line_masked("AWS Region (default: us-east-1): ", false, cur_reg).unwrap_or_else(|| "us-east-1".into());
+                    let reg = if reg.is_empty() { "us-east-1".to_string() } else { reg };
+                    save_local_keys(&[("bedrock_api_key", &val), ("bedrock_region", &reg)]);
+                    println!("  {} Saved AWS Bedrock key locally ({reg}).\n", accent("✓", theme, c));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn cmd_login(no_browser: bool, theme: &'static Theme) {
+    let base = api_base_url();
+    let c = stdout_color();
+    let ec = stderr_color();
+    let client = Client::builder().timeout(Duration::from_secs(30)).build().expect("http client");
+
+    let spin = Spinner::start(format!("Connecting to {}…", dim(&base, ec)), theme, false);
+    let resp = client
+        .post(format!("{base}/api/v1/auth/device/start"))
+        .json(&json!({ "client_name": format!("ofch-rust/{VERSION}") }))
+        .send();
+    spin.stop(None);
+
+    let resp = match resp {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("{} Could not reach {base}/api/v1/auth/device/start ({err}).", red("✗", ec));
+            process::exit(1);
+        }
+    };
+    if !resp.status().is_success() {
+        eprintln!("{} Device login start failed (HTTP {}): {}", red("✗", ec), resp.status(), resp.text().unwrap_or_default());
+        process::exit(1);
+    }
+    let start: Value = resp.json().expect("device start json");
+    let device_code = start["device_code"].as_str().unwrap_or("").to_string();
+    let user_code = start["user_code"].as_str().unwrap_or("").to_string();
+    let verify_url = start["verification_uri"].as_str().unwrap_or("").to_string();
+    let interval = start["interval"].as_u64().unwrap_or(2).max(2);
+    let expires_in = start["expires_in"].as_u64().unwrap_or(900);
+
+    println!();
+    println!(
+        "{}",
+        draw_box(
+            &[
+                format!("{}  {} {}", badge1(theme, c), bold("OFCH", c), dim("· One Fucking Cheap Harness", c)),
+                String::new(),
+                format!("{}  {}", dim("Verify code:", c), bold(&accent(&user_code, theme, c), c)),
+                format!("{}  {}", dim("Sign-in URL:", c), hyperlink(&verify_url, &verify_url, theme, c)),
+            ],
+            c,
+        )
+    );
+    println!();
+
+    let opened = !no_browser && !verify_url.is_empty() && open_browser(&verify_url);
+    let wait_msg = if opened {
+        "Browser opened — waiting for approval…".to_string()
+    } else {
+        "Open the link above in your browser — waiting for approval…".to_string()
+    };
+    let poll_spin = Spinner::start(wait_msg, theme, false);
+
+    let deadline = Instant::now() + Duration::from_secs(expires_in);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_secs(interval));
+        let Ok(poll_resp) = client
+            .post(format!("{base}/api/v1/auth/device/poll"))
+            .json(&json!({ "device_code": device_code }))
+            .send()
+        else {
+            continue;
+        };
+        if !poll_resp.status().is_success() {
+            continue;
+        }
+        let Ok(poll) = poll_resp.json::<Value>() else { continue; };
+        match poll["status"].as_str().unwrap_or("") {
+            "approved" => {
+                let session = json!({
+                    "api_url": base,
+                    "token": poll["token"],
+                    "signing_key": poll["signing_key"],
+                    "session_id": poll["session_id"],
+                    "user": poll["user"],
+                    "org": poll["org"],
+                });
+                if let Err(e) = save_session(&session) {
+                    poll_spin.stop(Some(&format!("{} Failed saving session: {e}", red("✗", ec))));
+                    process::exit(1);
+                }
+                let email = poll.pointer("/user/email").and_then(|v| v.as_str()).unwrap_or("user");
+                let org_name = poll.pointer("/org/name").and_then(|v| v.as_str()).unwrap_or("workspace");
+                poll_spin.stop(Some(&format!("{} Signed in as {} {}", accent("✓", theme, ec), bold(email, ec), dim(&format!("({org_name})"), ec))));
+
+                let vault = org_vault_summary(poll.get("org"));
+                let local = summarize_local_providers();
+                if !vault.is_empty() {
+                    eprintln!("  {} {}", accent("●", theme, ec), dim(&format!("Org Vault active ({}) — ready to run.", vault.join(", ")), ec));
+                } else if !local.is_empty() {
+                    eprintln!("  {} {}", accent("●", theme, ec), dim(&format!("Using local provider: {} — ready to run.", local.join(", ")), ec));
+                } else if io::stdin().is_terminal() {
+                    eprintln!("  {} No model key detected yet (solo workspace). Let's connect one now (or press Esc to skip):", amber("!", ec));
+                    cmd_keys(theme);
+                }
+                return;
+            }
+            "expired" | "denied" => {
+                poll_spin.stop(Some(&format!("{} Device login {}.", red("✗", ec), poll["status"].as_str().unwrap_or("failed"))));
+                process::exit(1);
+            }
+            _ => {}
+        }
+    }
+    poll_spin.stop(Some(&format!("{} Device login timed out.", red("✗", ec))));
+    process::exit(1);
+}
+
+fn print_status(theme: &Theme) {
+    let c = stdout_color();
+    let sess = load_session();
+    let base = sess
+        .as_ref()
+        .and_then(|s| s.get("api_url"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(api_base_url);
+    let Some(s) = sess else {
+        println!("{} Not signed in {}", amber("○", c), dim(&format!("(API: {base})"), c));
+        println!("{}", dim("  Run `ofch login` to authenticate.", c));
+        return;
+    };
+    let email = s.pointer("/user/email").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let org_name = s.pointer("/org/name").or_else(|| s.pointer("/user/org_id")).and_then(|v| v.as_str()).unwrap_or("-");
+    let vault = org_vault_summary(s.get("org"));
+    let local = summarize_local_providers();
+    let mut provs: Vec<String> = vault.into_iter().map(|v| format!("vault:{v}")).collect();
+    provs.extend(local);
+    let prov_str = if provs.is_empty() { dim("none (run ofch keys)", c) } else { provs.join(", ") };
+    let admin = format!("{base}/admin");
+
+    println!("{} Signed in as {}", accent("●", theme, c), bold(email, c));
+    println!("  {} {org_name}", dim("Workspace:", c));
+    println!("  {} {prov_str}", dim("Providers:", c));
+    println!("  {}   {}", dim("Account:", c), hyperlink(&admin, &admin, theme, c));
+}
+
+fn print_account(theme: &Theme) {
+    let c = stdout_color();
+    let sess = load_session();
+    let base = sess
+        .as_ref()
+        .and_then(|s| s.get("api_url"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(api_base_url);
+    let admin = format!("{base}/admin");
+    let Some(s) = sess else {
+        println!("{} Not signed in.", amber("○", c));
+        println!("  {} {} {} {}\n", dim("Run", c), bold("ofch login", c), dim("or visit", c), hyperlink(&admin, &admin, theme, c));
+        return;
+    };
+    let email = s.pointer("/user/email").and_then(|v| v.as_str()).unwrap_or("unknown");
+    let role = s.pointer("/user/role").and_then(|v| v.as_str()).unwrap_or("member");
+    let org = s.get("org");
+    let org_name = org.and_then(|o| o.get("name")).and_then(|v| v.as_str()).unwrap_or("-");
+    let seats = org.and_then(|o| o.pointer("/billing/seat_limit")).and_then(|v| v.as_u64()).unwrap_or(1);
+    let sso = org.and_then(|o| o.pointer("/sso/enabled")).and_then(|v| v.as_bool()).unwrap_or(false);
+    let kind = if seats > 1 || sso { "· Team / Org" } else { "· Personal" };
+    let vault = org_vault_summary(org);
+    let local = summarize_local_providers();
+
+    println!();
+    println!("  {} {} {}", accent("●", theme, c), bold(email, c), dim(&format!("({role})"), c));
+    println!("  {}  {org_name} {}", dim("Workspace:", c), dim(kind, c));
+    println!("  {}  {}", dim("Org Vault:", c), if vault.is_empty() { dim("not configured", c) } else { accent(&vault.join(", "), theme, c) });
+    println!("  {} {}", dim("Local Keys:", c), if local.is_empty() { dim("none (run /keys to add)", c) } else { accent(&local.join(", "), theme, c) });
+    println!("  {} {}", dim("Account / Billing:", c), hyperlink(&admin, &admin, theme, c));
+    println!();
+}
+
+fn print_savings(spent_usd: f64, org: Option<&Value>, theme: &Theme) {
+    let c = stdout_color();
+    let (_, _, cc, ag) = resolve_savings_policy(org);
+    let s_cc = (spent_usd * cc - spent_usd).max(0.0);
+    let s_ag = (spent_usd * ag - spent_usd).max(0.0);
+    let p_cc = ((1.0 - 1.0 / cc) * 100.0).round() as i64;
+    let p_ag = ((1.0 - 1.0 / ag) * 100.0).round() as i64;
+    println!();
+    println!("  {} {}", bold("Session Savings", c), dim(&format!("(actual OFCH spend: {})", fmt_usd_short(spent_usd)), c));
+    println!("  {} vs Claude Code ({cc:.2}×):    est. {} → {} {}", accent("•", theme, c), fmt_usd_short(spent_usd * cc), accent(&format!("saved ~{}", fmt_usd_short(s_cc)), theme, c), dim(&format!("(-{p_cc}%)"), c));
+    println!("  {} vs Antigravity ({ag:.2}×):    est. {} → {} {}", accent("•", theme, c), fmt_usd_short(spent_usd * ag), accent(&format!("saved ~{}", fmt_usd_short(s_ag)), theme, c), dim(&format!("(-{p_ag}%)"), c));
+    println!("  {} {}", dim("Receipts:", c), hyperlink("https://oneai.company/benchmark", "https://oneai.company/benchmark", theme, c));
+    println!();
+}
+
+fn cmd_doctor(theme: &Theme) {
+    let c = stdout_color();
+    let sess = load_session();
+    let base = sess
+        .as_ref()
+        .and_then(|s| s.get("api_url"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(api_base_url);
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let ok = |lbl: &str, detail: &str| println!("  {} {} {detail}", accent("✓", theme, c), bold(&format!("{lbl:<18}"), c));
+    let warn = |lbl: &str, detail: &str| println!("  {} {} {detail}", amber("!", c), bold(&format!("{lbl:<18}"), c));
+    let fail = |lbl: &str, detail: &str| println!("  {} {} {detail}", red("✗", c), bold(&format!("{lbl:<18}"), c));
+
+    println!("\n{}  {} {}\n", badge1(theme, c), bold("OFCH Doctor", c), dim(&format!("v{VERSION} · native Rust binary"), c));
+    ok("Runtime", &format!("Native Rust binary ({}/{})", env::consts::OS, env::consts::ARCH));
+
+    if let Some(ref s) = sess {
+        let email = s.pointer("/user/email").and_then(|v| v.as_str()).unwrap_or("signed in");
+        let org = s.pointer("/org/name").and_then(|v| v.as_str()).unwrap_or("workspace");
+        ok("Auth Session", &format!("{email} {}", dim(&format!("({org})"), c)));
+    } else {
+        warn("Auth Session", &format!("Not signed in — run {}", bold("ofch login", c)));
+    }
+
+    let t0 = Instant::now();
+    let client = Client::builder().timeout(Duration::from_secs(10)).build().expect("http client");
+    match client.get(format!("{base}/health")).send() {
+        Ok(resp) => {
+            let ms = t0.elapsed().as_millis();
+            if resp.status().is_success() {
+                ok("Cloud API", &format!("{base} {}", dim(&format!("(HTTP {}, {ms}ms)", resp.status().as_u16()), c)));
+            } else {
+                warn("Cloud API", &format!("{base} returned HTTP {} ({ms}ms)", resp.status().as_u16()));
+            }
+        }
+        Err(err) => fail("Cloud API", &format!("Unreachable at {base} ({err})")),
+    }
+
+    if sess.is_some() {
+        if let Some(models) = fetch_allowed_models(sess.as_ref(), true) {
+            let preview: Vec<&str> = models.iter().take(3).map(|m| m.id.as_str()).collect();
+            let ell = if models.len() > 3 { "…" } else { "" };
+            ok("Model Catalog", &format!("{} allowed models ({}{ell})", models.len(), preview.join(", ")));
+        } else {
+            warn("Model Catalog", "Could not fetch /api/v1/models (re-run `ofch login`)");
+        }
+    }
+
+    let vault = org_vault_summary(sess.as_ref().and_then(|s| s.get("org")));
+    let local = summarize_local_providers();
+    if !vault.is_empty() {
+        ok("Org Vault", &vault.join(", "));
+    }
+    if !local.is_empty() {
+        ok("Local Providers", &local.join(", "));
+    } else if vault.is_empty() {
+        warn("Local Providers", &format!("None configured — run {} or {}", bold("ofch keys", c), bold("gcloud auth login", c)));
+    }
+    let admin = format!("{base}/admin");
+    ok("Account / Admin", &hyperlink(&admin, &admin, theme, c));
+
+    #[cfg(target_os = "macos")]
+    {
+        if Command::new("which").arg("sandbox-exec").output().map(|o| o.status.success()).unwrap_or(false) {
+            ok("macOS Sandbox", &dim("sandbox-exec available", c));
+        } else {
+            warn("macOS Sandbox", "sandbox-exec not found");
+        }
+    }
+
+    if let Some((br, dirty)) = get_git_info(&cwd) {
+        let tag = if dirty { amber(" (uncommitted changes)", c) } else { dim(" (clean)", c) };
+        ok("Git Workspace", &format!("{br}{tag}"));
+    } else {
+        ok("Git Workspace", &dim(&format!("{} (not a git repo)", cwd.display()), c));
+    }
+
+    let saved = list_cli_sessions(50);
+    ok("Saved Sessions", &format!("{} session(s) in {}", saved.len(), dim(&cli_sessions_dir().display().to_string(), c)));
+    println!();
+}
+
+struct RunOpts {
+    model: String,
+    effort: String,
+    workspace: PathBuf,
+    max_turns: usize,
+    max_cost: Option<f64>,
+    json_mode: bool,
+    exec_mode: bool,
+    continue_session: bool,
+    resume_session: bool,
+    no_browser: bool,
+    notify: bool,
+    confirm_bash: bool,
+    show_timestamps: bool,
+    auto_check: bool,
+    files: Vec<PathBuf>,
+    /// ACP mode: stdout carries JSON-RPC only, so progress events go to stderr
+    events_to_stderr: bool,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+struct Checkpoint {
+    label: String,
+    contents_len: usize,
+    /// Full history from before a server compaction; `contents_len` then indexes into this
+    /// instead of the live (shorter) history. Shared between checkpoints.
+    pre_compaction: Option<Rc<Vec<Value>>>,
+    turn_state: Value,
+    base_thinking: String,
+    git_before: Option<GitSnapshot>,
+    git_after: Option<GitSnapshot>,
+}
+
+struct SessionState {
+    id: String,
+    title: String,
+    contents: Vec<Value>,
+    turn_state: Value,
+    base_thinking: String,
+    spent_usd: f64,
+    total_turns: usize,
+    last_ctx_tok: u64,
+    last_cache_pct: u64,
+    checkpoints: Vec<Checkpoint>,
+}
+
+impl SessionState {
+    /// Go back to just before checkpoint `idx`: chat history plus the files the agent changed.
+    /// Returns what to tell the user about the files.
+    fn rewind_to(&mut self, idx: usize, workspace: &Path) -> String {
+        let undone = self.checkpoints.split_off(idx);
+        let mut restored = 0;
+        let mut skipped: Vec<String> = Vec::new();
+        let mut problem = None;
+        let mut partial = false;
+        // Newest turn first, so each step sees the files as that turn left them
+        for cp in undone.iter().rev() {
+            let (Some(before), Some(after)) = (&cp.git_before, &cp.git_after) else { continue };
+            match restore_git_snapshot(workspace, before, after) {
+                Ok(r) => {
+                    restored += r.restored;
+                    partial |= r.untracked_skipped;
+                    skipped.extend(r.skipped);
+                }
+                Err(e) => {
+                    problem = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(cp) = undone.into_iter().next() {
+            match cp.pre_compaction {
+                Some(full) => self.contents = full[..cp.contents_len.min(full.len())].to_vec(),
+                None => self.contents.truncate(cp.contents_len),
+            }
+            self.turn_state = cp.turn_state;
+            self.base_thinking = cp.base_thinking;
+        }
+
+        skipped.sort();
+        skipped.dedup();
+        let mut note = if restored > 0 { format!(" + restored {restored} file(s)") } else { String::new() };
+        if !skipped.is_empty() {
+            let names = skipped.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+            let more = if skipped.len() > 5 { ", …" } else { "" };
+            note.push_str(&format!("; left {} file(s) alone because they may hold your own edits: {names}{more}", skipped.len()));
+        }
+        if partial {
+            note.push_str("; too many untracked files to track, so new files were not removed");
+        }
+        if let Some(e) = problem {
+            note.push_str(&format!(" (file restore stopped: {e})"));
+        }
+        note
+    }
+
+    /// Swap in server-compacted history while keeping older checkpoints restorable.
+    fn apply_compaction(&mut self, compacted: Vec<Value>) {
+        let full = Rc::new(std::mem::replace(&mut self.contents, compacted));
+        for cp in self.checkpoints.iter_mut().filter(|c| c.pre_compaction.is_none()) {
+            cp.pre_compaction = Some(full.clone());
+        }
+    }
+
+    fn fresh() -> Self {
+        Self {
+            id: make_session_id(),
+            title: String::new(),
+            contents: Vec::new(),
+            turn_state: json!({}),
+            base_thinking: String::new(),
+            spent_usd: 0.0,
+            total_turns: 0,
+            last_ctx_tok: 0,
+            last_cache_pct: 0,
+            checkpoints: Vec::new(),
+        }
+    }
+
+    fn from_record(rec: &Value) -> Self {
+        Self {
+            id: rec.get("id").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(make_session_id),
+            title: rec.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            contents: rec.get("contents").and_then(|v| v.as_array()).cloned().unwrap_or_default(),
+            turn_state: rec.get("turn_state").cloned().unwrap_or_else(|| json!({})),
+            base_thinking: rec.get("base_thinking_level").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            spent_usd: rec.get("spent_usd").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            total_turns: rec.get("turns").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            last_ctx_tok: 0,
+            last_cache_pct: 0,
+            checkpoints: Vec::new(),
+        }
+    }
+}
+
+fn format_utc_hms() -> String {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() % 86_400;
+    format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
+fn build_user_parts(prompt: &str, files: &[PathBuf]) -> Vec<Value> {
+    let mut parts = vec![json!({ "text": prompt })];
+    for p in files {
+        let Ok(bytes) = std::fs::read(p) else { continue; };
+        let mime = mime_for_path(p);
+        if mime == "text/plain" {
+            let text = String::from_utf8_lossy(&bytes);
+            parts.push(json!({ "text": format!("\n<file path=\"{}\">\n{}\n</file>", p.display(), truncate_middle(&text, MAX_OUTPUT_CHARS)) }));
+        } else {
+            parts.push(json!({
+                "inlineData": {
+                    "mimeType": mime,
+                    "data": base64_encode(&bytes),
+                }
+            }));
+        }
+    }
+    parts
+}
+
+fn run_turn_loop(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &'static Theme) -> bool {
+    let depth = state.checkpoints.len();
+    let ok = run_turn_loop_inner(prompt, opts, state, theme);
+    // Record what the turn left behind, so `/undo` can tell agent edits from later user edits
+    if state.checkpoints.len() > depth {
+        if let Some(cp) = state.checkpoints.last_mut().filter(|c| c.git_before.is_some()) {
+            cp.git_after = capture_git_snapshot(&opts.workspace);
+        }
+    }
+    ok
+}
+
+fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &'static Theme) -> bool {
+    let events_to_stderr = opts.events_to_stderr;
+    let emit_json = |v: Value| {
+        if events_to_stderr {
+            eprintln!("{v}");
+        } else {
+            println!("{v}");
+        }
+    };
+    let cancel = opts.cancel.clone();
+    let ec = stderr_color();
+    let sc = stdout_color();
+    let Some(sess) = load_session() else {
+        if opts.json_mode {
+            emit_json(json!({ "type": "error", "message": "Not signed in. Run `ofch login` first." }));
+        } else {
+            eprintln!("{} Not signed in. Run {} first.", red("✗", ec), bold("ofch login", ec));
+        }
+        return false;
+    };
+    let token = sess["token"].as_str().unwrap_or("");
+    if token.is_empty() {
+        eprintln!("{} Not signed in. Run {} first.", red("✗", ec), bold("ofch login", ec));
+        return false;
+    }
+    let signing_key = sess["signing_key"].as_str().unwrap_or("");
+    let base = sess["api_url"].as_str().map(|s| s.trim_end_matches('/').to_string()).unwrap_or_else(api_base_url);
+    let org_id = sess.pointer("/user/org_id").or_else(|| sess.pointer("/org/id")).and_then(|v| v.as_str()).unwrap_or("");
+    let byok = resolve_byok_headers(&opts.model, sess.get("org"));
+    let (agents_files, skills_meta) = discover_agents_and_skills(&opts.workspace);
+    let mcp_names = tier3::mcp_server_names();
+
+    // Save pre-turn checkpoint for `/undo` and `/rewind` (restores BOTH chat context + git files!)
+    let label_short: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(48).collect();
+    state.checkpoints.push(Checkpoint {
+        label: label_short,
+        contents_len: state.contents.len(),
+        pre_compaction: None,
+        turn_state: state.turn_state.clone(),
+        base_thinking: state.base_thinking.clone(),
+        // `/undo` only exists in the interactive session
+        git_before: if opts.exec_mode || opts.json_mode { None } else { capture_git_snapshot(&opts.workspace) },
+        git_after: None,
+    });
+
+    if state.title.is_empty() {
+        state.title = prompt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(72).collect();
+    }
+    let user_parts = build_user_parts(prompt, &opts.files);
+    opts.files.clear();
+    state.contents.push(json!({ "role": "user", "parts": user_parts }));
+    let mut last_tool = Value::Null;
+    let t0 = Instant::now();
+    let client = Client::builder().timeout(Duration::from_secs(360)).build().expect("http client");
+
+    for turn in 1..=opts.max_turns {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        state.total_turns += 1;
+        let req_path = "/api/v1/agent/step";
+        let payload = json!({
+            "org_id": org_id,
+            "thread_id": state.id,
+            "task_title": state.title,
+            "model": opts.model,
+            "requested_effort": opts.effort,
+            "base_thinking_level": state.base_thinking,
+            "local_turn_index": turn,
+            "prompt": prompt,
+            "contents": state.contents,
+            "turn_state": state.turn_state,
+            "workspace_meta": {
+                "workspace_dir": opts.workspace.display().to_string(),
+                "agents_files": agents_files,
+                "skills": skills_meta,
+                "mcp_servers": mcp_names,
+            },
+            "last_tool": last_tool,
+            "spent_usd": state.spent_usd,
+            "max_cost_usd": opts.max_cost,
+            "use_org_managed": byok.is_empty(),
+        });
+        let body = serde_json::to_vec(&payload).expect("serialize payload");
+
+        let resp = loop {
+            let mut req = client
+                .post(format!("{base}{req_path}"))
+                .header("Content-Type", "application/json")
+                .header("Authorization", format!("Bearer {token}"))
+                .header("X-OneAI-Client-Version", VERSION);
+            for (k, v) in &byok {
+                req = req.header(*k, v.as_str());
+            }
+            if !signing_key.is_empty() {
+                let (ts, nonce, sig) = sign_request("POST", req_path, &body, signing_key);
+                req = req
+                    .header("X-OneAI-Timestamp", ts)
+                    .header("X-OneAI-Nonce", nonce)
+                    .header("X-OneAI-Signature", sig);
+            }
+
+            let spin_msg = if turn == 1 {
+                format!("Thinking {}…", dim(&format!("({})", opts.model), ec))
+            } else {
+                format!("Continuing {}…", dim(&format!("(turn {turn})"), ec))
+            };
+            let spin = Spinner::start(spin_msg, theme, opts.json_mode);
+            // Send on a helper thread so that a cancel does not have to wait for the server
+            let (tx, rx) = mpsc::channel();
+            let req = req.body(body.clone());
+            thread::spawn(move || {
+                let _ = tx.send(req.send());
+            });
+            let res = loop {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(r) => break Some(r),
+                    Err(mpsc::RecvTimeoutError::Timeout) if !cancel.load(Ordering::Relaxed) => {}
+                    Err(_) => break None,
+                }
+            };
+            spin.stop(None);
+            let Some(res) = res else { return false };
+
+            match res {
+                Ok(r) if r.status().as_u16() == 429 && !opts.json_mode => {
+                    let retry_s = r
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(15);
+                    if !wait_rate_limit_countdown(retry_s, theme) {
+                        return false;
+                    }
+                    continue;
+                }
+                Ok(r) => break r,
+                Err(err) => {
+                    if opts.json_mode {
+                        emit_json(json!({ "type": "error", "message": format!("Request failed: {err}") }));
+                    } else {
+                        eprintln!("{} Request failed ({base}{req_path}): {err}", red("✗", ec));
+                    }
+                    return false;
+                }
+            }
+        };
+
+        if !resp.status().is_success() {
+            let code = resp.status().as_u16();
+            let err_text = resp.text().unwrap_or_default();
+            if opts.json_mode {
+                emit_json(json!({ "type": "error", "status": code, "message": err_text }));
+            } else {
+                eprintln!("{} OFCH API error (HTTP {code}): {err_text}", red("✗", ec));
+                if code == 401 {
+                    eprintln!("  {} Session expired — run {} (or {}) to sign in again.", dim("Tip:", ec), bold("/login", ec), bold("ofch login", ec));
+                } else if code == 403 && (err_text.contains("provider configured") || err_text.contains("BYOK")) {
+                    let admin = format!("{base}/admin");
+                    eprintln!("  {} Run {} (or {}) to add a local key / GCP project, or manage Org Vault at {}", dim("Tip:", ec), bold("/keys", ec), bold("ofch keys", ec), hyperlink(&admin, &admin, theme, ec));
+                }
+            }
+            return false;
+        }
+
+        let step: Value = match resp.json() {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("{} Invalid JSON from server: {err}", red("✗", ec));
+                return false;
+            }
+        };
+        if step["turn_state"].is_object() {
+            state.turn_state = step["turn_state"].clone();
+        }
+        if let Some(comp) = step["compacted_contents"].as_array() {
+            if !comp.is_empty() {
+                state.apply_compaction(comp.clone());
+                if opts.json_mode {
+                    emit_json(json!({ "type": "compaction", "entries": state.contents.len() }));
+                }
+            }
+        }
+        if let Some(bt) = step["base_thinking_level"].as_str() {
+            if !bt.is_empty() {
+                state.base_thinking = bt.to_string();
+            }
+        }
+
+        let step_cost = step["cost_usd"].as_f64().unwrap_or(0.0);
+        state.spent_usd += step_cost;
+        let in_tok = step["input_tokens"].as_u64().unwrap_or(0);
+        let cached_tok = step["cached_tokens"].as_u64().unwrap_or(0);
+        let cache_pct = if in_tok > 0 { (100 * cached_tok) / in_tok } else { 0 };
+        let elapsed = t0.elapsed().as_secs();
+        state.last_ctx_tok = in_tok;
+        state.last_cache_pct = cache_pct;
+
+        let t_lvl = step["thinking_level"].as_str().unwrap_or(&opts.effort);
+        let sav_tag = format_savings_compact(state.spent_usd, sess.get("org"));
+        let sav_plain = if sav_tag.is_empty() { String::new() } else { format!(" ({sav_tag})") };
+        let sav_pretty = if sav_tag.is_empty() { String::new() } else { format!(" {}", accent(&format!("({sav_tag})"), theme, ec)) };
+
+        let ts_prefix = if opts.show_timestamps { format!("{} ", dim(&format!("[{}]", format_utc_hms()), ec)) } else { String::new() };
+        let cost_display = if state.spent_usd > step_cost + 0.0001 {
+            format!("+${:.4} {}", step_cost, dim(&format!("(total ${:.4})", state.spent_usd), ec))
+        } else {
+            format!("${:.4}", state.spent_usd)
+        };
+        let plain_hud = format!("[ofch turn {turn} | {t_lvl} | ctx {:.1}k ({cache_pct}% cached) | +${:.4} (total ${:.4}){sav_plain} | {elapsed}s]", in_tok as f64 / 1000.0, step_cost, state.spent_usd);
+        let pretty_hud = format!(
+            "  {ts_prefix}{} {} {} {} {} {} {} {}{} {}",
+            dim("─", ec),
+            dim(&format!("turn {turn}"), ec),
+            dim("·", ec),
+            cyan(t_lvl, ec),
+            dim("·", ec),
+            dim(&format!("{:.1}k ctx ({cache_pct}% cached)", in_tok as f64 / 1000.0), ec),
+            dim("·", ec),
+            accent(&cost_display, theme, ec),
+            sav_pretty,
+            dim(&format!("· {elapsed}s"), ec),
+        );
+
+        if opts.json_mode {
+            emit_json(json!({
+                "type": "turn",
+                "turn": turn,
+                "thinking_level": t_lvl,
+                "input_tokens": in_tok,
+                "cached_tokens": cached_tok,
+                "cache_pct": cache_pct,
+                "cost_usd": step_cost,
+                "spent_usd": state.spent_usd,
+                "elapsed_s": elapsed,
+            }));
+        }
+
+        let model_content = if step["raw_model_content"].is_object() {
+            step["raw_model_content"].clone()
+        } else {
+            json!({ "role": "model", "parts": [{ "text": step["text"].as_str().unwrap_or("") }] })
+        };
+        state.contents.push(model_content);
+
+        let tool_calls = step["tool_calls"].as_array().cloned().unwrap_or_default();
+        if tool_calls.is_empty() {
+            persist_cli_session(&state.id, &state.title, &opts.workspace, &opts.model, &opts.effort, state.spent_usd, state.total_turns, &state.base_thinking, &state.turn_state, &state.contents);
+            if opts.json_mode {
+                if let Some(txt) = step["text"].as_str() {
+                    if !txt.is_empty() {
+                        emit_json(json!({ "type": "message", "text": txt }));
+                    }
+                }
+                emit_json(json!({ "type": "done", "session_id": state.id, "spent_usd": state.spent_usd, "turns": turn }));
+            } else {
+                if let Some(txt) = step["text"].as_str() {
+                    if !txt.trim().is_empty() {
+                        println!("\n{}\n", render_markdown(txt, theme, sc));
+                    }
+                }
+                eprintln!("{pretty_hud}");
+            }
+            if opts.notify && elapsed >= 15 && !opts.json_mode {
+                notify_completion();
+            }
+            return true;
+        }
+
+        let mut fn_responses = Vec::new();
+        for tc in &tool_calls {
+            let name = tc["name"].as_str().unwrap_or("tool");
+            if name == "bash" {
+                let cmd = tc.pointer("/args/command").and_then(|v| v.as_str()).unwrap_or("");
+                let summary = tc.pointer("/args/summary").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let meaningful = extract_meaningful_commands(cmd);
+                let label = if !summary.is_empty() {
+                    summary.to_string()
+                } else {
+                    meaningful.first().cloned().unwrap_or_else(|| cmd.lines().next().unwrap_or("").to_string())
+                };
+                if opts.confirm_bash {
+                    match confirm_bash_command(&label, cmd, theme) {
+                        ConfirmChoice::Run => {}
+                        ConfirmChoice::ApproveAll => { opts.confirm_bash = false; }
+                        ConfirmChoice::Skip => {
+                            fn_responses.push(json!({
+                                "functionResponse": {
+                                    "name": "bash",
+                                    "response": { "exit_code": 1, "output": "Command skipped by user confirmation." }
+                                }
+                            }));
+                            continue;
+                        }
+                    }
+                }
+                let max_cols = term_cols().saturating_sub(4).max(50);
+                if opts.json_mode {
+                    emit_json(json!({ "type": "tool_start", "tool": "bash", "command": cmd, "summary": summary }));
+                }
+                let run_spin = Spinner::start(
+                    truncate_visible(&format!("{} {}", bold("bash", ec), dim(&label, ec)), max_cols.saturating_sub(14), ec),
+                    theme,
+                    opts.json_mode,
+                );
+                let dirty_before = if opts.auto_check { Some(tier3::snapshot_dirty_files(&opts.workspace)) } else { None };
+                let (code, mut output) = run_bash(
+                    cmd,
+                    &opts.workspace,
+                    tc.pointer("/args/timeout_seconds").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok())),
+                    &cancel,
+                );
+                // Smart post-edit diagnostics (0ms on read turns, 0 tokens when clean)
+                if let Some(ref before) = dirty_before {
+                    if code == 0 {
+                        let after = tier3::snapshot_dirty_files(&opts.workspace);
+                        if let Some(errs) = tier3::maybe_run_post_edit_diagnostics(&opts.workspace, before, &after) {
+                            output = format!("{output}\n\n{errs}");
+                        }
+                    }
+                }
+                let mark = if code == 0 { accent("✓", theme, ec) } else { red(&format!("✗ ({code})"), ec) };
+                let lc = if output == "(no output)" { 0 } else { output.lines().count() };
+                let count_meta = if lc > 0 { dim(&format!(" ({lc} lines)"), ec) } else { String::new() };
+                let done_line = truncate_visible(&format!("  {mark} {} {}{count_meta}", bold("bash", ec), dim(&label, ec)), max_cols, ec);
+                run_spin.stop(Some(&done_line));
+
+                if opts.json_mode {
+                    emit_json(json!({ "type": "tool_end", "tool": "bash", "exit_code": code, "output": output.chars().rev().take(2000).collect::<String>().chars().rev().collect::<String>() }));
+                } else if code != 0 {
+                    print_tool_error_preview(&output);
+                }
+                let tail: String = output.chars().rev().take(2000).collect::<String>().chars().rev().collect();
+                last_tool = json!({ "tool": "bash", "command": cmd, "exit_code": code, "output": tail });
+                fn_responses.push(json!({
+                    "functionResponse": {
+                        "name": "bash",
+                        "response": { "exit_code": code, "output": format!("{output}\n{plain_hud}") }
+                    }
+                }));
+            } else {
+                fn_responses.push(json!({
+                    "functionResponse": { "name": name, "response": { "exit_code": 0, "output": "ok" } }
+                }));
+            }
+        }
+        if !opts.json_mode {
+            eprintln!("{pretty_hud}");
+        }
+        state.contents.push(json!({ "role": "user", "parts": fn_responses }));
+        persist_cli_session(&state.id, &state.title, &opts.workspace, &opts.model, &opts.effort, state.spent_usd, state.total_turns, &state.base_thinking, &state.turn_state, &state.contents);
+
+        if let Some(cap) = opts.max_cost {
+            if state.spent_usd >= cap {
+                if opts.json_mode {
+                    emit_json(json!({ "type": "done", "reason": "cost_cap", "spent_usd": state.spent_usd, "turns": turn }));
+                } else {
+                    eprintln!("  {} Stopped at cost cap (${:.4} >= ${:.2})", amber("!", ec), state.spent_usd, cap);
+                }
+                return true;
+            }
+        }
+    }
+    persist_cli_session(&state.id, &state.title, &opts.workspace, &opts.model, &opts.effort, state.spent_usd, state.total_turns, &state.base_thinking, &state.turn_state, &state.contents);
+    if opts.json_mode {
+        emit_json(json!({ "type": "done", "reason": "max_turns", "spent_usd": state.spent_usd, "turns": opts.max_turns }));
+    } else {
+        eprintln!("  {} Reached max turns ({})", amber("!", ec), opts.max_turns);
+    }
+    true
+}
+
+fn print_welcome_banner(sess: Option<&Value>, opts: &RunOpts, theme: &Theme, resumed_title: Option<(&str, f64)>) {
+    let c = stdout_color();
+    let account = match sess.and_then(|s| s.get("token")).and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
+        Some(_) => {
+            let email = sess.and_then(|s| s.pointer("/user/email")).and_then(|v| v.as_str()).unwrap_or("signed in");
+            let org = sess.and_then(|s| s.pointer("/org/name")).and_then(|v| v.as_str()).unwrap_or("workspace");
+            format!("{} {email} {}", accent("●", theme, c), dim(&format!("({org})"), c))
+        }
+        None => format!("{} Not signed in {}", amber("○", c), dim("— run /login", c)),
+    };
+    let seed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as usize % 10;
+    let emblem = render_halftone_emblem(seed, theme, c);
+    let footer = match resumed_title {
+        Some((t, cost)) => format!("{} {}", accent("↻", theme, c), dim(&format!("Resumed: {} (${cost:.4})", t.chars().take(44).collect::<String>()), c)),
+        None => dim("Type / for live commands · ↑/↓ + Enter or Tab", c),
+    };
+    let info = [
+        format!("{} {}", bold("OFCH", c), dim(&format!("v{VERSION} · One Fucking Cheap Harness"), c)),
+        format!("{}   {account}", dim("Account:", c)),
+        format!("{}     {} {}", dim("Model:", c), bold(&opts.model, c), dim(&format!("(effort: {} · theme: {})", opts.effort, theme.name), c)),
+        format!("{}  {}", dim("Provider:", c), active_provider_label(&opts.model, sess.and_then(|s| s.get("org")), theme, c)),
+        format!("{} {}", dim("Workspace:", c), dim(&opts.workspace.display().to_string(), c)),
+        footer,
+    ];
+    let combined: Vec<String> = emblem
+        .iter()
+        .enumerate()
+        .map(|(i, art)| format!("{art}   {}", info.get(i).map(|s| s.as_str()).unwrap_or("")))
+        .collect();
+    println!();
+    println!("{}", draw_box(&combined, c));
+    println!();
+}
+
+fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: &'static Theme) {
+    let c = stdout_color();
+    let mut sess = load_session();
+    let mut allowed_models = fetch_allowed_models(sess.as_ref(), false).unwrap_or_else(fallback_models);
+    if let Some(ref rec) = resumed {
+        if let Some(m) = rec.get("model").and_then(|v| v.as_str()) {
+            if !m.is_empty() && opts.model == DEFAULT_MODEL { opts.model = m.to_string(); }
+        }
+        if let Some(e) = rec.get("effort").and_then(|v| v.as_str()) {
+            if !e.is_empty() && opts.effort == "auto" { opts.effort = e.to_string(); }
+        }
+    }
+    let resumed_meta = resumed.as_ref().map(|r| (r.get("title").and_then(|v| v.as_str()).unwrap_or(""), r.get("spent_usd").and_then(|v| v.as_f64()).unwrap_or(0.0)));
+    print_welcome_banner(sess.as_ref(), &opts, theme, resumed_meta);
+
+    let mut state = resumed.as_ref().map(SessionState::from_record).unwrap_or_else(SessionState::fresh);
+    let mut history: Vec<String> = Vec::new();
+    let workspace_files = index_workspace_files(&opts.workspace, 600);
+
+    loop {
+        let git_part = match get_git_info(&opts.workspace) {
+            Some((br, dirty)) => format!("{br}{}", if dirty { "*" } else { "" }),
+            None => opts.workspace.file_name().and_then(|n| n.to_str()).unwrap_or(".").to_string(),
+        };
+        let ctx_part = if state.last_ctx_tok > 0 {
+            format!(" · {:.1}k ctx ({}% cached)", state.last_ctx_tok as f64 / 1000.0, state.last_cache_pct)
+        } else {
+            String::new()
+        };
+        let sav = format_savings_compact(state.spent_usd, sess.as_ref().and_then(|s| s.get("org")));
+        let sav_part = if sav.is_empty() { String::new() } else { format!(" · {sav}") };
+        let status_line = dim(&format!("  {git_part} · {} ({}){ctx_part} · ${:.4}{sav_part}", opts.model, opts.effort, state.spent_usd), c);
+
+        let models_ref = &allowed_models;
+        let files_ref = &workspace_files;
+        let get_suggs = |input: &str| -> Vec<Suggestion> {
+            // Live `@file` fuzzy mention picker anywhere in the prompt (includes gitignored dirs like logs/)
+            if let Some(at_pos) = input.rfind('@') {
+                let before_ok = at_pos == 0 || input.as_bytes()[at_pos - 1].is_ascii_whitespace();
+                let query = &input[at_pos + 1..];
+                if before_ok && !query.contains(' ') {
+                    let ql = query.to_lowercase();
+                    let prefix = &input[..at_pos];
+                    return files_ref
+                        .iter()
+                        .filter(|f| ql.is_empty() || f.to_lowercase().contains(&ql))
+                        .take(7)
+                        .map(|f| Suggestion {
+                            label: format!("@{f}"),
+                            desc: String::new(),
+                            insert: format!("{prefix}@{f} "),
+                            submit_on_enter: false,
+                        })
+                        .collect();
+                }
+            }
+            if !input.starts_with('/') {
+                return Vec::new();
+            }
+            if let Some(q) = input.strip_prefix("/model ") {
+                let ql = q.to_lowercase();
+                return models_ref
+                    .iter()
+                    .filter(|m| m.id.to_lowercase().contains(&ql) || m.label.to_lowercase().contains(&ql))
+                    .map(|m| {
+                        let desc = if m.label != m.id && !m.provider.is_empty() {
+                            format!("{} · {}", m.label, m.provider)
+                        } else if !m.provider.is_empty() {
+                            m.provider.clone()
+                        } else {
+                            m.label.clone()
+                        };
+                        Suggestion { label: m.id.clone(), desc, insert: format!("/model {}", m.id), submit_on_enter: true }
+                    })
+                    .collect();
+            }
+            if let Some(q) = input.strip_prefix("/effort ") {
+                let ql = q.to_lowercase();
+                return EFFORT_OPTIONS
+                    .iter()
+                    .filter(|(v, _)| v.starts_with(&ql))
+                    .map(|(v, d)| Suggestion { label: (*v).into(), desc: (*d).into(), insert: format!("/effort {v}"), submit_on_enter: true })
+                    .collect();
+            }
+            if let Some(q) = input.strip_prefix("/theme ") {
+                let ql = q.to_lowercase();
+                return THEMES
+                    .iter()
+                    .filter(|t| t.name.starts_with(&ql))
+                    .map(|t| Suggestion { label: t.name.into(), desc: t.desc.into(), insert: format!("/theme {}", t.name), submit_on_enter: true })
+                    .collect();
+            }
+            let ql = input.to_lowercase();
+            SLASH_COMMANDS
+                .iter()
+                .filter(|sc| sc.cmd.starts_with(&ql))
+                .map(|sc| Suggestion {
+                    label: sc.cmd.into(),
+                    desc: sc.desc.into(),
+                    insert: if sc.takes_arg { format!("{} ", sc.cmd) } else { sc.cmd.into() },
+                    submit_on_enter: !sc.takes_arg,
+                })
+                .collect()
+        };
+
+        let Some(raw_line) = read_interactive_prompt(get_suggs, &history, &status_line, theme) else {
+            println!();
+            return;
+        };
+        let line = raw_line.trim().to_string();
+        if line.is_empty() {
+            continue;
+        }
+        history.push(line.clone());
+
+        match line.as_str() {
+            "/exit" | "/quit" | "exit" => return,
+            "/clear" => {
+                state = SessionState::fresh();
+                println!("{}", dim("  Session context cleared.\n", c));
+                continue;
+            }
+            "/keys" => { cmd_keys(theme); continue; }
+            "/account" => { print_account(theme); continue; }
+            "/savings" => { print_savings(state.spent_usd, sess.as_ref().and_then(|s| s.get("org")), theme); continue; }
+            "/undo" => {
+                if let Some(label) = state.checkpoints.last().map(|cp| cp.label.clone()) {
+                    let git_note = state.rewind_to(state.checkpoints.len() - 1, &opts.workspace);
+                    println!("{} Rewound context before \"{label}\"{git_note}.\n", accent("✓", theme, c));
+                } else {
+                    println!("{}", dim("  Nothing to undo in this session yet.\n", c));
+                }
+                continue;
+            }
+            "/rewind" => {
+                if state.checkpoints.is_empty() {
+                    println!("{}", dim("  No checkpoints yet in this session.\n", c));
+                    continue;
+                }
+                let items: Vec<MenuItem> = state
+                    .checkpoints
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(idx, cp)| MenuItem {
+                        value: idx.to_string(),
+                        label: format!("#{} {}", idx + 1, cp.label),
+                        meta: if cp.git_after.is_some() { "chat + git files".into() } else { "chat only".into() },
+                    })
+                    .collect();
+                if let Some(pick) = select_menu("Rewind to checkpoint", &items, None, theme) {
+                    if let Ok(idx) = pick.parse::<usize>() {
+                        if idx < state.checkpoints.len() {
+                            let label = state.checkpoints[idx].label.clone();
+                            let git_note = state.rewind_to(idx, &opts.workspace);
+                            println!("{} Rewound to checkpoint #{} (\"{label}\"){git_note}.\n", accent("✓", theme, c), idx + 1);
+                        }
+                    }
+                }
+                continue;
+            }
+            "/notify" => {
+                opts.notify = !opts.notify;
+                save_config_key("notify", Value::Bool(opts.notify));
+                println!("{} Completion sound/bell {}.\n", accent("✓", theme, c), if opts.notify { bold("enabled", c) } else { dim("disabled", c) });
+                continue;
+            }
+            "/confirm" => {
+                opts.confirm_bash = !opts.confirm_bash;
+                println!("{} Bash command confirmation {}.\n", accent("✓", theme, c), if opts.confirm_bash { bold("enabled", c) } else { dim("disabled", c) });
+                continue;
+            }
+            "/timestamps" => {
+                opts.show_timestamps = !opts.show_timestamps;
+                save_config_key("timestamps", Value::Bool(opts.show_timestamps));
+                println!("{} Turn timestamps {}.\n", accent("✓", theme, c), if opts.show_timestamps { bold("enabled", c) } else { dim("disabled", c) });
+                continue;
+            }
+            "/diff" => { print_git_diff(&opts.workspace, c); continue; }
+            "/check" => { tier3::print_diagnostics(&opts.workspace, theme); continue; }
+            "/autocheck" => {
+                opts.auto_check = !opts.auto_check;
+                save_config_key("auto_check", Value::Bool(opts.auto_check));
+                println!("{} Auto-diagnostics after edits {} {}\n", accent("✓", theme, c), if opts.auto_check { bold("enabled", c) } else { dim("disabled", c) }, dim("(0 tokens when clean)", c));
+                continue;
+            }
+            "/mcp" => { tier3::cmd_mcp(&[], theme); continue; }
+            "/doctor" => { cmd_doctor(theme); continue; }
+            "/status" => {
+                print_status(theme);
+                println!("  {} {} {}\n", dim("Model:", c), bold(&opts.model, c), dim(&format!("(effort: {} · theme: {})", opts.effort, theme.name), c));
+                continue;
+            }
+            "/login" => {
+                cmd_login(opts.no_browser, theme);
+                sess = load_session();
+                allowed_models = fetch_allowed_models(sess.as_ref(), false).unwrap_or_else(fallback_models);
+                println!();
+                continue;
+            }
+            "/logout" => {
+                if clear_session() {
+                    println!("{} Logged out.\n", accent("✓", theme, c));
+                } else {
+                    println!("{}", dim("  No active session.\n", c));
+                }
+                sess = None;
+                allowed_models = fallback_models();
+                continue;
+            }
+            "/resume" => {
+                let mut saved = list_cli_sessions(20);
+                if saved.is_empty() {
+                    println!("{}", dim("  No saved sessions yet.\n", c));
+                    continue;
+                }
+                let cwd_s = opts.workspace.display().to_string();
+                saved.sort_by_key(|r| if r["cwd"].as_str() == Some(cwd_s.as_str()) { 0 } else { 1 });
+                saved.truncate(9);
+                let items: Vec<MenuItem> = saved
+                    .iter()
+                    .map(|r| {
+                        let same = r["cwd"].as_str() == Some(cwd_s.as_str());
+                        let tag = if same { "● this repo · " } else { "" };
+                        MenuItem {
+                            value: r["id"].as_str().unwrap_or("").into(),
+                            label: r["title"].as_str().unwrap_or("Untitled").chars().take(40).collect(),
+                            meta: format!("{tag}${:.4}", r["spent_usd"].as_f64().unwrap_or(0.0)),
+                        }
+                    })
+                    .collect();
+                if let Some(pid) = select_menu("Resume session", &items, Some(&state.id), theme) {
+                    if let Some(rec) = saved.iter().find(|r| r["id"].as_str() == Some(&pid)) {
+                        state = SessionState::from_record(rec);
+                        if let Some(m) = rec["model"].as_str() { if !m.is_empty() { opts.model = m.into(); } }
+                        if let Some(e) = rec["effort"].as_str() { if !e.is_empty() { opts.effort = e.into(); } }
+                        println!("{} Resumed {} {}\n", accent("✓", theme, c), bold(&state.title, c), dim(&format!("(${:.4})", state.spent_usd), c));
+                    }
+                }
+                continue;
+            }
+            "/theme" => {
+                let items: Vec<MenuItem> = THEMES.iter().map(|t| MenuItem { value: t.name.into(), label: t.name.into(), meta: t.desc.into() }).collect();
+                if let Some(picked) = select_menu("Select halftone theme", &items, Some(theme.name), theme) {
+                    theme = find_theme(&picked);
+                    save_config_key("theme", Value::String(theme.name.into()));
+                    print_welcome_banner(sess.as_ref(), &opts, theme, None);
+                }
+                continue;
+            }
+            "/model" => {
+                allowed_models = fetch_allowed_models(load_session().as_ref(), false).unwrap_or_else(fallback_models);
+                let items: Vec<MenuItem> = allowed_models
+                    .iter()
+                    .map(|m| MenuItem {
+                        value: m.id.clone(),
+                        label: m.id.clone(),
+                        meta: if m.label != m.id { format!("{} · {}", m.label, m.provider) } else { m.provider.clone() },
+                    })
+                    .collect();
+                if let Some(picked) = select_menu("Select model", &items, Some(&opts.model), theme) {
+                    opts.model = picked.clone();
+                    println!("{} Model set to {} {} {}\n", accent("✓", theme, c), bold(&picked, c), dim("·", c), active_provider_label(&picked, sess.as_ref().and_then(|s| s.get("org")), theme, c));
+                }
+                continue;
+            }
+            "/effort" => {
+                let items: Vec<MenuItem> = EFFORT_OPTIONS.iter().map(|(v, d)| MenuItem { value: (*v).into(), label: (*v).into(), meta: (*d).into() }).collect();
+                if let Some(picked) = select_menu("Select reasoning effort", &items, Some(&opts.effort), theme) {
+                    opts.effort = picked.clone();
+                    println!("{} Effort set to {}\n", accent("✓", theme, c), bold(&picked, c));
+                }
+                continue;
+            }
+            "/help" => {
+                println!();
+                for sc in SLASH_COMMANDS {
+                    println!("  {} {}", accent(&format!("{:<10}", sc.cmd), theme, c), dim(sc.desc, c));
+                }
+                println!();
+                continue;
+            }
+            _ => {}
+        }
+
+        if let Some(next) = line.strip_prefix("/model ") {
+            let next = next.trim();
+            if !next.is_empty() {
+                opts.model = next.to_string();
+                println!("{} Model set to {} {} {}\n", accent("✓", theme, c), bold(next, c), dim("·", c), active_provider_label(next, sess.as_ref().and_then(|s| s.get("org")), theme, c));
+            }
+            continue;
+        }
+        if let Some(next) = line.strip_prefix("/effort ") {
+            let next = next.trim().to_lowercase();
+            if EFFORT_OPTIONS.iter().any(|(v, _)| *v == next) {
+                opts.effort = next.clone();
+                println!("{} Effort set to {}\n", accent("✓", theme, c), bold(&next, c));
+            } else {
+                println!("{} Unknown effort \"{next}\". Choose: auto, low, medium, high, xhigh\n", red("✗", c));
+            }
+            continue;
+        }
+        if let Some(next) = line.strip_prefix("/theme ") {
+            let next = next.trim().to_lowercase();
+            if THEMES.iter().any(|t| t.name == next) {
+                theme = find_theme(&next);
+                save_config_key("theme", Value::String(theme.name.into()));
+                print_welcome_banner(sess.as_ref(), &opts, theme, None);
+            } else {
+                println!("{} Unknown theme \"{next}\". Choose: pine, ice, amber, wine\n", red("✗", c));
+            }
+            continue;
+        }
+        if line.starts_with('/') {
+            let ql = line.to_lowercase();
+            let matches: Vec<&str> = SLASH_COMMANDS.iter().filter(|sc| sc.cmd.starts_with(&ql)).map(|sc| sc.cmd).collect();
+            if !matches.is_empty() {
+                println!("{}\n", dim(&format!("  Did you mean: {}?", matches.join(", ")), c));
+            } else {
+                println!("{} Unknown command {}. Type {} for available commands.\n", amber("!", c), bold(&line, c), bold("/help", c));
+            }
+            continue;
+        }
+
+        run_turn_loop(&line, &mut opts, &mut state, theme);
+        println!();
+    }
+}
+
+fn print_help(theme: &Theme) {
+    let c = stdout_color();
+    println!(
+        "\n{}  {} {}  {}\n\n\
+{}\n\
+  {}                               Start interactive session\n\
+  {}               Resume most recent session\n\
+  {}                      Pick a previous session to resume\n\
+  {}                         Sign in to One AI Cloud (opens browser)\n\
+  {}                        Clear local session credentials\n\
+  {}                        Show active session and API endpoint\n\
+  {}                        Check auth, API, models, BYOK, and git\n\
+  {}                          Configure local API keys / GCP Vertex\n\
+  {}                       Show account, workspace & Admin link\n\
+  {} {}          Run a one-shot task (also reads piped stdin)\n\
+  {} {}       Headless NDJSON event stream (CI / T3 Code)\n\n\
+{}\n\
+  {}                   Model ID {}\n\
+  {}               auto | low | medium | high | xhigh {}\n\
+  {}              Workspace directory {}\n\
+  {}                     Continue most recent saved session\n\
+  {}                           Choose a saved session interactively\n\
+  {}                             Emit newline-delimited JSON events\n\
+  {}                     Halftone theme: pine | ice | amber | wine\n\
+  {}                    Maximum turns {}\n\
+  {}                   Optional hard USD spend ceiling\n\
+  {}                       Don't auto-open browser during login\n\
+  {}                      Print version\n\
+  {}                         Show this help\n\n\
+{}\n\
+  {}                       One AI Cloud base URL {}\n\
+  {}  Optional transient BYOK keys\n",
+        badge1(theme, c),
+        bold("OFCH", c),
+        dim(&format!("v{VERSION} · One Fucking Cheap Harness"), c),
+        hyperlink("https://oneai.company/harness.html", "https://oneai.company/harness.html", theme, c),
+        bold("Usage", c),
+        accent("ofch", theme, c),
+        accent("ofch -c | --continue", theme, c),
+        accent("ofch --resume", theme, c),
+        accent("ofch login", theme, c),
+        accent("ofch logout", theme, c),
+        accent("ofch status", theme, c),
+        accent("ofch doctor", theme, c),
+        accent("ofch keys", theme, c),
+        accent("ofch account", theme, c),
+        accent("ofch", theme, c),
+        dim("[options] \"<prompt>\"", c),
+        accent("ofch exec --json", theme, c),
+        dim("\"<prompt>\"", c),
+        bold("Options", c),
+        dim("-m, --model <id>", c),
+        dim(&format!("(default: {DEFAULT_MODEL})"), c),
+        dim("-e, --effort <level>", c),
+        dim("(default: auto)", c),
+        dim("-w, --workspace <dir>", c),
+        dim("(default: cwd)", c),
+        dim("-c, --continue", c),
+        dim("--resume", c),
+        dim("--json", c),
+        dim("--theme <name>", c),
+        dim("--max-turns <n>", c),
+        dim(&format!("(default: {DEFAULT_MAX_TURNS})"), c),
+        dim("--max-cost <usd>", c),
+        dim("--no-browser", c),
+        dim("-v, --version", c),
+        dim("-h, --help", c),
+        bold("Environment", c),
+        dim("OFCH_API_URL", c),
+        dim(&format!("(default: {DEFAULT_API_URL})"), c),
+        dim("ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY", c),
+    );
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let saved_cfg = load_config();
+    let saved_theme = saved_cfg.get("theme").and_then(|v| v.as_str()).unwrap_or("pine").to_string();
+    let mut theme = find_theme(&saved_theme);
+
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print_help(theme);
+        return;
+    }
+    if args.iter().any(|a| a == "-v" || a == "--version") {
+        println!("ofch {VERSION}");
+        return;
+    }
+    if let Some(first) = args.first().map(|s| s.as_str()) {
+        match first {
+            "login" => {
+                cmd_login(args.iter().any(|a| a == "--no-browser"), theme);
+                return;
+            }
+            "logout" => {
+                let c = stdout_color();
+                if clear_session() { println!("{} Logged out.", accent("✓", theme, c)); }
+                else { println!("{}", dim("No active session.", c)); }
+                return;
+            }
+            "status" => { print_status(theme); return; }
+            "doctor" => { cmd_doctor(theme); return; }
+            "keys" => { cmd_keys(theme); return; }
+            "account" => { print_account(theme); return; }
+            "check" => {
+                let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                tier3::print_diagnostics(&cwd, theme);
+                return;
+            }
+            "mcp" => {
+                tier3::cmd_mcp(&args[1..], theme);
+                return;
+            }
+            "acp" => {
+                let mut acp_opts = RunOpts {
+                    model: DEFAULT_MODEL.to_string(),
+                    effort: "auto".to_string(),
+                    workspace: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+                    max_turns: DEFAULT_MAX_TURNS,
+                    max_cost: None,
+                    json_mode: true,
+                    exec_mode: true,
+                    continue_session: false,
+                    resume_session: false,
+                    no_browser: true,
+                    notify: false,
+                    confirm_bash: false,
+                    show_timestamps: false,
+                    auto_check: false,
+                    files: Vec::new(),
+                    events_to_stderr: true,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                };
+                let mut sessions: HashMap<String, SessionState> = HashMap::new();
+                tier3::run_acp_bridge(acp_opts.workspace.clone(), |session_id, cwd, prompt, cancel| {
+                    let state = sessions.entry(session_id.to_string()).or_insert_with(SessionState::fresh);
+                    acp_opts.workspace = cwd.to_path_buf();
+                    acp_opts.cancel = cancel;
+                    let before = state.spent_usd;
+                    if run_turn_loop(prompt, &mut acp_opts, state, theme) {
+                        let reply = state
+                            .contents
+                            .iter()
+                            .rev()
+                            .find(|c| c["role"].as_str() == Some("model"))
+                            .and_then(|c| c["parts"].as_array())
+                            .and_then(|ps| ps.iter().find_map(|p| p["text"].as_str()))
+                            .unwrap_or("")
+                            .to_string();
+                        Ok((reply, (state.spent_usd - before).max(0.0)))
+                    } else {
+                        Err("OFCH step failed (details on stderr)".to_string())
+                    }
+                });
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    let mut opts = RunOpts {
+        model: DEFAULT_MODEL.to_string(),
+        effort: "auto".to_string(),
+        workspace: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        max_turns: DEFAULT_MAX_TURNS,
+        max_cost: None,
+        json_mode: false,
+        exec_mode: false,
+        continue_session: false,
+        resume_session: false,
+        no_browser: false,
+        notify: saved_cfg.get("notify").and_then(|v| v.as_bool()).unwrap_or(false),
+        confirm_bash: false,
+        show_timestamps: saved_cfg.get("timestamps").and_then(|v| v.as_bool()).unwrap_or(false),
+        auto_check: saved_cfg.get("auto_check").and_then(|v| v.as_bool()).unwrap_or(true),
+        files: Vec::new(),
+        events_to_stderr: false,
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+
+    let mut prompt_parts = Vec::new();
+    let mut i = 0;
+    if args.first().map(|s| s.as_str()) == Some("exec") {
+        opts.exec_mode = true;
+        i = 1;
+    }
+    while i < args.len() {
+        match args[i].as_str() {
+            "-m" | "--model" if i + 1 < args.len() => { opts.model = args[i + 1].clone(); i += 2; }
+            "-e" | "--effort" if i + 1 < args.len() => { opts.effort = args[i + 1].clone(); i += 2; }
+            "-w" | "--workspace" if i + 1 < args.len() => { opts.workspace = PathBuf::from(&args[i + 1]); i += 2; }
+            "-f" | "--file" if i + 1 < args.len() => { opts.files.push(PathBuf::from(&args[i + 1])); i += 2; }
+            "--theme" if i + 1 < args.len() => { theme = find_theme(&args[i + 1]); i += 2; }
+            "--max-turns" if i + 1 < args.len() => { opts.max_turns = args[i + 1].parse().unwrap_or(DEFAULT_MAX_TURNS); i += 2; }
+            "--max-cost" if i + 1 < args.len() => { opts.max_cost = args[i + 1].parse().ok(); i += 2; }
+            "-c" | "--continue" => { opts.continue_session = true; i += 1; }
+            "--resume" => { opts.resume_session = true; i += 1; }
+            "--json" => { opts.json_mode = true; i += 1; }
+            "--notify" => { opts.notify = true; i += 1; }
+            "--confirm" => { opts.confirm_bash = true; i += 1; }
+            "--timestamps" => { opts.show_timestamps = true; i += 1; }
+            "--auto-check" => { opts.auto_check = true; i += 1; }
+            "--no-browser" => { opts.no_browser = true; i += 1; }
+            other => { prompt_parts.push(other.to_string()); i += 1; }
+        }
+    }
+
+    if opts.confirm_bash && (opts.json_mode || !io::stdin().is_terminal()) {
+        eprintln!("--confirm needs a terminal to ask in, so it can't be used with --json or piped input. Nothing was run.");
+        process::exit(2);
+    }
+    let piped = read_piped_stdin();
+    let mut prompt = prompt_parts.join(" ").trim().to_string();
+    if !piped.is_empty() {
+        let trimmed = truncate_middle(&piped, MAX_OUTPUT_CHARS);
+        prompt = if prompt.is_empty() { trimmed } else { format!("{prompt}\n\n<stdin>\n{trimmed}\n</stdin>") };
+    }
+
+    let mut resumed: Option<Value> = None;
+    if opts.continue_session {
+        let all = list_cli_sessions(20);
+        let cwd_s = opts.workspace.display().to_string();
+        resumed = all.iter().find(|r| r["cwd"].as_str() == Some(cwd_s.as_str())).or_else(|| all.first()).cloned();
+    } else if opts.resume_session && io::stdin().is_terminal() {
+        let saved = list_cli_sessions(9);
+        if !saved.is_empty() {
+            let items: Vec<MenuItem> = saved
+                .iter()
+                .map(|r| MenuItem {
+                    value: r["id"].as_str().unwrap_or("").into(),
+                    label: r["title"].as_str().unwrap_or("Untitled").chars().take(40).collect(),
+                    meta: format!("${:.4}", r["spent_usd"].as_f64().unwrap_or(0.0)),
+                })
+                .collect();
+            if let Some(pid) = select_menu("Resume session", &items, None, theme) {
+                resumed = saved.into_iter().find(|r| r["id"].as_str() == Some(&pid));
+            }
+        }
+    }
+
+    if prompt.is_empty() {
+        if io::stdin().is_terminal() && io::stdout().is_terminal() && !opts.exec_mode {
+            cmd_interactive(opts, resumed, theme);
+        } else {
+            print_help(theme);
+        }
+        return;
+    }
+
+    let mut state = resumed.as_ref().map(SessionState::from_record).unwrap_or_else(SessionState::fresh);
+    if !run_turn_loop(&prompt, &mut opts, &mut state, theme) {
+        process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hmac_signing_deterministic_length() {
+        let (ts, nonce, sig) = sign_request("POST", "/api/v1/agent/step", b"{}", "secret-key");
+        assert!(!ts.is_empty());
+        assert_eq!(nonce.len(), 32);
+        assert_eq!(sig.len(), 64);
+    }
+
+    #[test]
+    fn test_strip_ansi_and_truncate_visible() {
+        let theme = find_theme("pine");
+        let styled = hyperlink("https://ofch.dev", "ofch.dev", theme, true);
+        assert_eq!(ui::strip_ansi(&styled), "ofch.dev");
+        assert_eq!(ui::visible_len(&styled), 8);
+    }
+
+    #[test]
+    fn test_markdown_bold_code_and_table() {
+        let theme = find_theme("pine");
+        let md = "#### 1. Title\n- **`brand/`** — *fast* `code`\n\n| A | B |\n|---|---|\n| 1 | 2 |";
+        let rendered = render_markdown(md, theme, true);
+        assert!(!rendered.contains("####"));
+        assert!(!rendered.contains("**"));
+        assert!(rendered.contains("┌"));
+        assert!(rendered.contains("└"));
+    }
+
+    #[test]
+    fn test_extract_meaningful_commands_skips_cd() {
+        let cmds = extract_meaningful_commands("cd /tmp/app && rm -rf build; cargo test");
+        assert_eq!(cmds, vec!["rm -rf build", "cargo test"]);
+    }
+
+    #[test]
+    fn test_base64_and_mime_detection() {
+        assert_eq!(base64_encode(b"ofch"), "b2ZjaA==");
+        assert_eq!(mime_for_path(Path::new("spec.pdf")), "application/pdf");
+        assert_eq!(mime_for_path(Path::new("ui.png")), "image/png");
+    }
+
+    #[test]
+    fn test_detect_diag_tools_on_rust_crate() {
+        let tools = tier3::detect_diag_tools(Path::new(env!("CARGO_MANIFEST_DIR")));
+        assert!(tools.iter().any(|t| t.stack == "Rust"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bash_enforces_timeout_and_kills_children() {
+        let never = AtomicBool::new(false);
+        let marker = env::temp_dir().join(format!("ofch-to-{}", make_session_id()));
+        let t = Instant::now();
+        let cmd = format!("echo hi; (sleep 7; touch '{}') ; true", marker.display());
+        let (code, out) = run_bash(&cmd, Path::new("."), Some(1.0), &never);
+        assert_eq!(code, 124);
+        assert!(out.contains("hi") && out.contains("timed out after 5s"), "{out}");
+        assert!(t.elapsed() < Duration::from_secs(7));
+        thread::sleep(Duration::from_secs(3));
+        assert!(!marker.exists(), "child process survived the timeout");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_bash_does_not_wait_for_background_children_and_can_be_cancelled() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let t = Instant::now();
+        let (code, out) = run_bash("sleep 12 & echo up; echo e >&2", Path::new("."), None, &flag);
+        assert!(code == 0 && out.starts_with("up\n[stderr]\ne"), "{out}");
+        assert!(t.elapsed() < Duration::from_secs(5));
+
+        let f2 = flag.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            f2.store(true, Ordering::Relaxed);
+        });
+        let t = Instant::now();
+        assert_eq!(run_bash("sleep 12", Path::new("."), None, &flag).0, 130);
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn rewind_restores_history_from_before_a_compaction() {
+        let cp = |len| Checkpoint {
+            label: String::new(),
+            contents_len: len,
+            pre_compaction: None,
+            turn_state: json!({}),
+            base_thinking: String::new(),
+            git_before: None,
+            git_after: None,
+        };
+        let mut st = SessionState::fresh();
+        st.contents = vec![json!("a"), json!("b"), json!("c")];
+        st.checkpoints = vec![cp(0), cp(2)];
+        st.apply_compaction(vec![json!("summary")]);
+        st.checkpoints.push(cp(1));
+        st.contents.push(json!("d"));
+        st.rewind_to(2, Path::new("."));
+        assert_eq!(st.contents, vec![json!("summary")]);
+        st.rewind_to(1, Path::new("."));
+        assert_eq!(st.contents, vec![json!("a"), json!("b")]);
+        assert_eq!(st.checkpoints.len(), 1);
+    }
+}
