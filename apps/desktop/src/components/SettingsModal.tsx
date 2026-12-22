@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
-import { Palette, Sliders } from "lucide-react";
+import { Palette, Plug, Sliders } from "lucide-react";
 import { openExternalUrl } from "../lib/api";
 import type { CloudStatus, DeskSettings, ModelSpec } from "../lib/types";
 import { FlatSelect } from "./FlatSelect";
+import { McpSettings } from "./McpSettings";
 import { ThemeStudio } from "./ThemeStudio";
 import { UpdateSettings } from "./UpdateCard";
 import type { Updater } from "../hooks/useUpdater";
 
-export type SettingsTab = "general" | "themes";
+export type SettingsTab = "general" | "mcp" | "themes";
 
 interface SettingsModalProps {
   settings: DeskSettings;
@@ -81,7 +82,11 @@ export function SettingsModal({
           <div className="settings-page-header">
             <div>
               <div style={{ fontFamily: "var(--font-mono)", fontSize: 12.5, color: "var(--accent-pine)", fontWeight: 600, letterSpacing: "0.05em" }}>
-                {tab === "themes" ? "APPEARANCE & CUSTOM PALETTES" : "DIRECT API PROVIDERS & BUDGETS"}
+                {tab === "themes"
+                  ? "APPEARANCE & CUSTOM PALETTES"
+                  : tab === "mcp"
+                    ? "TOOLS FROM OTHER SERVICES"
+                    : "DIRECT API PROVIDERS & BUDGETS"}
               </div>
               <h1 style={{ margin: "6px 0 0", fontFamily: "var(--font-serif)", fontWeight: 400, fontSize: 34, lineHeight: 1.15 }}>
                 Settings
@@ -113,6 +118,16 @@ export function SettingsModal({
             <button
               type="button"
               role="tab"
+              aria-selected={tab === "mcp"}
+              className={`settings-tab ${tab === "mcp" ? "is-active" : ""}`}
+              onClick={() => setTab("mcp")}
+            >
+              <Plug size={14} />
+              MCP servers
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={tab === "themes"}
               className={`settings-tab ${tab === "themes" ? "is-active" : ""}`}
               onClick={() => setTab("themes")}
@@ -134,6 +149,8 @@ export function SettingsModal({
               onReloadFolder={onReloadThemes}
               onNotify={onNotify}
             />
+          ) : tab === "mcp" ? (
+            <McpSettings onNotify={onNotify} />
           ) : (
             <>
 

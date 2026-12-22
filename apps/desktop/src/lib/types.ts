@@ -392,8 +392,21 @@ export interface PlanStep {
   status: "pending" | "in_progress" | "done" | "skipped" | "failed" | string;
 }
 
+export interface McpServer {
+  name: string;
+  /** Reached over the web. Others run on this Mac. */
+  remote: boolean;
+  target: string;
+  logged_in: boolean;
+}
+
 export interface PendingHostApproval {
   id: string;
+  /** "mcp" for an MCP tool that changes something, otherwise a shell command */
+  kind?: "mcp";
+  server?: string;
+  tool?: string;
+  args?: unknown;
   thread_id: string;
   command: string;
   blocked_path: string;

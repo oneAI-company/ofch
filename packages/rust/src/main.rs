@@ -2,7 +2,6 @@
 //! Zero proprietary prompts, thresholds, or compaction logic live in this binary.
 
 mod config;
-mod mcp_auth;
 mod sandbox;
 mod tier3;
 mod ui;
@@ -19,11 +18,14 @@ use config::{
     summarize_local_providers, GitSnapshot, DEFAULT_API_URL, DEFAULT_MODEL,
 };
 use ofch_core::images::read_image;
+use ofch_core::mcp::Launch;
+use ofch_core::mcp_host::{Change, McpHost};
 use ofch_core::rules::discover_project_rules;
 use ofch_core::sandbox::{detect_sandbox_credential_denial, redact_secrets, sandbox_available};
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -34,7 +36,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ui::{
-    accent, all_themes, amber, badge1, bold, confirm_bash_command, cyan, dim, draw_box, find_theme,
+    accent, all_themes, amber, badge1, bold, confirm_bash_command, confirm_mcp_change, cyan, dim, draw_box, find_theme,
     has_theme, hyperlink, read_interactive_prompt, read_line_masked, red, render_halftone_emblem,
     render_markdown, select_menu, stderr_color, stdout_color, term_cols, truncate_visible,
     wait_rate_limit_countdown, ConfirmChoice, MenuItem, Spinner, Suggestion, Theme,
@@ -218,7 +220,26 @@ fn kill_process_tree(child: &mut Child) {
 }
 
 /// `wrap` holds the words that start the sandbox. It is empty when the command runs without one.
-fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBool, wrap: &[String]) -> (i32, String) {
+fn stop_spinner(spinner: &RefCell<Option<Spinner>>, final_line: Option<&str>) {
+    if let Some(s) = spinner.borrow_mut().take() {
+        s.stop(final_line);
+    }
+}
+
+/// A command that uses an MCP server waits for this answer.
+struct McpQuestion {
+    change: Change,
+    answer: mpsc::Sender<bool>,
+}
+
+/// What a running command needs for its MCP calls.
+struct McpDoor<'a> {
+    host: &'a McpHost,
+    questions: &'a mpsc::Receiver<McpQuestion>,
+    ask: &'a mut dyn FnMut(&Change) -> bool,
+}
+
+fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBool, wrap: &[String], mut mcp: Option<McpDoor>) -> (i32, String) {
     let timeout_s = match timeout_s {
         Some(t) if t > 0.0 => t.clamp(5.0, 300.0) as u64,
         _ => DEFAULT_BASH_TIMEOUT_S,
@@ -235,6 +256,7 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .envs(mcp.iter().flat_map(|m| m.host.vars()))
         .spawn();
     let mut child = match spawned {
         Ok(c) => c,
@@ -244,9 +266,15 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
     let (t_out, out_buf) = spawn_pipe_reader(child.stdout.take(), detached.clone());
     let (t_err, err_buf) = spawn_pipe_reader(child.stderr.take(), detached.clone());
 
-    let start = Instant::now();
+    let mut deadline = Instant::now() + Duration::from_secs(timeout_s);
     let mut note = None;
     let code = loop {
+        if let Some(q) = mcp.as_ref().and_then(|m| m.questions.try_recv().ok()) {
+            let asked = Instant::now();
+            let yes = mcp.as_mut().is_some_and(|m| (m.ask)(&q.change));
+            let _ = q.answer.send(yes);
+            deadline += asked.elapsed(); // the command does not pay for the time the user needs
+        }
         match child.try_wait() {
             Ok(Some(status)) => break status.code().unwrap_or(1),
             Ok(None) if cancel.load(Ordering::Relaxed) => {
@@ -254,7 +282,7 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
                 note = Some("[cancelled]".to_string());
                 break 130;
             }
-            Ok(None) if start.elapsed() >= Duration::from_secs(timeout_s) => {
+            Ok(None) if Instant::now() >= deadline => {
                 kill_process_tree(&mut child);
                 note = Some(format!("[timed out after {timeout_s}s]"));
                 break 124;
@@ -276,7 +304,10 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
         thread::sleep(Duration::from_millis(5));
     }
 
-    let stdout = String::from_utf8_lossy(&out_buf.lock().unwrap()).trim().to_string();
+    let mut stdout = String::from_utf8_lossy(&out_buf.lock().unwrap()).trim().to_string();
+    if let Some(m) = &mcp {
+        stdout = m.host.long_answers().move_to_files(stdout, &env::temp_dir());
+    }
     let stderr = String::from_utf8_lossy(&err_buf.lock().unwrap()).trim().to_string();
     let mut parts = Vec::new();
     if !stdout.is_empty() {
@@ -290,6 +321,18 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
         output = format!("{output}\n{n}");
     }
     (code, output)
+}
+
+/// Whether `command` spells out this change, with its parameters.
+fn was_shown(command: &str, change: &Change) -> bool {
+    let words = format!("mcp call {} {}", change.server, change.tool);
+    let Some((_, rest)) = command.split_once(&words) else { return false };
+    let rest = rest.trim_start();
+    if change.args == json!({}) && (rest.is_empty() || rest.starts_with('\n')) {
+        return true;
+    }
+    let Some(quoted) = rest.strip_prefix('\'').and_then(|r| r.split_once('\'')) else { return false };
+    serde_json::from_str::<Value>(quoted.0).is_ok_and(|v| v == change.args)
 }
 
 fn open_browser(url: &str) -> bool {
@@ -728,6 +771,8 @@ struct RunOpts {
     confirm_bash: bool,
     /// Run commands without the sandbox
     trust: bool,
+    /// MCP tools (server, tool) that the user allowed for this session
+    mcp_allowed: HashSet<(String, String)>,
     show_timestamps: bool,
     auto_check: bool,
     files: Vec<PathBuf>,
@@ -920,7 +965,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
     let mut workspace_meta = json!({
         "workspace_dir": opts.workspace.display().to_string(),
         "skills": discover_skills(&opts.workspace),
-        "mcp_servers": tier3::mcp_server_names(),
+        "mcp_servers": ofch_core::mcp::server_names(),
     });
     if let Some(meta) = workspace_meta.as_object_mut() {
         discover_project_rules(&opts.workspace).add_to(meta);
@@ -928,6 +973,34 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
     // Without a person at the terminal nobody can allow a blocked command
     let can_ask = !opts.exec_mode && !opts.json_mode && io::stdin().is_terminal() && io::stderr().is_terminal();
     let sandbox_wrap = sandbox::wrap();
+
+    // The agent's `ofch mcp` commands end up here, outside the sandbox
+    ofch_core::mcp::remove_old_answers(&env::temp_dir());
+    let (question_tx, questions) = mpsc::channel::<McpQuestion>();
+    let question_tx = Mutex::new(question_tx);
+    let trusted = Arc::new(AtomicBool::new(opts.trust));
+    let trusted_now = trusted.clone();
+    let mcp_host = McpHost::start(
+        Launch { wrap: if opts.trust { Vec::new() } else { sandbox_wrap.clone() }, ..Launch::default() },
+        Arc::new(move |change: &Change| {
+            if trusted_now.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            if !can_ask {
+                return Err(format!(
+                    "`{0}` can change something in {1}, and nobody can allow it here. Do not try to work around it. The user can run this in an interactive `ofch`, or add \"allow\": [\"{0}\"] to `{1}` in {2}.",
+                    change.tool, change.server, ofch_core::mcp::config_path().display()
+                ));
+            }
+            let (answer, wait) = mpsc::channel();
+            let sent = question_tx.lock().is_ok_and(|tx| tx.send(McpQuestion { change: change.clone(), answer }).is_ok());
+            match sent && wait.recv_timeout(Duration::from_secs(3600)).unwrap_or(false) {
+                true => Ok(()),
+                false => Err(format!("The user said no to `{}`. Do not try to work around it.", change.tool)),
+            }
+        }),
+    )
+    .ok();
 
     // Save pre-turn checkpoint for `/undo` and `/rewind` (restores BOTH chat context + git files!)
     let label_short: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(48).collect();
@@ -1174,10 +1247,12 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 } else {
                     meaningful.first().cloned().unwrap_or_else(|| cmd.lines().next().unwrap_or("").to_string())
                 };
+                // The user read this whole command and said yes, so it does not need a second question
+                let mut seen = "";
                 if opts.confirm_bash {
                     match confirm_bash_command(&label, cmd, theme) {
-                        ConfirmChoice::Run => {}
-                        ConfirmChoice::ApproveAll => { opts.confirm_bash = false; }
+                        ConfirmChoice::Run => { seen = cmd; }
+                        ConfirmChoice::ApproveAll => { opts.confirm_bash = false; seen = cmd; }
                         ConfirmChoice::Skip => {
                             fn_responses.push(json!({
                                 "functionResponse": {
@@ -1194,18 +1269,35 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                     emit_json(json!({ "type": "tool_start", "tool": "bash", "command": cmd, "summary": summary }));
                 }
                 let spin_text = truncate_visible(&format!("{} {}", bold("bash", ec), dim(&label, ec)), max_cols.saturating_sub(14), ec);
-                let mut run_spin = Spinner::start(spin_text.clone(), theme, opts.json_mode);
+                let run_spin = RefCell::new(Some(Spinner::start(spin_text.clone(), theme, opts.json_mode)));
                 let dirty_before = if opts.auto_check { Some(tier3::snapshot_dirty_files(&opts.workspace)) } else { None };
                 let timeout = tc.pointer("/args/timeout_seconds").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
                 let wrap: &[String] = if opts.trust { &[] } else { &sandbox_wrap };
-                let (mut code, mut output) = run_bash(cmd, &opts.workspace, timeout, &cancel, wrap);
+                trusted.store(opts.trust, Ordering::Relaxed);
+                let allowed = &mut opts.mcp_allowed;
+                let mut ask = |change: &Change| {
+                    let key = (change.server.clone(), change.tool.clone());
+                    if allowed.contains(&key) || was_shown(seen, change) {
+                        return true;
+                    }
+                    stop_spinner(&run_spin, None);
+                    let choice = confirm_mcp_change(&change.server, &change.tool, &change.args, theme);
+                    *run_spin.borrow_mut() = Some(Spinner::start(spin_text.clone(), theme, opts.json_mode));
+                    if matches!(choice, ConfirmChoice::ApproveAll) {
+                        allowed.insert(key);
+                    }
+                    !matches!(choice, ConfirmChoice::Skip)
+                };
+                let door = || mcp_host.as_ref().map(|host| (host, &questions));
+                let (mut code, mut output) =
+                    run_bash(cmd, &opts.workspace, timeout, &cancel, wrap, door().map(|(host, questions)| McpDoor { host, questions, ask: &mut ask }));
                 let blocked = if code != 0 && !wrap.is_empty() { detect_sandbox_credential_denial(cmd, code, &output) } else { None };
                 if let Some((path, reason)) = blocked {
                     let choice = if can_ask {
-                        run_spin.stop(None);
+                        stop_spinner(&run_spin, None);
                         let question = format!("The sandbox blocked this ({reason}). Run it without the sandbox?");
                         let choice = confirm_bash_command(&question, cmd, theme);
-                        run_spin = Spinner::start(spin_text, theme, opts.json_mode);
+                        *run_spin.borrow_mut() = Some(Spinner::start(spin_text.clone(), theme, opts.json_mode));
                         choice
                     } else {
                         ConfirmChoice::Skip
@@ -1215,7 +1307,9 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                         output = format!("{output}\n[The sandbox blocked {path}. {fix} Do not try to work around it.]");
                     } else {
                         opts.trust = matches!(choice, ConfirmChoice::ApproveAll);
-                        (code, output) = run_bash(cmd, &opts.workspace, timeout, &cancel, &[]);
+                        trusted.store(opts.trust, Ordering::Relaxed);
+                        (code, output) =
+                            run_bash(cmd, &opts.workspace, timeout, &cancel, &[], door().map(|(host, questions)| McpDoor { host, questions, ask: &mut ask }));
                     }
                 }
                 // Smart post-edit diagnostics (0ms on read turns, 0 tokens when clean)
@@ -1231,7 +1325,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 let lc = if output == "(no output)" { 0 } else { output.lines().count() };
                 let count_meta = if lc > 0 { dim(&format!(" ({lc} lines)"), ec) } else { String::new() };
                 let done_line = truncate_visible(&format!("  {mark} {} {}{count_meta}", bold("bash", ec), dim(&label, ec)), max_cols, ec);
-                run_spin.stop(Some(&done_line));
+                stop_spinner(&run_spin, Some(&done_line));
 
                 if opts.json_mode {
                     emit_json(json!({ "type": "tool_end", "tool": "bash", "exit_code": code, "output": output.chars().rev().take(2000).collect::<String>().chars().rev().collect::<String>() }));
@@ -1858,6 +1952,7 @@ fn run_cli(args: Vec<String>) -> bool {
                     notify: false,
                     confirm_bash: false,
                     trust: trust_setting(&args, &saved_cfg),
+        mcp_allowed: HashSet::new(),
                     show_timestamps: false,
                     auto_check: false,
                     files: Vec::new(),
@@ -1905,6 +2000,7 @@ fn run_cli(args: Vec<String>) -> bool {
         notify: saved_cfg.get("notify").and_then(|v| v.as_bool()).unwrap_or(false),
         confirm_bash: false,
         trust: trust_setting(&args, &saved_cfg),
+        mcp_allowed: HashSet::new(),
         show_timestamps: saved_cfg.get("timestamps").and_then(|v| v.as_bool()).unwrap_or(false),
         auto_check: saved_cfg.get("auto_check").and_then(|v| v.as_bool()).unwrap_or(true),
         files: Vec::new(),
@@ -2048,7 +2144,7 @@ mod tests {
         let marker = env::temp_dir().join(format!("ofch-to-{}", make_session_id()));
         let t = Instant::now();
         let cmd = format!("echo hi; (sleep 7; touch '{}') ; true", marker.display());
-        let (code, out) = run_bash(&cmd, Path::new("."), Some(1.0), &never, &[]);
+        let (code, out) = run_bash(&cmd, Path::new("."), Some(1.0), &never, &[], None);
         assert_eq!(code, 124);
         assert!(out.contains("hi") && out.contains("timed out after 5s"), "{out}");
         assert!(t.elapsed() < Duration::from_secs(7));
@@ -2061,7 +2157,7 @@ mod tests {
     fn run_bash_does_not_wait_for_background_children_and_can_be_cancelled() {
         let flag = Arc::new(AtomicBool::new(false));
         let t = Instant::now();
-        let (code, out) = run_bash("sleep 12 & echo up; echo e >&2", Path::new("."), None, &flag, &[]);
+        let (code, out) = run_bash("sleep 12 & echo up; echo e >&2", Path::new("."), None, &flag, &[], None);
         assert!(code == 0 && out.starts_with("up\n[stderr]\ne"), "{out}");
         assert!(t.elapsed() < Duration::from_secs(5));
 
@@ -2071,8 +2167,20 @@ mod tests {
             f2.store(true, Ordering::Relaxed);
         });
         let t = Instant::now();
-        assert_eq!(run_bash("sleep 12", Path::new("."), None, &flag, &[]).0, 130);
+        assert_eq!(run_bash("sleep 12", Path::new("."), None, &flag, &[], None).0, 130);
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_confirmed_command_counts_only_for_what_it_shows() {
+        let change = |args| Change { server: "linear".into(), tool: "DeleteIssue".into(), args };
+        let id = change(json!({ "id": 1 }));
+        assert!(was_shown("cd x && ofch mcp call linear DeleteIssue '{\"id\": 1}'", &id));
+        assert!(was_shown("ofch mcp call linear DeleteIssue", &change(json!({}))));
+        for other in ["", "ofch mcp call linear DeleteIssue '{\"id\": 2}'", "ofch mcp call linear DeleteIssue \"$X\"", "ofch mcp call linear DeleteIssue", "sh x.sh"] {
+            assert!(!was_shown(other, &id), "{other}");
+        }
+        assert!(!was_shown("ofch mcp call linear DeleteIssue \"$X\"", &change(json!({}))));
     }
 
     #[test]

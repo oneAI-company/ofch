@@ -7,6 +7,7 @@ pub mod artifacts;
 pub mod browser;
 pub mod executor;
 pub mod git_ops;
+pub mod mcp;
 pub mod models;
 pub mod remote;
 pub mod security;
@@ -190,6 +191,11 @@ pub fn run() {
     }
     if args.get(1).map(|s| s.as_str()) == Some("--timer-cli") {
         let code = timers::run_timer_cli(&args[2..]);
+        std::process::exit(code);
+    }
+
+    if args.get(1).map(|s| s.as_str()) == Some("--mcp-cli") {
+        let code = mcp::run_mcp_cli(&args[2..]);
         std::process::exit(code);
     }
 

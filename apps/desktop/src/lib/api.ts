@@ -7,6 +7,7 @@ import type {
   CloudStatus,
   DeskSettings,
   DiffPayload,
+  McpServer,
   ModelSpec,
   Project,
   RemoteDevice,
@@ -171,9 +172,9 @@ export const api = {
   wakeTimer: (id: string, timerId: string) =>
     req<{ ok: boolean; woken: boolean }>(`/api/threads/${id}/timers/${encodeURIComponent(timerId)}/wake`, { method: "POST" }),
   clearSteps: (id: string) => req<{ ok: boolean }>(`/api/threads/${id}/steps`, { method: "DELETE" }),
-  approveHostCommand: (id: string, approvalId: string) =>
+  approveHostCommand: (id: string, approvalId: string, always = false) =>
     req<{ ok: boolean; exit_code: number; output: string; command: string; resumed: boolean }>(
-      `/api/threads/${id}/approvals/${encodeURIComponent(approvalId)}/approve`,
+      `/api/threads/${id}/approvals/${encodeURIComponent(approvalId)}/approve${always ? "?always=true" : ""}`,
       { method: "POST" },
     ),
   denyHostCommand: (id: string, approvalId: string) =>
@@ -181,6 +182,16 @@ export const api = {
       `/api/threads/${id}/approvals/${encodeURIComponent(approvalId)}/deny`,
       { method: "POST" },
     ),
+  listMcpServers: () => req<{ servers: McpServer[] }>("/api/mcp/servers"),
+  addMcpServer: (server: { name: string; target: string; values: string }) =>
+    req<{ servers: McpServer[] }>("/api/mcp/servers", { method: "POST", body: JSON.stringify(server) }),
+  removeMcpServer: (name: string) =>
+    req<{ servers: McpServer[] }>(`/api/mcp/servers/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  connectMcpServer: (name: string) =>
+    req<{ tools: number; changing: number }>(`/api/mcp/servers/${encodeURIComponent(name)}/connect`, { method: "POST" }),
+  logoutMcpServer: (name: string) =>
+    req<{ servers: McpServer[] }>(`/api/mcp/servers/${encodeURIComponent(name)}/logout`, { method: "POST" }),
+  cancelMcpLogin: () => req<{ ok: boolean }>("/api/mcp/login/cancel", { method: "POST" }),
   abortThread: (id: string) => req<{ ok: boolean }>(`/api/threads/${id}/abort`, { method: "POST" }),
   forkThread: (id: string, turn: number) =>
     req<Thread>(`/api/threads/${id}/fork`, { method: "POST", body: JSON.stringify({ turn }) }),

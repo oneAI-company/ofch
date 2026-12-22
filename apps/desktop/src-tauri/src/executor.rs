@@ -14,6 +14,7 @@ use crate::skills::discover_skills;
 use crate::store::{atomic_write_bytes, atomic_write_json, get_real_home_dir, random_hex, safe_read_json, utc_now_iso};
 use crate::transport::CloudClient;
 use base64::Engine;
+use ofch_core::mcp_host::LongAnswers;
 use ofch_core::images::{read_image, sniff_image_mime, MAX_IMAGE_BYTES};
 use ofch_core::sandbox::{detect_sandbox_credential_denial, sandboxed_argv, SANDBOX_EXEC};
 use serde_json::{json, Map, Value};
@@ -632,6 +633,15 @@ pub fn read_image_sandboxed(
     }
 }
 
+fn write_script(path: &Path, script: &str) {
+    let _ = fs::write(path, script);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+    }
+}
+
 fn ensure_cli_trampolines(data_dir: &Path) -> PathBuf {
     let bin_dir = data_dir.join("bin");
     let _ = fs::create_dir_all(&bin_dir);
@@ -639,13 +649,14 @@ fn ensure_cli_trampolines(data_dir: &Path) -> PathBuf {
         for (name, flag) in [("oneai-browser", "--browser-cli"), ("oneai-timer", "--timer-cli")] {
             let cli_path = bin_dir.join(name);
             let script = format!("#!/bin/sh\nexec \"{}\" {} \"$@\"\n", exe.display(), flag);
-            let _ = fs::write(&cli_path, script);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&cli_path, fs::Permissions::from_mode(0o755));
-            }
+            write_script(&cli_path, &script);
         }
+        // Our own `ofch` only answers `ofch mcp`. Everything else goes to the CLI, if there is one.
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = mcp ] && [ -n \"$OFCH_MCP_HOST\" ]; then shift; exec \"{}\" --mcp-cli \"$@\"; fi\nIFS=:\nfor d in $PATH; do\n  if [ -x \"$d/ofch\" ] && ! [ \"$d/ofch\" -ef \"$0\" ]; then exec \"$d/ofch\" \"$@\"; fi\ndone\necho 'ofch: the CLI is not installed' >&2\nexit 127\n",
+            exe.display()
+        );
+        write_script(&bin_dir.join("ofch"), &script);
     }
     bin_dir
 }
@@ -660,12 +671,20 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
     std::thread::spawn(move || {
         let Some(mut r) = pipe else { return };
         let mut tmp = [0u8; 4096];
+        let mut rest = Vec::new();
         while let Ok(n) = r.read(&mut tmp) {
             if n == 0 {
                 break;
             }
             if !detached.load(Ordering::Relaxed) {
-                buf.lock().unwrap().push_str(&String::from_utf8_lossy(&tmp[..n]));
+                rest.extend_from_slice(&tmp[..n]);
+                // A letter such as `ä` can be split between two reads, so its first half waits for the second
+                let ready = match std::str::from_utf8(&rest) {
+                    Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                    _ => rest.len(),
+                };
+                let text: Vec<u8> = rest.drain(..ready).collect();
+                buf.lock().unwrap().push_str(&String::from_utf8_lossy(&text));
             }
         }
     })
@@ -690,7 +709,7 @@ const BACKGROUND_PROCESS_NOTE: &str =
     "\n[a background process is still running; its further output is not captured, redirect it to a file in $SESSION_LOGS]";
 
 #[allow(clippy::too_many_arguments)]
-fn sandbox_wrap(data_dir: &Path, readonly_folders: &[PathBuf], trust_mode: bool) -> Vec<String> {
+pub fn sandbox_wrap(data_dir: &Path, readonly_folders: &[PathBuf], trust_mode: bool) -> Vec<String> {
     if !cfg!(target_os = "macos") || !Path::new(SANDBOX_EXEC).is_file() {
         return Vec::new();
     }
@@ -711,6 +730,7 @@ pub fn exec_bash_scrubbed(
     extra_env: &HashMap<String, String>,
     timeout_seconds: u64,
     trust_mode: bool,
+    mcp_answers: Option<&LongAnswers>,
     abort_flag: &Arc<AtomicBool>,
     on_output: &(dyn Fn(String) + Send + Sync),
 ) -> (i32, String, bool) {
@@ -725,7 +745,13 @@ pub fn exec_bash_scrubbed(
     let base_path = std::env::var("PATH").unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".into());
 
     let script_path = home_dir.join(format!("exec-{}.sh", random_hex(4)));
-    if let Err(e) = fs::write(&script_path, command) {
+    // Login shells reorder the PATH, and an older `ofch` could come first
+    let script = if command.contains("ofch") {
+        format!("PATH='{}':\"$PATH\"; {command}", bin_dir.display().to_string().replace('\'', "'\\''"))
+    } else {
+        command.to_string()
+    };
+    if let Err(e) = fs::write(&script_path, script) {
         return (1, format!("[error writing script: {e}]"), false);
     }
 
@@ -853,7 +879,8 @@ pub fn exec_bash_scrubbed(
     let pipes_closed = finish_pipe_readers(&readers, &detached);
     let _ = fs::remove_file(&script_path);
 
-    let mut raw = redact_secrets(&out_buf.lock().unwrap());
+    let printed = out_buf.lock().unwrap().clone();
+    let mut raw = redact_secrets(&mcp_answers.map_or_else(|| printed.clone(), |a| a.move_to_files(printed.clone(), logs_dir)));
     if !pipes_closed {
         raw.push_str(BACKGROUND_PROCESS_NOTE);
     }
@@ -1541,6 +1568,15 @@ pub async fn run_thin_turn_loop(
         bash_extra_env.insert("ONEAI_TIMER_TOKEN".into(), timer_token.to_string());
     }
 
+    let mcp_host = {
+        let (data, ro, s, tid, ctl, ev) =
+            (data_dir.to_path_buf(), readonly_folders.to_vec(), sess.clone(), thread_id.to_string(), control.clone(), on_event.clone());
+        tokio::task::spawn_blocking(move || crate::mcp::start_host(&data, &ro, &s, &tid, &ctl, ev)).await.ok().flatten()
+    };
+    if let Some(host) = &mcp_host {
+        bash_extra_env.extend(host.vars().map(|(k, v)| (k.to_string(), v)));
+    }
+
     let transcript_path = sess.join("transcript.json");
     let last_good_path = sess.join("transcript.last_good.json");
     let events_path = sess.join("events.jsonl");
@@ -1711,7 +1747,7 @@ pub async fn run_thin_turn_loop(
     // checklists intact only for explicit continuations (Continue / Host approval / Timer wake).
     let trimmed_prompt = prompt.trim();
     let is_continuation_prompt = trimmed_prompt.starts_with("Continue from where")
-        || trimmed_prompt.starts_with("[Host approval")
+        || trimmed_prompt.starts_with("[User approved one-shot")
         || trimmed_prompt.starts_with("[Timer");
     let existing_steps = read_plan_steps(&sess);
     if !existing_steps.is_empty() && (all_steps_terminal(&existing_steps) || !is_continuation_prompt) {
@@ -1820,6 +1856,7 @@ pub async fn run_thin_turn_loop(
                 "logs_dir": logs_dir.to_string_lossy(),
                 "artifacts_dir": artifacts_dir.to_string_lossy(),
                 "skills": skills_meta,
+                "mcp_servers": if mcp_host.is_some() { ofch_core::mcp::server_names() } else { Vec::new() },
                 "git_freshness": git_freshness,
                 "readonly_folders": ro_paths_str,
                 "writable_folders": writable_folders,
@@ -2060,13 +2097,14 @@ pub async fn run_thin_turn_loop(
                     let ro_c = readonly_folders.to_vec();
                     let env_c = bash_extra_env.clone();
                     let abort_c = control.abort_flag.clone();
+                    let answers_c = mcp_host.as_ref().map(|h| h.long_answers());
                     let cmd_c = cmd_str.clone();
                     let on_ev_c = on_event.clone();
                     let tn = turn_num;
 
                     tokio::task::spawn_blocking(move || {
                         let dirty_before = ofch_core::diag::snapshot_dirty_files(&ws_c);
-                        let (rc, mut out_s, timed_out) = exec_bash_scrubbed(&cmd_c, &ws_c, &home_c, &logs_c, &data_c, &ro_c, &env_c, tout, trust_now, &abort_c, &|tail| {
+                        let (rc, mut out_s, timed_out) = exec_bash_scrubbed(&cmd_c, &ws_c, &home_c, &logs_c, &data_c, &ro_c, &env_c, tout, trust_now, answers_c.as_deref(), &abort_c, &|tail| {
                             on_ev_c(json!({ "type": "tool_output", "turn": tn, "tail": tail, "ts": utc_now_iso() }));
                         });
                         if rc == 0 && !timed_out {
@@ -2306,6 +2344,15 @@ mod tests {
     }
 
     #[test]
+    fn test_letters_split_between_two_reads_stay_whole() {
+        let buf = Arc::new(Mutex::new(String::new()));
+        let text = "aä€".repeat(5_000);
+        let pipe = std::io::Cursor::new([text.as_bytes(), b"\xff!"].concat());
+        spawn_pipe_reader(Some(pipe), buf.clone(), Arc::default()).join().unwrap();
+        assert_eq!(*buf.lock().unwrap(), text + "\u{fffd}!");
+    }
+
+    #[test]
     fn test_background_child_does_not_block_the_run() {
         let tmp = std::env::temp_dir().join(format!("oneai-bg-{}", random_hex(4)));
         fs::create_dir_all(&tmp).unwrap();
@@ -2314,7 +2361,7 @@ mod tests {
         let cmd = "sleep 15 & echo started";
         let t = Instant::now();
         let (rc, out, _) = exec_bash_scrubbed(
-            cmd, &tmp, &tmp.join("home"), &tmp.join("logs"), &tmp.join("data"), &[], &env, 10, false, &abort, &|_| {},
+            cmd, &tmp, &tmp.join("home"), &tmp.join("logs"), &tmp.join("data"), &[], &env, 10, false, None, &abort, &|_| {},
         );
         assert!(t.elapsed() < Duration::from_secs(8), "blocked for {:?}", t.elapsed());
         assert_eq!(rc, 0);

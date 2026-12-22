@@ -2,6 +2,13 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.5.0
+
+- MCP servers now work in the Mac app, with the CLI's logins
+- You are asked before an MCP tool changes something
+- The agent sees all tools of large servers like Linear
+- Long MCP answers cost less, because they go to a file
+
 ## 0.4.1
 
 - Looks for updates every hour instead of once a day

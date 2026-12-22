@@ -2456,7 +2456,7 @@ dependencies = [
 
 [[package]]
 name = "ofch"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "crossterm",
  "hex",
@@ -2470,12 +2470,13 @@ dependencies = [
 
 [[package]]
 name = "ofch-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "hex",
  "hmac",
  "rand 0.8.8",
  "regex-lite",
+ "reqwest 0.12.28",
  "serde_json",
  "sha2 0.10.9",
 ]
@@ -2497,7 +2498,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "oneai-harness"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "async-stream",
  "axum",

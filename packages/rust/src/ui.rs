@@ -1264,19 +1264,30 @@ fn visible_text(s: &str) -> String {
 /// Confirmation prompt (`--confirm` / `/confirm`). Shows the whole command: anything left out
 /// would be approved without being seen.
 pub fn confirm_bash_command(summary: &str, command: &str, theme: &Theme) -> ConfirmChoice {
+    let title = if summary.is_empty() { "Approve command?" } else { summary };
+    confirm(title, "$", command, "approve rest of session", theme)
+}
+
+/// Asks before an MCP tool changes something. Shows everything that would be sent.
+pub fn confirm_mcp_change(server: &str, tool: &str, args: &serde_json::Value, theme: &Theme) -> ConfirmChoice {
+    let title = format!("{tool} can change something in {server}. Run it?");
+    let text = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+    confirm(&title, " ", &text, &format!("always allow {} in this session", visible_text(tool)), theme)
+}
+
+fn confirm(title: &str, mark: &str, text: &str, always: &str, theme: &Theme) -> ConfirmChoice {
     let ec = stderr_color();
     if !io::stdin().is_terminal() {
         return ConfirmChoice::Skip;
     }
-    let title = if summary.is_empty() { "Approve command?".to_string() } else { visible_text(summary) };
-    eprintln!("  {} {}", amber("?", ec), bold(&title, ec));
-    for (i, line) in visible_text(command).lines().enumerate() {
-        eprintln!("    {} {line}", dim(if i == 0 { "$" } else { " " }, ec));
+    eprintln!("  {} {}", amber("?", ec), bold(&visible_text(title), ec));
+    for (i, line) in visible_text(text).lines().enumerate() {
+        eprintln!("    {} {line}", dim(if i == 0 { mark } else { " " }, ec));
     }
     let mut err = io::stderr();
     let _ = write!(
         err,
-        "  {} [{}] run · [{}] skip · [{}] approve rest of session: ",
+        "  {} [{}] run · [{}] skip · [{}] {always}: ",
         accent("›", theme, ec),
         bold("y", ec),
         bold("n", ec),

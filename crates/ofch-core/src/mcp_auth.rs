@@ -3,7 +3,8 @@
 //! Tokens belong to the address of a server. A server that moves to another address needs a new login, so a token never
 //! reaches a different host.
 
-use crate::config::{base64_encode, config_dir};
+use crate::images::base64_encode;
+use crate::mcp::{config_dir, config_path, LoginUi};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::Url;
 use serde_json::{json, Map, Value};
@@ -12,6 +13,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,12 +21,13 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Renew a token this long before it ends
 const RENEW_BEFORE_S: u64 = 60;
 
-fn store_path() -> PathBuf {
+pub fn store_path() -> PathBuf {
     config_dir().join("mcp-auth.json")
 }
 
 fn load_store() -> Map<String, Value> {
-    crate::config::load_json_obj(&store_path())
+    let raw = fs::read_to_string(store_path()).unwrap_or_default();
+    serde_json::from_str::<Value>(&raw).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default()
 }
 
 /// Written to a new file first, so that a second `ofch` never reads half a file.
@@ -277,7 +280,7 @@ fn get_client(service: &LoginService, own: &Value, redirect: &str) -> Result<Val
     let Some(register) = service.meta["registration_endpoint"].as_str() else {
         return Err(format!(
             "This service does not register new apps by itself. Create an OAuth app there with the redirect address http://localhost:47823/callback, then add \"oauth\": {{\"clientId\": \"...\", \"clientSecret\": \"...\", \"callbackPort\": 47823}} to the server in {}.",
-            crate::tier3::mcp_config_path().display()
+            config_path().display()
         ));
     };
     let method = if supported.is_empty() || supports("none") {
@@ -353,8 +356,8 @@ fn serve_browser(mut stream: TcpStream, check: &dyn Fn(&str) -> Option<Result<St
     BufReader::new((&stream).take(16 * 1024)).read_line(&mut line).ok()?;
     let answer = line.strip_prefix("GET ").and_then(|l| l.split(' ').next()).filter(|p| p.starts_with('/')).and_then(check);
     let (status, text) = match &answer {
-        Some(Ok(_)) => ("200 OK", "ofch has the answer. You can close this window and go back to the terminal."),
-        Some(Err(_)) => ("400 Bad Request", "The login did not work. The terminal shows why."),
+        Some(Ok(_)) => ("200 OK", "ofch has the answer. You can close this window and go back to ofch."),
+        Some(Err(_)) => ("400 Bad Request", "The login did not work. ofch shows why."),
         None => ("404 Not Found", "Nothing here."),
     };
     let page = format!("<!doctype html><meta charset=utf-8><title>ofch</title><body style=\"font:18px system-ui;margin:15vh auto;max-width:32em;padding:0 1em\"><p>{text}</p>");
@@ -363,9 +366,13 @@ fn serve_browser(mut stream: TcpStream, check: &dyn Fn(&str) -> Option<Result<St
 }
 
 /// Waits for the browser, or for the address pasted into the terminal when the browser is on another computer.
-fn wait_for_code(listeners: &[TcpListener], check: &dyn Fn(&str) -> Option<Result<String, String>>) -> Result<String, String> {
+fn wait_for_code(listeners: &[TcpListener], ui: &LoginUi, check: &dyn Fn(&str) -> Option<Result<String, String>>) -> Result<String, String> {
     let (tx, pasted) = mpsc::channel();
+    let paste = ui.paste;
     std::thread::spawn(move || {
+        if !paste {
+            return;
+        }
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             if tx.send(line).is_err() {
                 break;
@@ -374,6 +381,9 @@ fn wait_for_code(listeners: &[TcpListener], check: &dyn Fn(&str) -> Option<Resul
     });
     let deadline = Instant::now() + LOGIN_TIMEOUT;
     while Instant::now() < deadline {
+        if ui.cancel.load(Ordering::Relaxed) {
+            return Err("The login was cancelled.".into());
+        }
         for l in listeners {
             if let Some(answer) = l.accept().ok().and_then(|(s, _)| serve_browser(s, check)) {
                 return answer;
@@ -397,8 +407,8 @@ pub fn wants_login(resp: &Response) -> Option<String> {
     (resp.status().as_u16() == 401).then(header)
 }
 
-/// Log in to the server at `url`. `own` is the `oauth` block from `mcp.json`. `show` opens the address in the browser.
-pub fn login(url: &str, challenge: &str, own: &Value, show: impl FnOnce(&str)) -> Result<(), String> {
+/// Log in to the server at `url`. `own` is the `oauth` block from `mcp.json`. `ui` opens the address in the browser.
+pub fn login(url: &str, challenge: &str, own: &Value, ui: &LoginUi) -> Result<(), String> {
     let service = find_login_service(&checked_url(url)?, challenge)?;
     let meta = |k: &str| service.meta[k].as_str().unwrap_or_default().to_string();
     let (listeners, port) = listen(own["callbackPort"].as_u64().and_then(|p| p.try_into().ok()).unwrap_or(0))?;
@@ -421,11 +431,11 @@ pub fn login(url: &str, challenge: &str, own: &Value, show: impl FnOnce(&str)) -
     if let Some(scope) = &service.scope {
         page.query_pairs_mut().append_pair("scope", scope);
     }
-    show(page.as_str());
+    (ui.open)(page.as_str());
 
     let issuer = meta("issuer");
     let iss_required = service.meta["authorization_response_iss_parameter_supported"] == json!(true);
-    let code = wait_for_code(&listeners, &|address| code_from(address, &state, &issuer, iss_required))?;
+    let code = wait_for_code(&listeners, ui, &|address| code_from(address, &state, &issuer, iss_required))?;
     let form = vec![("grant_type", "authorization_code".to_string()), ("code", code), ("redirect_uri", redirect), ("code_verifier", verifier)];
     let answer = request_token(&entry, form)?;
     store_answer(&mut entry, &answer)?;

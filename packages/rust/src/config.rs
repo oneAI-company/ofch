@@ -25,15 +25,8 @@ pub fn api_base_url() -> String {
         .unwrap_or_else(|| DEFAULT_API_URL.to_string())
 }
 
-pub fn config_dir() -> PathBuf {
-    let base = env::var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            PathBuf::from(home).join(".config")
-        });
-    base.join("ofch")
-}
+pub use ofch_core::images::base64_encode;
+pub use ofch_core::mcp::config_dir;
 
 pub fn cli_sessions_dir() -> PathBuf {
     let home = env::var("ONEAI_OFCH_HOME")
@@ -816,21 +809,6 @@ pub fn notify_completion() {
 }
 
 /// Minimal base64 encoder (zero extra crate needed) for `--file` PDF/image attachments.
-pub fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
-    }
-    out
-}
 
 pub fn mime_for_path(p: &Path) -> &'static str {
     match p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
