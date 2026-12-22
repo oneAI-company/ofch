@@ -2187,7 +2187,7 @@ function printStatus() {
 
 function printHelp() {
   console.log(`
-${badge1()}  ${bold("OFCH")} ${dim(`v${VERSION} · One Fucking Cheap Harness`)}  ${hyperlink("https://ofch.dev")}
+${badge1()}  ${bold("OFCH")} ${dim(`v${VERSION} · One Fucking Cheap Harness`)}  ${hyperlink("https://oneai.company/harness")}
 
 ${bold("Usage")}
   ${accent("ofch")}                               Start interactive session
