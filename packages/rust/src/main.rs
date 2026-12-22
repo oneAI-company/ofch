@@ -9,14 +9,14 @@ mod ui;
 mod update;
 
 use config::{
-    active_provider_label, api_base_url, base64_encode, capture_git_snapshot, clear_local_keys,
+    active_provider_label, api_base_url, base64_encode, changed_names, clear_local_keys,
     clear_session, cli_sessions_dir, detect_gcloud_project, discover_skills,
     extract_meaningful_commands, fetch_gcloud_access_token, fmt_usd_short, format_savings_compact,
     get_git_info, index_workspace_files, last_session_in, list_cli_sessions, load_config, load_local_keys,
     load_session, make_session_id, mime_for_path, notify_completion, org_vault_summary,
-    persist_cli_session, print_git_diff, resolve_byok_headers, resolve_savings_policy,
-    restore_git_snapshot, save_config_key, save_local_keys, save_piped_text, save_session,
-    summarize_local_providers, GitSnapshot, DEFAULT_API_URL, DEFAULT_MODEL,
+    persist_cli_session, plan_undo, print_git_diff, resolve_byok_headers, resolve_savings_policy,
+    save_config_key, save_local_keys, save_piped_text, save_session, summarize_local_providers,
+    undo_files, GitSnapshot, Snapshots, DEFAULT_API_URL, DEFAULT_MODEL,
 };
 use history::{add_missing_answers, answer, blocked_output, call_name, calls_to_answer};
 use ofch_core::images::read_image;
@@ -27,7 +27,7 @@ use ofch_core::sandbox::{detect_sandbox_credential_denial, redact_secrets, sandb
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
@@ -38,8 +38,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ui::{
-    accent, all_themes, amber, badge1, bold, confirm_bash_command, confirm_mcp_change, cyan, dim, draw_box, find_theme,
-    has_theme, hyperlink, read_interactive_prompt, read_line_masked, red, render_halftone_emblem,
+    accent, all_themes, amber, badge1, bold, confirm_bash_command, confirm_mcp_change, confirm_undo, cyan, dim, draw_box, find_theme,
+    has_theme, hyperlink, print_kept_files, read_interactive_prompt, read_line_masked, red, render_halftone_emblem,
     render_markdown, select_menu, stderr_color, stdout_color, term_cols, truncate_visible,
     wait_rate_limit_countdown, ConfirmChoice, MenuItem, Spinner, Suggestion, Theme,
 };
@@ -801,6 +801,8 @@ struct RunOpts {
     mcp_allowed: HashSet<(String, String)>,
     show_timestamps: bool,
     auto_check: bool,
+    /// Record what the commands change. Only the interactive session has `/undo`.
+    undo: bool,
     files: Vec<PathBuf>,
     /// ACP mode: stdout carries JSON-RPC only, so progress events go to stderr
     events_to_stderr: bool,
@@ -816,8 +818,10 @@ struct Checkpoint {
     pre_compaction: Option<Rc<Vec<Value>>>,
     turn_state: Value,
     base_thinking: String,
-    git_before: Option<GitSnapshot>,
-    git_after: Option<GitSnapshot>,
+    /// The files before and after each command that changed some
+    commands: Vec<(GitSnapshot, GitSnapshot)>,
+    /// A command ran and its changes could not be recorded, for example outside of a git repository
+    unrecorded: bool,
 }
 
 /// How a run ended. A one-shot run ends with the matching exit code.
@@ -855,29 +859,18 @@ struct SessionState {
 }
 
 impl SessionState {
-    /// Go back to just before checkpoint `idx`: chat history plus the files the agent changed.
-    /// Returns what to tell the user about the files.
-    fn rewind_to(&mut self, idx: usize, workspace: &Path, wrap: &[String]) -> String {
-        let undone = self.checkpoints.split_off(idx);
-        let mut restored = 0;
-        let mut skipped: Vec<String> = Vec::new();
-        let mut problem = None;
-        let mut partial = false;
-        // Newest turn first, so each step sees the files as that turn left them
-        for cp in undone.iter().rev() {
-            let (Some(before), Some(after)) = (&cp.git_before, &cp.git_after) else { continue };
-            match restore_git_snapshot(workspace, wrap, before, after) {
-                Ok(r) => {
-                    restored += r.restored;
-                    partial |= r.untracked_skipped;
-                    skipped.extend(r.skipped);
-                }
-                Err(e) => {
-                    problem = Some(e);
-                    break;
-                }
-            }
+    fn record_command(&mut self, before: Option<GitSnapshot>, after: Option<GitSnapshot>) {
+        let Some(cp) = self.checkpoints.last_mut() else { return };
+        match (before, after) {
+            (Some(before), Some(after)) if before == after => {}
+            (Some(before), Some(after)) => cp.commands.push((before, after)),
+            _ => cp.unrecorded = true,
         }
+    }
+
+    /// Take the chat history back to just before checkpoint `idx`. The files are up to `rewind`.
+    fn rewind_to(&mut self, idx: usize) {
+        let undone = self.checkpoints.split_off(idx);
         if let Some(cp) = undone.into_iter().next() {
             match cp.pre_compaction {
                 Some(full) => self.contents = full[..cp.contents_len.min(full.len())].to_vec(),
@@ -886,22 +879,6 @@ impl SessionState {
             self.turn_state = cp.turn_state;
             self.base_thinking = cp.base_thinking;
         }
-
-        skipped.sort();
-        skipped.dedup();
-        let mut note = if restored > 0 { format!(" + restored {restored} file(s)") } else { String::new() };
-        if !skipped.is_empty() {
-            let names = skipped.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
-            let more = if skipped.len() > 5 { ", …" } else { "" };
-            note.push_str(&format!("; left {} file(s) alone because they may hold your own edits: {names}{more}", skipped.len()));
-        }
-        if partial {
-            note.push_str("; too many untracked files to track, so new files were not removed");
-        }
-        if let Some(e) = problem {
-            note.push_str(&format!(" (file restore stopped: {e})"));
-        }
-        note
     }
 
     /// Swap in server-compacted history while keeping older checkpoints restorable.
@@ -1008,7 +985,6 @@ fn run_turn(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &
 }
 
 fn run_turn_loop(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &Theme) -> Outcome {
-    let depth = state.checkpoints.len();
     let turns_before = state.total_turns;
     let outcome = run_turn_loop_inner(prompt, opts, state, theme);
     if outcome == Outcome::Cancelled {
@@ -1019,13 +995,50 @@ fn run_turn_loop(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, the
             eprintln!("  {} Cancelled. The session is kept.", amber("!", stderr_color()));
         }
     }
-    // Record what the turn left behind, so `/undo` can tell agent edits from later user edits
-    if state.checkpoints.len() > depth {
-        if let Some(cp) = state.checkpoints.last_mut().filter(|c| c.git_before.is_some()) {
-            cp.git_after = capture_git_snapshot(&opts.workspace, &sandbox::own_wrap(opts.trust));
-        }
-    }
     outcome
+}
+
+/// Goes back to just before checkpoint `idx`, with the chat and the files that the agent changed. Shows what happens to
+/// the files and asks first.
+fn rewind(state: &mut SessionState, idx: usize, opts: &RunOpts, theme: &Theme) {
+    let c = stdout_color();
+    let wrap = sandbox::own_wrap(opts.trust);
+    let undone = &state.checkpoints[idx..];
+    let label = undone[0].label.clone();
+    let commands: Vec<_> = undone.iter().flat_map(|cp| cp.commands.clone()).collect();
+    let mut note = String::new();
+    if undone.iter().any(|cp| cp.unrecorded) {
+        note = " What its commands changed could not be recorded, so those files stay as they are.".to_string();
+    }
+    let mut shown = None;
+    while !commands.is_empty() {
+        let plan = match plan_undo(&opts.workspace, &wrap, &commands) {
+            Ok(plan) => plan,
+            Err(e) => {
+                println!("{} The files could not be compared: {e}. Nothing was changed.\n", red("✗", c));
+                return;
+            }
+        };
+        if plan.is_empty() {
+            print_kept_files(&plan);
+            break;
+        }
+        // Files can change while the question is open, so only do what is still the same
+        if shown.as_ref() == Some(&plan) {
+            note = match undo_files(&opts.workspace, &wrap, &plan) {
+                Ok(()) => format!(" Restored {} file(s), deleted {}.{note}", plan.restore().len(), plan.delete.len()),
+                Err(e) => format!(" Not all files could be restored: {e}.{note}"),
+            };
+            break;
+        }
+        if !confirm_undo(&label, &plan, theme) {
+            println!("{}", dim("  Nothing was changed.\n", c));
+            return;
+        }
+        shown = Some(plan);
+    }
+    state.rewind_to(idx);
+    println!("{} Rewound context before \"{label}\".{note}\n", accent("✓", theme, c));
 }
 
 fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &Theme) -> Outcome {
@@ -1099,10 +1112,10 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         pre_compaction: None,
         turn_state: state.turn_state.clone(),
         base_thinking: state.base_thinking.clone(),
-        // `/undo` only exists in the interactive session
-        git_before: if opts.exec_mode || opts.json_mode { None } else { capture_git_snapshot(&opts.workspace, &sandbox::own_wrap(opts.trust)) },
-        git_after: None,
+        commands: Vec::new(),
+        unrecorded: false,
     });
+    let mut snapshots = opts.undo.then(|| Snapshots::new(&opts.workspace));
 
     if state.title.is_empty() {
         state.title = prompt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(72).collect();
@@ -1369,7 +1382,9 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 let spin_text = truncate_visible(&format!("{} {}", bold("bash", ec), dim(&label, ec)), max_cols.saturating_sub(14), ec);
                 let run_spin = RefCell::new(Some(Spinner::start(spin_text.clone(), theme, opts.json_mode)));
                 let own_wrap: &[String] = if opts.trust { &[] } else { &sandbox_wrap };
-                let dirty_before = if opts.auto_check { Some(tier3::snapshot_dirty_files(&opts.workspace, own_wrap)) } else { None };
+                let mut files_before = snapshots.as_mut().and_then(|s| s.take(own_wrap));
+                // The snapshots for `/undo` also show what a command changed. Without them, git status does.
+                let dirty_before = (opts.auto_check && files_before.is_none()).then(|| tier3::snapshot_dirty_files(&opts.workspace, own_wrap));
                 let timeout = tc.pointer("/args/timeout_seconds").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
                 let wrap: &[String] = if opts.trust { &[] } else { &sandbox_wrap };
                 trusted.store(opts.trust, Ordering::Relaxed);
@@ -1394,10 +1409,14 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 let blocked = if failed && !wrap.is_empty() { detect_sandbox_credential_denial(cmd, code, &output) } else { None };
                 if let Some((path, reason)) = blocked {
                     let choice = if can_ask {
+                        if opts.undo {
+                            state.record_command(files_before, snapshots.as_mut().and_then(|s| s.take(own_wrap)));
+                        }
                         stop_spinner(&run_spin, None);
                         let question = format!("The sandbox blocked this ({reason}). Run it without the sandbox?");
                         let choice = confirm_bash_command(&question, cmd, theme, &cancel);
                         *run_spin.borrow_mut() = Some(Spinner::start(spin_text.clone(), theme, opts.json_mode));
+                        files_before = snapshots.as_mut().and_then(|s| s.take(own_wrap));
                         choice
                     } else {
                         ConfirmChoice::Skip
@@ -1413,14 +1432,23 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                     }
                 }
                 // Smart post-edit diagnostics (0ms on read turns, 0 tokens when clean)
-                if let Some(ref before) = dirty_before {
-                    if code == 0 && !cancel.load(Ordering::Relaxed) {
-                        let own_wrap: &[String] = if opts.trust { &[] } else { &sandbox_wrap };
-                        let after = tier3::snapshot_dirty_files(&opts.workspace, own_wrap);
-                        if let Some(errs) = tier3::maybe_run_post_edit_diagnostics(&opts.workspace, before, &after, own_wrap) {
+                let own_wrap: &[String] = if opts.trust { &[] } else { &sandbox_wrap };
+                let mut files_after = snapshots.as_mut().and_then(|s| s.take(own_wrap));
+                if opts.auto_check && code == 0 && !cancel.load(Ordering::Relaxed) {
+                    let (before, after) = match dirty_before {
+                        Some(before) => (before, tier3::snapshot_dirty_files(&opts.workspace, own_wrap)),
+                        None => (BTreeSet::new(), changed_names(&opts.workspace, own_wrap, &files_before, &files_after)),
+                    };
+                    if before != after {
+                        if let Some(errs) = tier3::maybe_run_post_edit_diagnostics(&opts.workspace, &before, &after, own_wrap) {
                             output = format!("{output}\n\n{errs}");
                         }
+                        // A check can write files too, for example a lock file
+                        files_after = snapshots.as_mut().and_then(|s| s.take(own_wrap));
                     }
+                }
+                if opts.undo {
+                    state.record_command(files_before, files_after);
                 }
                 let mark = if code == 0 { accent("✓", theme, ec) } else { red(&format!("✗ ({code})"), ec) };
                 let lc = if output == "(no output)" { 0 } else { output.lines().count() };
@@ -1547,6 +1575,7 @@ fn print_welcome_banner(sess: Option<&Value>, opts: &RunOpts, theme: &Theme, res
 
 fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) {
     let c = stdout_color();
+    opts.undo = true;
     let mut sess = load_session();
     let mut allowed_models = fetch_allowed_models(sess.as_ref(), false).unwrap_or_else(fallback_models);
     if let Some(ref rec) = resumed {
@@ -1677,11 +1706,9 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
             "/account" => { print_account(&theme); continue; }
             "/savings" => { print_savings(state.spent_usd, sess.as_ref().and_then(|s| s.get("org")), &theme); continue; }
             "/undo" => {
-                if let Some(label) = state.checkpoints.last().map(|cp| cp.label.clone()) {
-                    let git_note = state.rewind_to(state.checkpoints.len() - 1, &opts.workspace, &sandbox::own_wrap(opts.trust));
-                    println!("{} Rewound context before \"{label}\"{git_note}.\n", accent("✓", &theme, c));
-                } else {
-                    println!("{}", dim("  Nothing to undo in this session yet.\n", c));
+                match state.checkpoints.len().checked_sub(1) {
+                    Some(last) => rewind(&mut state, last, &opts, &theme),
+                    None => println!("{}", dim("  Nothing to undo in this session yet.\n", c)),
                 }
                 continue;
             }
@@ -1698,15 +1725,13 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
                     .map(|(idx, cp)| MenuItem {
                         value: idx.to_string(),
                         label: format!("#{} {}", idx + 1, cp.label),
-                        meta: if cp.git_after.is_some() { "chat + git files".into() } else { "chat only".into() },
+                        meta: if cp.commands.is_empty() { "chat only".into() } else { "chat + git files".into() },
                     })
                     .collect();
                 if let Some(pick) = select_menu("Rewind to checkpoint", &items, None, &theme) {
                     if let Ok(idx) = pick.parse::<usize>() {
                         if idx < state.checkpoints.len() {
-                            let label = state.checkpoints[idx].label.clone();
-                            let git_note = state.rewind_to(idx, &opts.workspace, &sandbox::own_wrap(opts.trust));
-                            println!("{} Rewound to checkpoint #{} (\"{label}\"){git_note}.\n", accent("✓", &theme, c), idx + 1);
+                            rewind(&mut state, idx, &opts, &theme);
                         }
                     }
                 }
@@ -2114,6 +2139,7 @@ fn run_cli(args: Vec<String>) -> i32 {
         mcp_allowed: HashSet::new(),
                     show_timestamps: false,
                     auto_check: false,
+                    undo: false,
                     files: Vec::new(),
                     events_to_stderr: true,
                     cancel: Arc::new(AtomicBool::new(false)),
@@ -2162,6 +2188,7 @@ fn run_cli(args: Vec<String>) -> i32 {
         mcp_allowed: HashSet::new(),
         show_timestamps: saved_cfg.get("timestamps").and_then(|v| v.as_bool()).unwrap_or(false),
         auto_check: saved_cfg.get("auto_check").and_then(|v| v.as_bool()).unwrap_or(true),
+        undo: false,
         files: Vec::new(),
         events_to_stderr: false,
         cancel: ctrl_c_flag(),
@@ -2336,8 +2363,8 @@ mod tests {
             pre_compaction: None,
             turn_state: json!({}),
             base_thinking: String::new(),
-            git_before: None,
-            git_after: None,
+            commands: Vec::new(),
+            unrecorded: false,
         };
         let mut st = SessionState::fresh();
         st.contents = vec![json!("a"), json!("b"), json!("c")];
@@ -2345,9 +2372,9 @@ mod tests {
         st.apply_compaction(vec![json!("summary")]);
         st.checkpoints.push(cp(1));
         st.contents.push(json!("d"));
-        st.rewind_to(2, Path::new("."), &[]);
+        st.rewind_to(2);
         assert_eq!(st.contents, vec![json!("summary")]);
-        st.rewind_to(1, Path::new("."), &[]);
+        st.rewind_to(1);
         assert_eq!(st.contents, vec![json!("a"), json!("b")]);
         assert_eq!(st.checkpoints.len(), 1);
     }
