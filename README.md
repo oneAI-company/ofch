@@ -91,6 +91,14 @@ Download the Apple-notarized installer directly from [GitHub Releases](https://g
 curl -fsSL https://raw.githubusercontent.com/oneAI-company/ofch/main/scripts/install.sh | sh
 ```
 
+**With npm or pipx.** Both start the same native CLI:
+```bash
+npm i -g @oneai-company/ofch
+pipx install ofch
+```
+
+Windows, Linux on ARM, and Linux systems that are too old for the native build get a simple version without the sandbox, skills, MCP and undo.
+
 **Or build from source with Cargo:**
 ```bash
 cargo install --git https://github.com/oneAI-company/ofch ofch
@@ -98,9 +106,16 @@ cargo install --git https://github.com/oneAI-company/ofch ofch
 
 **Sign in & start coding:**
 ```bash
-ofch auth login
+ofch login
 ofch "fix the race condition in src/worker.rs and add a regression test"
 ```
+
+**What it reads from your project:**
+- `AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md`, from the top of the repository down to the current folder
+- `.claude/rules/*.md`. Rules with `paths:` are read when the agent works on those files
+- `.agents/skills/` and `.claude/skills/`
+
+**MCP servers:** `ofch mcp add <name> <url or command>` adds one. The agent only sees the names until it needs a server, so tool lists don't add to the cost of every turn. Servers that need a browser login are not supported yet.
 
 ---
 
@@ -235,8 +250,8 @@ ofch/
 │   └── ofch-core/          # Shared Rust core: 11-language auto-check diagnostics & savings engine
 ├── packages/
 │   ├── rust/               # Native `ofch` CLI (2.8 MB binary, 17ms startup)
-│   ├── npm/                # `@oneai-company/ofch` wrapper package
-│   └── python/             # Python CLI shim
+│   ├── npm/                # `@oneai-company/ofch`: starts the native CLI
+│   └── python/             # `ofch` on PyPI: starts the native CLI
 ├── apps/
 │   ├── desktop/            # macOS Tauri v2 + React Desktop App (`One Fucking Cheap Harness.app`)
 │   └── mobile/             # Flutter iOS & Android Companion App + Hands-Free Voice Director
@@ -265,6 +280,8 @@ cd apps/desktop && pnpm install && pnpm tauri dev
 - **Zero Prompt Retention:** Prompts, code diffs, and task titles are never logged or stored in cloud telemetry.
 - **Zero-Secret Agent Shells:** Provider API keys stay in your encrypted BYOK vault (`ofch.oneai.company`) and are never injected into local agent subprocess environments.
 - **Isolated Worktrees & Sandboxing:** Every desktop thread runs in its own Git worktree with macOS Seatbelt path guardrails.
+- **CLI sandbox on macOS:** Commands cannot read files with keys and passwords, such as `~/.ssh`, `~/.aws`, `~/.npmrc` or the settings of other AI tools. If a command needs one, the CLI asks you first. `--trust` or `/trust` turns the sandbox off. Commands can still read other files and environment variables, and use the network.
+- **CLI on Linux:** There is no sandbox. In a terminal, the CLI asks before every command until you turn that off with `/confirm`. `ofch exec` and piped runs don't ask.
 
 ---
 

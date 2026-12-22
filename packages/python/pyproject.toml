@@ -31,7 +31,10 @@ Repository = "https://github.com/oneAI-company/ofch"
 Benchmarks = "https://oneai.company/benchmark"
 
 [project.scripts]
-ofch = "ofch.cli:main"
+ofch = "ofch.launch:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+ofch = ["vendor/*/ofch"]

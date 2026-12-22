@@ -17,7 +17,7 @@ git fetch origin && git tag -a v0.3.0 -m v0.3.0 origin/main && git push origin v
 `.github/workflows/publish.yml` first repeats the check. If a version number does not match the tag or the notes are missing, nothing is published. Then it:
 
 1. creates a draft GitHub release with the notes from `CHANGELOG.md`,
-2. publishes the CLIs:
+2. builds the native CLI and publishes the packages. npm and PyPI wait for the build, because they contain it:
 
    | Registry | Package | Directory |
    |---|---|---|
@@ -25,7 +25,7 @@ git fetch origin && git tag -a v0.3.0 -m v0.3.0 origin/main && git push origin v
    | **PyPI** | `ofch` | `packages/python/` |
    | **crates.io** | `ofch-core`, then `ofch` | `crates/ofch-core/`, `packages/rust/` |
 
-3. builds the CLI downloads and the Mac app (`release-macos.yml`), which is signed, notarized by Apple and packed for in-app updates,
+3. adds the CLI downloads and builds the Mac app (`release-macos.yml`), which is signed, notarized by Apple and packed for in-app updates,
 4. adds checksums and publishes the release, but only when every download is there. Until then the "latest" links keep serving the previous version.
 
 npm and PyPI use Trusted Publishing, so there is no token to store. crates.io uses the `CARGO_REGISTRY_TOKEN` secret.

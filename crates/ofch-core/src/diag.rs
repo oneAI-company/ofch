@@ -140,6 +140,26 @@ pub fn resolve_tool_bin(name: &str) -> Option<PathBuf> {
     None
 }
 
+/// Checks run code from the project (`build.rs`, `mix.exs`), so they start behind the same sandbox as the agent's
+/// own commands. `wrap` holds the words to put in front, and is empty when there is no sandbox.
+fn tool_command(tool: &DiagTool, bin: &Path, cwd: &Path, wrap: &[String]) -> Command {
+    let mut cmd = match wrap.split_first() {
+        Some((first, rest)) => {
+            let mut c = Command::new(first);
+            // npm stops when it cannot read ~/.npmrc, and the check does not need it
+            c.args(rest).arg(bin).env("NPM_CONFIG_USERCONFIG", "/dev/null");
+            c
+        }
+        None => Command::new(bin),
+    };
+    cmd.args(tool.args).current_dir(cwd);
+    if tool.cmd == "swift" && !wrap.is_empty() {
+        // Swift would start a sandbox of its own, and macOS cannot nest them
+        cmd.arg("--disable-sandbox");
+    }
+    cmd
+}
+
 /// Snapshot of modified/untracked file paths + mtimes via fast `git status --porcelain` (~5ms).
 pub fn snapshot_dirty_files(cwd: &Path) -> BTreeSet<String> {
     let Ok(out) = Command::new("git")
@@ -186,7 +206,7 @@ pub fn run_local_diagnostics(cwd: &Path) -> (Vec<(&'static str, bool, String)>, 
             results.push((t.stack, false, format!("`{}` not found on PATH", t.cmd)));
             continue;
         };
-        let Ok(out) = Command::new(&bin).args(t.args).current_dir(cwd).output() else {
+        let Ok(out) = tool_command(&t, &bin, cwd, &[]).output() else {
             continue;
         };
         let ok = out.status.success();
@@ -212,6 +232,7 @@ pub fn maybe_run_post_edit_diagnostics(
     cwd: &Path,
     before: &BTreeSet<String>,
     after: &BTreeSet<String>,
+    wrap: &[String],
 ) -> Option<String> {
     let changed = changed_paths(before, after);
     if changed.is_empty() {
@@ -227,7 +248,7 @@ pub fn maybe_run_post_edit_diagnostics(
         let Some(bin) = resolve_tool_bin(t.cmd) else {
             continue;
         };
-        let Ok(out) = Command::new(&bin).args(t.args).current_dir(cwd).output() else {
+        let Ok(out) = tool_command(&t, &bin, cwd, wrap).output() else {
             continue;
         };
         if !out.status.success() {

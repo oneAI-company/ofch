@@ -724,30 +724,8 @@ pub fn restore_git_snapshot(cwd: &Path, before: &GitSnapshot, after: &GitSnapsho
     Ok(report)
 }
 
-// --- Native `AGENTS.md` + `.agents/skills/` Progressive Discovery ---
-pub fn discover_agents_and_skills(cwd: &Path) -> (Vec<String>, Vec<Value>) {
-    let mut agents_files = Vec::new();
-    for name in ["AGENTS.md", "CLAUDE.md"] {
-        let p = cwd.join(name);
-        if p.is_file() {
-            agents_files.push(name.to_string());
-        }
-    }
-    // Also discover immediate nested AGENTS.md (1 level deep)
-    if let Ok(entries) = fs::read_dir(cwd) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if !p.is_dir() { continue; }
-            let dname = e.file_name().to_string_lossy().to_string();
-            if dname.starts_with('.') || matches!(dname.as_str(), "node_modules" | "target" | "dist" | "__pycache__") {
-                continue;
-            }
-            if p.join("AGENTS.md").is_file() {
-                agents_files.push(format!("{dname}/AGENTS.md"));
-            }
-        }
-    }
-
+// --- `.agents/skills/` Progressive Discovery ---
+pub fn discover_skills(cwd: &Path) -> Vec<Value> {
     let mut skills = Vec::new();
     for root in [cwd.join(".agents").join("skills"), cwd.join(".claude").join("skills")] {
         let Ok(entries) = fs::read_dir(&root) else { continue; };
@@ -770,7 +748,7 @@ pub fn discover_agents_and_skills(cwd: &Path) -> (Vec<String>, Vec<Value>) {
             }));
         }
     }
-    (agents_files, skills)
+    skills
 }
 
 /// Fast workspace file indexer for `@file` fuzzy picker (includes `.gitignore`d files like `logs/`, skipping heavy build/vcs dirs).

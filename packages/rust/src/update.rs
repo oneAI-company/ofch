@@ -111,8 +111,20 @@ pub fn start(args: &[String]) {
     });
 }
 
-/// `cargo install` and the install script are updated in different ways and publish separately.
-fn channel_for(exe: &Path) -> (&'static str, &'static str) {
+/// Each way to install has its own update command and publishes separately. The npm and Python packages start this
+/// binary with `OFCH_INSTALLED_WITH`.
+fn channel_for(exe: &Path, installed_with: &str) -> (&'static str, &'static str) {
+    match installed_with {
+        "npm" => return ("npm", "npm i -g @oneai-company/ofch@latest"),
+        "npx" => return ("npm", "npx @oneai-company/ofch@latest"),
+        "bun" => return ("npm", "bun add -g @oneai-company/ofch@latest"),
+        "pnpm" => return ("npm", "pnpm add -g @oneai-company/ofch@latest"),
+        "pipx" => return ("pypi", "pipx upgrade ofch"),
+        "uv" => return ("pypi", "uv tool upgrade ofch"),
+        "uvx" => return ("pypi", "uvx ofch@latest"),
+        "pip" => return ("pypi", "pip install -U ofch"),
+        _ => {}
+    }
     let cargo_bin = env::var_os("CARGO_HOME").map(|h| PathBuf::from(h).join("bin"));
     let from_cargo = exe.parent().is_some_and(|dir| dir.ends_with(".cargo/bin") || cargo_bin.as_deref() == Some(dir));
     if from_cargo {
@@ -122,8 +134,8 @@ fn channel_for(exe: &Path) -> (&'static str, &'static str) {
     }
 }
 
-fn notice(cache: &Value, exe: &Path, theme: &Theme, color: bool) -> Option<String> {
-    let (channel, command) = channel_for(exe);
+fn notice(cache: &Value, exe: &Path, installed_with: &str, theme: &Theme, color: bool) -> Option<String> {
+    let (channel, command) = channel_for(exe, installed_with);
     let latest = cache["latest"][channel].as_str().filter(|v| is_newer(v, VERSION))?;
     let bar = accent("▌", theme, color);
     let title = bold("Update available", color);
@@ -139,7 +151,8 @@ pub fn show(theme: &Theme, to_stdout: bool) {
     }
     let color = if to_stdout { crate::ui::stdout_color() } else { crate::ui::stderr_color() };
     let exe = env::current_exe().unwrap_or_default();
-    let Some(text) = notice(&read_cache(), &exe, theme, color) else { return };
+    let with = env::var("OFCH_INSTALLED_WITH").unwrap_or_default();
+    let Some(text) = notice(&read_cache(), &exe, &with, theme, color) else { return };
     SHOWN.store(true, Ordering::Relaxed);
     if to_stdout {
         println!("{text}\n");
@@ -168,18 +181,21 @@ mod tests {
     fn notice_matches_how_ofch_was_installed() {
         let cache = json!({ "latest": { "crates": "99.0.0", "github": "98.0.0" } });
         let theme = find_theme("dark");
-        let cargo = strip_ansi(&notice(&cache, Path::new("/Users/a/.cargo/bin/ofch"), &theme, true).unwrap());
+        let cargo = strip_ansi(&notice(&cache, Path::new("/Users/a/.cargo/bin/ofch"), "", &theme, true).unwrap());
         assert!(cargo.contains("99.0.0") && cargo.contains("cargo install ofch"));
-        let script = strip_ansi(&notice(&cache, Path::new("/Users/a/.local/bin/ofch"), &theme, true).unwrap());
+        let script = strip_ansi(&notice(&cache, Path::new("/Users/a/.local/bin/ofch"), "", &theme, true).unwrap());
         assert!(script.contains("98.0.0") && script.contains("install.sh | sh"));
+        let pypi = json!({ "latest": { "pypi": "97.0.0", "github": "98.0.0" } });
+        let pipx = strip_ansi(&notice(&pypi, Path::new("/x/ofch/vendor/t/ofch"), "pipx", &theme, true).unwrap());
+        assert!(pipx.contains("97.0.0") && pipx.contains("pipx upgrade ofch"));
     }
 
     #[test]
     fn no_notice_when_current_or_unknown() {
         let theme = find_theme("dark");
         let exe = Path::new("/usr/local/bin/ofch");
-        assert!(notice(&json!({ "latest": { "github": VERSION } }), exe, &theme, false).is_none());
-        assert!(notice(&json!({ "latest": { "npm": "99.0.0" } }), exe, &theme, false).is_none());
-        assert!(notice(&Value::Null, exe, &theme, false).is_none());
+        assert!(notice(&json!({ "latest": { "github": VERSION } }), exe, "", &theme, false).is_none());
+        assert!(notice(&json!({ "latest": { "npm": "99.0.0" } }), exe, "", &theme, false).is_none());
+        assert!(notice(&Value::Null, exe, "", &theme, false).is_none());
     }
 }
