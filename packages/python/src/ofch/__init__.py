@@ -1,3 +1,3 @@
 """OFCH: One Fucking Cheap Harness - thin CLI for One AI Company Cloud."""
 
-__version__ = "0.2.0"
+__version__ = "0.2.2"
