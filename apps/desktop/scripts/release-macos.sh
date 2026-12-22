@@ -2,6 +2,8 @@
 # Production macOS release build, Hardened Runtime Developer ID signing,
 # IP-leak binary audit, and optional Apple Notarization for One AI Company Harness.
 set -euo pipefail
+# Never pipe into "grep -q" here: it stops reading at the first match, the command before it then fails, and
+# with pipefail a match looks like no match.
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -45,13 +47,16 @@ fi
 # Optional private CI string-audit list (newline-separated patterns passed via secret env var)
 if [ -n "${ONEAI_IP_AUDIT_PATTERNS:-}" ]; then
   LEAKS=0
+  BIN_STRINGS="$(mktemp)"
+  strings "$BIN_PATH" > "$BIN_STRINGS"
   while IFS= read -r needle; do
     [ -z "$needle" ] && continue
-    if strings "$BIN_PATH" | grep -Fq "$needle"; then
+    if grep -Fq -- "$needle" "$BIN_STRINGS"; then
       echo "FAIL: Forbidden string leaked into binary (audit pattern matched)" >&2
       LEAKS=1
     fi
   done <<< "$ONEAI_IP_AUDIT_PATTERNS"
+  rm -f "$BIN_STRINGS"
   if [ "$LEAKS" -ne 0 ]; then
     exit 1
   fi
@@ -61,7 +66,7 @@ else
 fi
 
 echo "==> 3/5 Verifying zero debug symbols & zero Python files in .app bundle..."
-if find "$APP_PATH" -name '*.py' | grep -q .; then
+if [ -n "$(find "$APP_PATH" -name '*.py')" ]; then
   echo "FAIL: Python source files found inside .app bundle!" >&2
   exit 1
 fi
@@ -72,7 +77,7 @@ if [ -n "$SIGNING_IDENTITY" ]; then
   # Tauri already signed (and maybe notarized) the app. Signing again would invalidate the
   # notarization ticket and differ from the copy inside the .dmg.
   codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-  if ! codesign -dvv "$APP_PATH" 2>&1 | grep -Eq 'flags=.*runtime'; then
+  if ! grep -Eq 'flags=.*runtime' <<< "$(codesign -dvv "$APP_PATH" 2>&1)"; then
     echo "FAIL: Hardened Runtime is not enabled on $APP_PATH" >&2
     exit 1
   fi
