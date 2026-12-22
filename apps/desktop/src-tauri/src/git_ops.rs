@@ -1,12 +1,12 @@
 //! Git repository, isolated worktree, binary-safe diff, and local shell helpers.
 
 use crate::models::{DiffFile, DiffLine, DiffPayload};
-use crate::store::{get_real_home_dir, random_hex};
+use crate::store::{get_real_home_dir, open_inside, random_hex};
 use ofch_core::diag::git_command;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -652,9 +652,13 @@ pub fn run_local_shell(workspace_dir: &Path, session_dir: &Path, command: &str) 
         entry.push('\n');
     }
     entry.push_str(&format!("[exit {rc} · {dur:.1}s]\n\n"));
-    let mut existing = fs::read_to_string(&shell_log).unwrap_or_default();
+    let mut existing = String::new();
+    let root = fs::canonicalize(session_dir).unwrap_or_else(|_| session_dir.to_path_buf());
+    if let Ok(mut f) = open_inside(&root, &shell_log, fs::OpenOptions::new().read(true).create(true).append(true)) {
+        let _ = f.read_to_string(&mut existing);
+        let _ = f.write_all(entry.as_bytes());
+    }
     existing.push_str(&entry);
-    let _ = fs::write(&shell_log, &existing);
     crate::executor::append_pending_shell_event(session_dir, cmd, rc, dur, &combined);
     let tail: String = if existing.len() > 24000 {
         existing.chars().rev().take(24000).collect::<String>().chars().rev().collect()

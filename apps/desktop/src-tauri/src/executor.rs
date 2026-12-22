@@ -11,7 +11,9 @@ use crate::artifacts::{artifacts_dir_for, sync_artifacts};
 use crate::git_ops::{format_git_freshness_note, get_git_freshness};
 use crate::security::{build_seatbelt_profile, build_trust_seatbelt_profile, redact_secrets};
 use crate::skills::discover_skills;
-use crate::store::{atomic_write_bytes, atomic_write_json, get_real_home_dir, random_hex, safe_read_json, utc_now_iso};
+use crate::store::{
+    atomic_write_bytes, atomic_write_json, get_real_home_dir, open_inside, random_hex, safe_read_json, utc_now_iso,
+};
 use crate::transport::CloudClient;
 use base64::Engine;
 use ofch_core::mcp_host::LongAnswers;
@@ -1073,8 +1075,8 @@ pub fn prune_transcript_entry(session_dir: &Path, index: usize) -> Result<Value,
 pub fn rollback_transcript(session_dir: &Path) -> Vec<Value> {
     let tpath = session_dir.join("transcript.json");
     let lpath = session_dir.join("transcript.last_good.json");
-    if let Ok(bytes) = fs::read(&lpath) {
-        let _ = atomic_write_bytes(&tpath, &bytes);
+    if let Value::Array(entries) = safe_read_json(&lpath, Value::Null) {
+        write_transcript_atomic(&tpath, &entries);
     }
     summarize_transcript(session_dir)
 }
@@ -1599,8 +1601,7 @@ pub async fn run_thin_turn_loop(
             obj.entry("ts".to_string()).or_insert_with(|| Value::String(utc_now_iso()));
         }
         if let Ok(line) = serde_json::to_string(&ev) {
-            let mut f = fs::OpenOptions::new().create(true).append(true).open(&events_path).ok();
-            if let Some(ref mut file) = f {
+            if let Ok(mut file) = open_inside(&sess, &events_path, fs::OpenOptions::new().create(true).append(true)) {
                 use std::io::Write;
                 let _ = writeln!(file, "{line}");
             }
@@ -1640,7 +1641,7 @@ pub async fn run_thin_turn_loop(
     let folders_sig_path = sess.join("folders_sig.txt");
     let cur_folders_sig = compute_folders_signature(writable_folders, readonly_folders);
     let prev_folders_sig = fs::read_to_string(&folders_sig_path).unwrap_or_default();
-    let _ = fs::write(&folders_sig_path, &cur_folders_sig);
+    let _ = atomic_write_bytes(&folders_sig_path, cur_folders_sig.as_bytes());
 
     let pending_shell = read_pending_shell_events(&sess);
     if !pending_shell.is_empty() {

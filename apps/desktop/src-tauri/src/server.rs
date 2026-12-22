@@ -2198,7 +2198,7 @@ async fn h_fork_thread(
     let full_len = history.len();
     let (contents, history) = truncate_for_fork(read_arr("transcript.json"), history, req.turn);
     if history.len() == full_len {
-        let _ = fs::copy(src_sess.join("plan_steps.json"), dst_sess.join("plan_steps.json"));
+        write_plan_steps(&dst_sess, &read_plan_steps(&src_sess));
     } else {
         // The checklist and context size describe turns this fork does not have
         src["turns"] = json!(req.turn);
@@ -3413,6 +3413,42 @@ mod tests {
         send(&state, "hi", "send").await;
         when_idle(&state).await;
         checked("the start of a run");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_session_files_are_not_reached_through_links() {
+        use std::os::unix::fs::symlink;
+        let (url, _) = mock_cloud(|_, _| (0, 200, model_says("Hi.", &[]))).await;
+        let (state, tmp) = app_with_thread(&url);
+        let sess = state.store.session_dir_for("thr-1");
+        let other = tmp.join("other.txt");
+        fs::write(&other, "OTHER").unwrap();
+        let link = |name: &str| {
+            let _ = fs::remove_file(sess.join(name));
+            symlink(&other, sess.join(name)).unwrap();
+        };
+
+        for name in ["events.jsonl", "folders_sig.txt", "shell.log"] {
+            link(name);
+        }
+        send(&state, "hi", "send").await;
+        assert_eq!(when_idle(&state).await["status"], "done");
+        run_local_shell(&tmp.join("ws"), &sess, "echo hi").unwrap();
+        assert_eq!(fs::read_to_string(&other).unwrap(), "OTHER");
+
+        // Copies that the app makes stay free of it too
+        link("transcript.last_good.json");
+        rollback_transcript(&sess);
+        link("plan_steps.json");
+        h_fork_thread(State(state.clone()), AxPath("thr-1".into()), Json(ForkReq { turn: 1 })).await;
+        for t in state.store.list_threads() {
+            for name in ["transcript.json", "plan_steps.json"] {
+                let file = state.store.session_dir_for(t["id"].as_str().unwrap()).join(name);
+                let own = !file.is_symlink() && file.exists();
+                assert!(!own || fs::read_to_string(&file).unwrap() != "OTHER", "{}", file.display());
+            }
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 
