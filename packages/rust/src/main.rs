@@ -47,6 +47,7 @@ use ui::{
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_MAX_TURNS: usize = 40;
 const MAX_OUTPUT_CHARS: usize = 12_000;
+const EMPTY_ANSWER: &str = "The model sent an empty answer.";
 
 struct SlashCmd {
     cmd: &'static str,
@@ -796,6 +797,27 @@ struct Checkpoint {
     git_after: Option<GitSnapshot>,
 }
 
+/// How a run ended. A one-shot run ends with the matching exit code.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Outcome {
+    Finished,
+    Failed,
+    /// Stopped early by `--max-cost` or `--max-turns`
+    Limit,
+    Cancelled,
+}
+
+impl Outcome {
+    fn exit_code(self) -> i32 {
+        match self {
+            Outcome::Finished => 0,
+            Outcome::Failed => 1,
+            Outcome::Limit => 3,
+            Outcome::Cancelled => 130,
+        }
+    }
+}
+
 struct SessionState {
     id: String,
     title: String,
@@ -900,6 +922,10 @@ impl SessionState {
     }
 }
 
+fn save_state(state: &SessionState, opts: &RunOpts) {
+    persist_cli_session(&state.id, &state.title, &opts.workspace, &opts.model, &opts.effort, state.spent_usd, state.total_turns, &state.base_thinking, &state.turn_state, &state.contents);
+}
+
 fn format_utc_hms() -> String {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() % 86_400;
     format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
@@ -925,19 +951,19 @@ fn build_user_parts(prompt: &str, files: &[PathBuf]) -> Vec<Value> {
     parts
 }
 
-fn run_turn_loop(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &Theme) -> bool {
+fn run_turn_loop(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &Theme) -> Outcome {
     let depth = state.checkpoints.len();
-    let ok = run_turn_loop_inner(prompt, opts, state, theme);
+    let outcome = run_turn_loop_inner(prompt, opts, state, theme);
     // Record what the turn left behind, so `/undo` can tell agent edits from later user edits
     if state.checkpoints.len() > depth {
         if let Some(cp) = state.checkpoints.last_mut().filter(|c| c.git_before.is_some()) {
             cp.git_after = capture_git_snapshot(&opts.workspace);
         }
     }
-    ok
+    outcome
 }
 
-fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &Theme) -> bool {
+fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &Theme) -> Outcome {
     let events_to_stderr = opts.events_to_stderr;
     let emit_json = |v: Value| {
         if events_to_stderr {
@@ -945,6 +971,9 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         } else {
             println!("{v}");
         }
+    };
+    let emit_done = |reason: &str, state: &SessionState, turn: usize| {
+        emit_json(json!({ "type": "done", "reason": reason, "session_id": state.id, "spent_usd": state.spent_usd, "turns": turn }));
     };
     let cancel = opts.cancel.clone();
     let ec = stderr_color();
@@ -955,12 +984,12 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         } else {
             eprintln!("{} Not signed in. Run {} first.", red("✗", ec), bold("ofch login", ec));
         }
-        return false;
+        return Outcome::Failed;
     };
     let token = sess["token"].as_str().unwrap_or("");
     if token.is_empty() {
         eprintln!("{} Not signed in. Run {} first.", red("✗", ec), bold("ofch login", ec));
-        return false;
+        return Outcome::Failed;
     }
     let signing_key = sess["signing_key"].as_str().unwrap_or("");
     let base = sess["api_url"].as_str().map(|s| s.trim_end_matches('/').to_string()).unwrap_or_else(api_base_url);
@@ -1031,7 +1060,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
 
     for turn in 1..=opts.max_turns {
         if cancel.load(Ordering::Relaxed) {
-            return false;
+            return Outcome::Cancelled;
         }
         state.total_turns += 1;
         let req_path = "/api/v1/agent/step";
@@ -1091,7 +1120,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 }
             };
             spin.stop(None);
-            let Some(res) = res else { return false };
+            let Some(res) = res else { return Outcome::Cancelled };
 
             match res {
                 Ok(r) if r.status().as_u16() == 429 && !opts.json_mode => {
@@ -1102,7 +1131,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(15);
                     if !wait_rate_limit_countdown(retry_s, theme) {
-                        return false;
+                        return Outcome::Failed;
                     }
                     continue;
                 }
@@ -1113,7 +1142,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                     } else {
                         eprintln!("{} Request failed ({base}{req_path}): {err}", red("✗", ec));
                     }
-                    return false;
+                    return Outcome::Failed;
                 }
             }
         };
@@ -1132,14 +1161,14 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                     eprintln!("  {} Run {} (or {}) to add a local key / GCP project, or manage Org Vault at {}", dim("Tip:", ec), bold("/keys", ec), bold("ofch keys", ec), hyperlink(&admin, &admin, theme, ec));
                 }
             }
-            return false;
+            return Outcome::Failed;
         }
 
         let step: Value = match resp.json() {
             Ok(v) => v,
             Err(err) => {
                 eprintln!("{} Invalid JSON from server: {err}", red("✗", ec));
-                return false;
+                return Outcome::Failed;
             }
         };
         if step["turn_state"].is_object() {
@@ -1214,29 +1243,29 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
             json!({ "role": "model", "parts": [{ "text": step["text"].as_str().unwrap_or("") }] })
         };
         let calls = calls_to_answer(&model_content, step["tool_calls"].as_array().map_or(&[], Vec::as_slice));
-        state.contents.push(model_content);
+        let txt = step["text"].as_str().unwrap_or("");
+        let empty = calls.is_empty() && txt.trim().is_empty();
+        if !empty {
+            state.contents.push(model_content);
+        }
 
         if calls.is_empty() {
-            persist_cli_session(&state.id, &state.title, &opts.workspace, &opts.model, &opts.effort, state.spent_usd, state.total_turns, &state.base_thinking, &state.turn_state, &state.contents);
+            save_state(state, opts);
             if opts.json_mode {
-                if let Some(txt) = step["text"].as_str() {
-                    if !txt.is_empty() {
-                        emit_json(json!({ "type": "message", "text": txt }));
-                    }
-                }
-                emit_json(json!({ "type": "done", "session_id": state.id, "spent_usd": state.spent_usd, "turns": turn }));
+                emit_json(if empty { json!({ "type": "error", "message": EMPTY_ANSWER }) } else { json!({ "type": "message", "text": txt }) });
+                emit_done(if empty { "empty_answer" } else { "finished" }, state, turn);
             } else {
-                if let Some(txt) = step["text"].as_str() {
-                    if !txt.trim().is_empty() {
-                        println!("\n{}\n", render_markdown(txt, theme, sc));
-                    }
+                if empty {
+                    eprintln!("{} {EMPTY_ANSWER}", red("✗", ec));
+                } else {
+                    println!("\n{}\n", render_markdown(txt, theme, sc));
                 }
                 eprintln!("{pretty_hud}");
             }
             if opts.notify && elapsed >= 15 && !opts.json_mode {
                 notify_completion();
             }
-            return true;
+            return if empty { Outcome::Failed } else { Outcome::Finished };
         }
 
         let mut fn_responses = Vec::new();
@@ -1386,26 +1415,26 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
             eprintln!("{pretty_hud}");
         }
         state.contents.push(json!({ "role": "user", "parts": fn_responses }));
-        persist_cli_session(&state.id, &state.title, &opts.workspace, &opts.model, &opts.effort, state.spent_usd, state.total_turns, &state.base_thinking, &state.turn_state, &state.contents);
+        save_state(state, opts);
 
         if let Some(cap) = opts.max_cost {
             if state.spent_usd >= cap {
                 if opts.json_mode {
-                    emit_json(json!({ "type": "done", "reason": "cost_cap", "spent_usd": state.spent_usd, "turns": turn }));
+                    emit_done("cost_cap", state, turn);
                 } else {
                     eprintln!("  {} Stopped at cost cap (${:.4} >= ${:.2})", amber("!", ec), state.spent_usd, cap);
                 }
-                return true;
+                return Outcome::Limit;
             }
         }
     }
-    persist_cli_session(&state.id, &state.title, &opts.workspace, &opts.model, &opts.effort, state.spent_usd, state.total_turns, &state.base_thinking, &state.turn_state, &state.contents);
+    save_state(state, opts);
     if opts.json_mode {
-        emit_json(json!({ "type": "done", "reason": "max_turns", "spent_usd": state.spent_usd, "turns": opts.max_turns }));
+        emit_done("max_turns", state, opts.max_turns);
     } else {
         eprintln!("  {} Reached max turns ({})", amber("!", ec), opts.max_turns);
     }
-    true
+    Outcome::Limit
 }
 
 fn sandbox_note(opts: &RunOpts) -> String {
@@ -1906,50 +1935,50 @@ fn saved_theme() -> Theme {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     update::start(&args);
-    let ok = run_cli(args);
+    let code = run_cli(args);
     update::show(&saved_theme(), false);
-    if !ok {
-        process::exit(1);
+    if code != 0 {
+        process::exit(code);
     }
 }
 
-/// Returns false when the task failed.
-fn run_cli(args: Vec<String>) -> bool {
+/// Returns the exit code.
+fn run_cli(args: Vec<String>) -> i32 {
     let saved_cfg = load_config();
     let mut theme = saved_theme();
 
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_help(&theme);
-        return true;
+        return 0;
     }
     if args.iter().any(|a| a == "-v" || a == "--version") {
         println!("ofch {VERSION}");
-        return true;
+        return 0;
     }
     if let Some(first) = args.first().map(|s| s.as_str()) {
         match first {
             "login" => {
                 cmd_login(args.iter().any(|a| a == "--no-browser"), &theme);
-                return true;
+                return 0;
             }
             "logout" => {
                 let c = stdout_color();
                 if clear_session() { println!("{} Logged out.", accent("✓", &theme, c)); }
                 else { println!("{}", dim("No active session.", c)); }
-                return true;
+                return 0;
             }
-            "status" => { print_status(&theme); return true; }
-            "doctor" => { cmd_doctor(&theme); return true; }
-            "keys" => { cmd_keys(&theme); return true; }
-            "account" => { print_account(&theme); return true; }
+            "status" => { print_status(&theme); return 0; }
+            "doctor" => { cmd_doctor(&theme); return 0; }
+            "keys" => { cmd_keys(&theme); return 0; }
+            "account" => { print_account(&theme); return 0; }
             "check" => {
                 let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 tier3::print_diagnostics(&cwd, &theme);
-                return true;
+                return 0;
             }
             "mcp" => {
                 tier3::cmd_mcp(&args[1..], &theme);
-                return true;
+                return 0;
             }
             "acp" => {
                 let mut acp_opts = RunOpts {
@@ -1979,7 +2008,7 @@ fn run_cli(args: Vec<String>) -> bool {
                     acp_opts.workspace = cwd.to_path_buf();
                     acp_opts.cancel = cancel;
                     let before = state.spent_usd;
-                    if run_turn_loop(prompt, &mut acp_opts, state, &theme) {
+                    if matches!(run_turn_loop(prompt, &mut acp_opts, state, &theme), Outcome::Finished | Outcome::Limit) {
                         let reply = state
                             .contents
                             .iter()
@@ -1994,7 +2023,7 @@ fn run_cli(args: Vec<String>) -> bool {
                         Err("OFCH step failed (details on stderr)".to_string())
                     }
                 });
-                return true;
+                return 0;
             }
             _ => {}
         }
@@ -2094,11 +2123,11 @@ fn run_cli(args: Vec<String>) -> bool {
         } else {
             print_help(&theme);
         }
-        return true;
+        return 0;
     }
 
     let mut state = resumed.as_ref().map(SessionState::from_record).unwrap_or_else(SessionState::fresh);
-    run_turn_loop(&prompt, &mut opts, &mut state, &theme)
+    run_turn_loop(&prompt, &mut opts, &mut state, &theme).exit_code()
 }
 
 #[cfg(test)]

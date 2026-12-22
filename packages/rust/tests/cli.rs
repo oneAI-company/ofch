@@ -118,12 +118,20 @@ fn step(calls: &[Value], allowed: &[Value]) -> Value {
     json!({ "text": "", "tool_calls": allowed, "raw_model_content": { "role": "model", "parts": parts }, "cost_usd": 0.01, "input_tokens": 10 })
 }
 
+fn calls(calls: &[Value]) -> Value {
+    step(calls, calls)
+}
+
 fn answer(text: &str) -> Value {
     json!({ "text": text, "tool_calls": [], "raw_model_content": { "role": "model", "parts": [{ "text": text }] }, "cost_usd": 0.01, "input_tokens": 10 })
 }
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).to_string()
+}
+
+fn last_event(out: &Output) -> Value {
+    serde_json::from_str(text(&out.stdout).lines().last().unwrap()).unwrap()
 }
 
 /// `(name, exit code, output)` of every answer in the last entry of a request.
@@ -181,4 +189,25 @@ fn a_saved_session_with_missing_answers_works_again() {
     let names = |i: usize| sent[i]["parts"].as_array().unwrap().iter().map(|p| p["functionResponse"]["name"].as_str().unwrap_or("text").to_string()).collect::<Vec<_>>();
     assert_eq!((names(2), names(4), names(5)), (vec!["bash".into(), "update_steps".into()], vec!["bash".to_string()], vec!["text".to_string()]));
     assert_eq!(sent[2]["parts"][1]["functionResponse"]["response"]["output"], "kept");
+}
+
+#[test]
+fn the_exit_code_says_how_a_run_ended() {
+    let endless = || calls(&[bash("true")]);
+    for (steps, args, code, reason) in [
+        (vec![answer("Done.")], vec![], 0, "finished"),
+        (vec![answer("")], vec![], 1, "empty_answer"),
+        (vec![endless()], vec!["--max-cost", "0.02"], 3, "cost_cap"),
+        (vec![endless()], vec!["--max-turns", "2"], 3, "max_turns"),
+    ] {
+        let s = Setup::new(steps);
+        let args: Vec<&str> = ["exec"].into_iter().chain(args).chain(["go"]).collect();
+        let out = s.run(&args);
+        assert_eq!(out.status.code(), Some(code), "{reason}: {}", text(&out.stderr));
+        assert!(reason != "empty_answer" || text(&out.stderr).contains("The model sent an empty answer."));
+
+        let out = s.run(&["exec", "--json"].into_iter().chain(args[1..].iter().copied()).collect::<Vec<_>>());
+        assert_eq!((out.status.code(), last_event(&out)["reason"].as_str()), (Some(code), Some(reason)));
+        assert_eq!(last_event(&out)["type"], "done");
+    }
 }
