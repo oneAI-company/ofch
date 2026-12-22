@@ -2,6 +2,13 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.3.0
+
+- Twelve themes, plus a studio to build your own
+- Pick your fonts and a compact or roomy layout
+- The desktop app now updates itself
+- The CLI tells you when a new version is out
+
 ## 0.2.2
 
 - Package pages link to oneai.company/harness

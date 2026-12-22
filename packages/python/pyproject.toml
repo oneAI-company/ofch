@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ofch"
-version = "0.2.2"
+version = "0.3.0"
 description = "OFCH: One Fucking Cheap Harness - thin CLI for One AI Company's lean server-side agent harness"
 readme = "README.md"
 license = "MIT"
