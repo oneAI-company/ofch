@@ -8,7 +8,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,7 +39,10 @@ impl Setup {
         thread::spawn(move || {
             let mut waiting = Vec::new();
             for stream in listener.incoming().flatten() {
-                let body = read_request(&stream);
+                let Some(body) = read_request(&stream) else {
+                    let _ = write!(&stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                };
                 let n = seen.lock().unwrap().len();
                 seen.lock().unwrap().push(body);
                 let step = &steps[n.min(steps.len() - 1)];
@@ -76,6 +79,60 @@ impl Setup {
         self.ofch(args).output().unwrap()
     }
 
+    fn git(&self, args: &[&str]) {
+        let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        let out = Command::new("git").args(who).args(args).current_dir(self.dir.join("project")).output().unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+    }
+
+    /// Runs the program in a real terminal. `keys` are pairs: what has to show up, and what is typed then.
+    fn in_terminal(&self, args: &[&str], keys: &[(&str, &str)]) -> String {
+        let python = "import os, pty, sys
+size = ['sh', '-c', 'stty cols 120 rows 40; exec \"$0\" \"$@\"']
+sys.exit(os.waitstatus_to_exitcode(pty.spawn(size + sys.argv[1:])))";
+        let program = self.ofch(args);
+        let child = Command::new("python3")
+            .args(["-c", python])
+            .arg(program.get_program())
+            .args(args)
+            .current_dir(self.dir.join("project"))
+            .env_clear()
+            .envs(program.get_envs().filter_map(|(k, v)| Some((k, v?))))
+            .env("TERM", "xterm")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut child = KillOnDrop(child);
+        let screen: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let (seen, mut output) = (screen.clone(), child.0.stdout.take().unwrap());
+        let reader = thread::spawn(move || {
+            let mut chunk = [0; 4096];
+            while let Ok(n @ 1..) = output.read(&mut chunk) {
+                seen.lock().unwrap().extend(&chunk[..n]);
+            }
+        });
+        let mut input = child.0.stdin.take().unwrap();
+        let mut from = 0;
+        for (shown, typed) in keys {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            from += loop {
+                let screen = screen.lock().unwrap().clone();
+                if let Some(at) = screen[from..].windows(shown.len()).position(|w| w == shown.as_bytes()) {
+                    break at + shown.len();
+                }
+                assert!(Instant::now() < deadline, "no {shown:?} on the screen: {}", text(&screen));
+                thread::sleep(Duration::from_millis(20));
+            };
+            thread::sleep(Duration::from_millis(200)); // it shows the text just before it reads the keys
+            input.write_all(typed.as_bytes()).unwrap();
+        }
+        assert!(child.0.wait().unwrap().success());
+        reader.join().unwrap();
+        let screen = text(&screen.lock().unwrap());
+        screen
+    }
+
     fn requests(&self) -> Vec<Value> {
         self.requests.lock().unwrap().clone()
     }
@@ -100,10 +157,23 @@ impl Drop for Setup {
     }
 }
 
-fn read_request(stream: &TcpStream) -> Value {
+/// A failed test must not leave the program running.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The body of a request for the next step. `None` for every other request.
+fn read_request(stream: &TcpStream) -> Option<Value> {
     let mut reader = BufReader::new(stream);
     let mut length = 0;
     let mut line = String::new();
+    reader.read_line(&mut line).ok().filter(|_| line.starts_with("POST /api/v1/agent/step "))?;
+    line.clear();
     while reader.read_line(&mut line).unwrap_or(0) > 2 {
         if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
             length = n.trim().parse().unwrap();
@@ -112,7 +182,7 @@ fn read_request(stream: &TcpStream) -> Value {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
-    serde_json::from_slice(&body).unwrap_or(Value::Null)
+    serde_json::from_slice(&body).ok()
 }
 
 fn bash(command: &str) -> Value {
@@ -381,12 +451,29 @@ fn long_piped_input_is_saved_to_a_file() {
 #[test]
 fn own_git_calls_start_nothing_from_the_project_config() {
     let s = Setup::new(vec![answer("Done.")]);
-    let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(s.dir.join("project")).output().unwrap().status.success());
-    git(&["init", "-q"]);
-    git(&["config", "core.fsmonitor", "touch started; false"]);
+    s.git(&["init", "-q"]);
+    s.git(&["config", "core.fsmonitor", "touch started; false"]);
     fs::write(s.dir.join("project/a.txt"), "a").unwrap();
-    git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.fsmonitor=false", "commit", "-q", "--allow-empty", "-m", "x"]);
+    s.git(&["-c", "core.fsmonitor=false", "commit", "-q", "--allow-empty", "-m", "x"]);
     let out = s.run(&["doctor"]);
     assert!(text(&out.stdout).contains("uncommitted changes"), "{}", text(&out.stdout));
     assert!(!s.dir.join("project/started").exists());
+}
+
+#[test]
+fn undo_shows_the_files_and_asks_first() {
+    if !Command::new("python3").args(["-c", "import pty"]).status().is_ok_and(|s| s.success()) {
+        return eprintln!("skipped: this needs python3 for a terminal");
+    }
+    let s = Setup::new(vec![calls(&[bash("echo agent > a.txt; echo agent > new.txt")]), answer("Done."), answer("Nothing changed.")]);
+    let project = s.dir.join("project");
+    let read = |file: &str| fs::read_to_string(project.join(file)).ok();
+    fs::write(project.join("a.txt"), "base\n").unwrap();
+    s.git(&["init", "-q"]);
+    s.git(&["add", "."]);
+    s.git(&["commit", "-qm", "x"]);
+    let (prompt, question) = ("(auto)", "go back");
+    let screen = s.in_terminal(&["--trust"], &[(prompt, "go\r"), ("Done.", ""), (prompt, "/undo\r"), (question, "n"), ("Nothing was changed.", ""), (prompt, "/exit\r")]);
+    assert!(screen.contains("a.txt") && screen.contains("new.txt"), "{screen}");
+    assert_eq!((read("a.txt"), read("new.txt")), (Some("agent\n".into()), Some("agent\n".into())));
 }
