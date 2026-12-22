@@ -15,7 +15,7 @@ if [ -z "$SIGNING_IDENTITY" ]; then
 fi
 
 # CI passes unset secrets as empty strings, which Tauri would treat as real credentials
-for v in APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+for v in APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID TAURI_SIGNING_PRIVATE_KEY; do
   [ -n "${!v:-}" ] || unset "$v"
 done
 
@@ -97,6 +97,27 @@ else
 fi
 
 echo "Release artifact ready: $APP_PATH"
+
+# In-app update package. Built last, so it contains the final signed and stapled app.
+UPDATE_DIR="$BUNDLE_DIR/updater"
+rm -rf "$UPDATE_DIR"
+if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+  mkdir -p "$UPDATE_DIR"
+  VERSION="$(node -p 'require("./src-tauri/tauri.conf.json").version')"
+  ARCH="$(lipo -archs "$BIN_PATH" | sed 's/arm64/aarch64/')"
+  PACKAGE="ofch-desktop-$ARCH.app.tar.gz"
+  COPYFILE_DISABLE=1 tar -czf "$UPDATE_DIR/$PACKAGE" -C "$BUNDLE_DIR/macos" "$PRODUCT_NAME.app"
+  TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" pnpm tauri signer sign "$UPDATE_DIR/$PACKAGE" >/dev/null
+  VERSION="$VERSION" ARCH="$ARCH" PACKAGE="$PACKAGE" SIGNATURE="$(cat "$UPDATE_DIR/$PACKAGE.sig")" node -e '
+    const { VERSION, ARCH, PACKAGE, SIGNATURE, UPDATE_NOTES = "" } = process.env;
+    const url = `https://github.com/oneAI-company/ofch/releases/download/v${VERSION}/${PACKAGE}`;
+    const feed = { version: VERSION, notes: UPDATE_NOTES, pub_date: new Date().toISOString(), platforms: { [`darwin-${ARCH}`]: { signature: SIGNATURE, url } } };
+    process.stdout.write(JSON.stringify(feed, null, 2) + "\n");
+  ' > "$UPDATE_DIR/desktop.json"
+  echo "Update package ready: $UPDATE_DIR (upload $PACKAGE and desktop.json to release v$VERSION)"
+else
+  echo "Warning: TAURI_SIGNING_PRIVATE_KEY is not set. Installed apps can't be updated to this build."
+fi
 
 # Zip with ditto: plain artifact uploads drop symlinks and executable bits
 ditto -c -k --keepParent "$APP_PATH" "$BUNDLE_DIR/macos/$PRODUCT_NAME.zip"

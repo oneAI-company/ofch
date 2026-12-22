@@ -43,5 +43,11 @@
       "entitlements": "entitlements.plist",
       "minimumSystemVersion": "13.0"
     }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://oneai.company/updates/ofch-desktop.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZBRDc0MkM3RDM2RTg3RDMKUldUVGgyN1R4MExYYWhhUnlBeC9FT2JBOW5IZGhpSHVTRTdvK0tZSHVKekQ5eDh3Z1BuZkltOWcK"
+    }
   }
 }

@@ -60,6 +60,7 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           ONEAI_CLIENT_INTEGRITY_KEY: ${{ secrets.ONEAI_CLIENT_INTEGRITY_KEY }}
           ONEAI_IP_AUDIT_PATTERNS: ${{ secrets.ONEAI_IP_AUDIT_PATTERNS }}
         run: |
@@ -73,4 +74,5 @@ jobs:
           path: |
             target/release/bundle/dmg/*.dmg
             target/release/bundle/macos/*.zip
+            target/release/bundle/updater/*
           if-no-files-found: error

@@ -124,4 +124,6 @@ jobs:
             || gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
             || gh release view "$GITHUB_REF_NAME" >/dev/null
           cp target/${{ matrix.target }}/release/ofch "${{ matrix.asset }}"
-          gh release upload "${GITHUB_REF_NAME}" "${{ matrix.asset }}" --clobber
+          # scripts/install.sh downloads this name, and the update notice sends people there
+          tar -czf "ofch-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" ofch
+          gh release upload "${GITHUB_REF_NAME}" "${{ matrix.asset }}" "ofch-${{ matrix.target }}.tar.gz" --clobber
