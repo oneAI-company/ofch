@@ -829,6 +829,8 @@ struct Checkpoint {
 enum Outcome {
     Finished,
     Failed,
+    /// The model could not finish its answer. The user sees what there is.
+    Incomplete,
     /// Stopped early by `--max-cost` or `--max-turns`
     Limit,
     Cancelled,
@@ -838,7 +840,7 @@ impl Outcome {
     fn exit_code(self) -> i32 {
         match self {
             Outcome::Finished => 0,
-            Outcome::Failed => 1,
+            Outcome::Failed | Outcome::Incomplete => 1,
             Outcome::Limit => 3,
             Outcome::Cancelled => 130,
         }
@@ -1311,18 +1313,26 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         } else {
             json!({ "role": "model", "parts": [{ "text": step["text"].as_str().unwrap_or("") }] })
         };
-        let calls = calls_to_answer(&model_content, step["tool_calls"].as_array().map_or(&[], Vec::as_slice));
+        // Set when the model could not finish its answer. The text says why.
+        let stop_reason = step["stop_reason"].as_str().filter(|r| !r.is_empty());
+        let calls = match stop_reason {
+            Some(_) => Vec::new(),
+            None => calls_to_answer(&model_content, step["tool_calls"].as_array().map_or(&[], Vec::as_slice)),
+        };
         let txt = step["text"].as_str().unwrap_or("");
         let empty = calls.is_empty() && txt.trim().is_empty();
         if !empty {
             state.contents.push(model_content);
+        }
+        if stop_reason.is_some() {
+            add_missing_answers(&mut state.contents);
         }
 
         if calls.is_empty() {
             save_state(state, opts);
             if opts.json_mode {
                 emit_json(if empty { json!({ "type": "error", "message": EMPTY_ANSWER }) } else { json!({ "type": "message", "text": txt }) });
-                emit_json(done_event(if empty { "empty_answer" } else { "finished" }, state, turn));
+                emit_json(done_event(stop_reason.unwrap_or(if empty { "empty_answer" } else { "finished" }), state, turn));
             } else {
                 if empty {
                     eprintln!("{} {EMPTY_ANSWER}", red("✗", ec));
@@ -1334,7 +1344,11 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
             if opts.notify && elapsed >= 15 && !opts.json_mode {
                 notify_completion();
             }
-            return if empty { Outcome::Failed } else { Outcome::Finished };
+            return match stop_reason {
+                _ if empty => Outcome::Failed,
+                Some(_) => Outcome::Incomplete,
+                None => Outcome::Finished,
+            };
         }
 
         let mut fn_responses = Vec::new();
@@ -2150,7 +2164,7 @@ fn run_cli(args: Vec<String>) -> i32 {
                     acp_opts.workspace = cwd.to_path_buf();
                     acp_opts.cancel = cancel;
                     let before = state.spent_usd;
-                    if matches!(run_turn_loop(prompt, &mut acp_opts, state, &theme), Outcome::Finished | Outcome::Limit) {
+                    if matches!(run_turn_loop(prompt, &mut acp_opts, state, &theme), Outcome::Finished | Outcome::Incomplete | Outcome::Limit) {
                         let reply = state
                             .contents
                             .iter()

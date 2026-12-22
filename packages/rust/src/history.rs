@@ -7,9 +7,12 @@ pub fn answer(name: &str, exit_code: i32, output: &str) -> Value {
     json!({ "functionResponse": { "name": name, "response": { "exit_code": exit_code, "output": output } } })
 }
 
-/// What the model reads about a call that was not allowed to run.
+/// What the model reads about a call that did not run. The notice says why. Without one it was not a policy.
 pub fn blocked_output(notice: &str) -> String {
-    format!("[Not run: blocked by a safety policy. {}", notice.trim()).trim_end().to_string() + "]"
+    match notice.trim() {
+        "" => "[Not run]".to_string(),
+        notice => format!("[Not run: blocked by a safety policy. {notice}]"),
+    }
 }
 
 pub fn call_name(call: &Value) -> &str {
@@ -104,7 +107,7 @@ mod tests {
         let user = |parts: &[Value]| json!({ "role": "user", "parts": parts });
         let (bash, view) = (call("bash", json!({})), call("view_image", json!({})));
         let ok = |name| answer(name, 0, "ok");
-        let blocked = |name| answer(name, 126, "[Not run: blocked by a safety policy.]");
+        let blocked = |name| answer(name, 126, "[Not run]");
 
         let good = vec![text("1"), model(&[bash.clone(), view.clone()]), user(&[ok("bash"), ok("view_image")]), text("2")];
         let mut contents = good.clone();

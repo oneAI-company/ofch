@@ -220,6 +220,43 @@ fn the_exit_code_says_how_a_run_ended() {
 }
 
 #[test]
+fn an_incomplete_answer_is_shown_but_not_finished() {
+    let cut = |reason: &str| {
+        let mut step = answer("It got too long. Say continue.");
+        step["stop_reason"] = json!(reason);
+        step
+    };
+    let mut with_call = cut("a_new_reason");
+    with_call["raw_model_content"] = step(&[bash("echo x > made")], &[])["raw_model_content"].clone();
+    let s = Setup::new(vec![cut("output_limit"), answer("The rest."), with_call]);
+    let out = s.run(&["exec", "--json", "go"]);
+    let events: Vec<Value> = text(&out.stdout).lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let [.., message, done] = &events[..] else { panic!("{events:?}") };
+    assert_eq!((message["type"].as_str(), message["text"].as_str()), (Some("message"), Some("It got too long. Say continue.")));
+    assert_eq!((done["type"].as_str(), done["reason"].as_str(), out.status.code()), (Some("done"), Some("output_limit"), Some(1)));
+
+    // The answer is part of the session, so it can go on
+    assert_eq!(s.run(&["exec", "-c", "continue"]).status.code(), Some(0));
+    let sent = s.requests()[1]["contents"].clone();
+    assert_eq!((sent.as_array().unwrap().len(), sent[1]["role"].as_str()), (3, Some("model")));
+
+    // A call in such an answer does not run, but it gets an answer too
+    let out = s.run(&["exec", "go"]);
+    assert_eq!((out.status.code(), s.requests().len()), (Some(1), 3));
+    assert!(text(&out.stdout).contains("It got too long.") && !s.dir.join("project/made").exists());
+    let saved = s.saved_sessions().into_iter().find(|r| r["contents"].as_array().unwrap().len() == 3);
+    assert_eq!(answers(&saved.unwrap())[0].1, 126);
+}
+
+#[test]
+fn a_call_left_out_without_a_notice_names_no_policy() {
+    let s = Setup::new(vec![step(&[bash("true"), bash("cut off")], &[bash("true")]), answer("Done.")]);
+    assert!(s.run(&["exec", "go"]).status.success());
+    let got = answers(&s.requests()[1]);
+    assert_eq!((got[1].1, got[1].2.as_str()), (126, "[Not run]"));
+}
+
+#[test]
 fn continue_stays_in_this_folder() {
     let s = Setup::new(vec![answer("Fine.")]);
     let history = |t: &str| json!([{ "role": "user", "parts": [{ "text": t }] }, { "role": "model", "parts": [{ "text": "ok" }] }]);
