@@ -18,7 +18,27 @@ on:
           - binaries
 
 jobs:
+  # A tag publishes nothing unless every version number matches it and CHANGELOG.md has its notes
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check version numbers and release notes, then draft the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node scripts/release.mjs check "$VERSION"
+          node scripts/release.mjs notes "$VERSION" > "$RUNNER_TEMP/notes.md"
+          # Stays a draft until every download is there, so "latest" links never point to missing files
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
+
   publish-npm:
+    needs: check
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'npm' }}
     runs-on: ubuntu-latest
     permissions:
@@ -42,6 +62,7 @@ jobs:
         run: npm publish --provenance --access public
 
   publish-pypi:
+    needs: check
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'pypi' }}
     runs-on: ubuntu-latest
     permissions:
@@ -62,6 +83,7 @@ jobs:
           packages-dir: packages/python/dist/
 
   publish-crates:
+    needs: check
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'crates' }}
     runs-on: ubuntu-latest
     steps:
@@ -91,6 +113,7 @@ jobs:
         run: cargo publish -p ofch
 
   release-binaries:
+    needs: check
     if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (inputs.target == 'all' || inputs.target == 'binaries')) }}
     strategy:
       matrix:
@@ -119,11 +142,41 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # The matrix jobs race to create the release; losing that race is fine if it now exists
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            || gh release view "$GITHUB_REF_NAME" >/dev/null
           cp target/${{ matrix.target }}/release/ofch "${{ matrix.asset }}"
           # scripts/install.sh downloads this name, and the update notice sends people there
           tar -czf "ofch-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" ofch
           gh release upload "${GITHUB_REF_NAME}" "${{ matrix.asset }}" "ofch-${{ matrix.target }}.tar.gz" --clobber
+
+  macos-app:
+    needs: check
+    if: ${{ github.event_name == 'push' }}
+    permissions:
+      contents: write
+      id-token: write
+    uses: ./.github/workflows/release-macos.yml
+    secrets:
+      ONEAI_CLIENT_INTEGRITY_KEY: ${{ secrets.ONEAI_CLIENT_INTEGRITY_KEY }}
+      ONEAI_IP_AUDIT_PATTERNS: ${{ secrets.ONEAI_IP_AUDIT_PATTERNS }}
+
+  publish-release:
+    needs: [release-binaries, macos-app]
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Add checksums and publish the release
+        run: |
+          mkdir files && cd files
+          gh release download "$GITHUB_REF_NAME"
+          rm -f SHA256SUMS.txt
+          for f in One-Fucking-Cheap-Harness-aarch64.dmg ofch-desktop-aarch64.app.tar.gz desktop.json \
+            ofch-aarch64-apple-darwin.tar.gz ofch-x86_64-apple-darwin.tar.gz ofch-x86_64-unknown-linux-gnu.tar.gz; do
+            [ -s "$f" ] || { echo "Missing download: $f" >&2; exit 1; }
+          done
+          sha256sum -- * > ../SHA256SUMS.txt
+          gh release upload "$GITHUB_REF_NAME" ../SHA256SUMS.txt --clobber
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

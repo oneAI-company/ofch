@@ -2,6 +2,8 @@
 # Production macOS release build, Hardened Runtime Developer ID signing,
 # IP-leak binary audit, and optional Apple Notarization for One AI Company Harness.
 set -euo pipefail
+# Never pipe into "grep -q" here: it stops reading at the first match, the command before it then fails, and
+# with pipefail a match looks like no match.
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -45,13 +47,16 @@ fi
 # Optional private CI string-audit list (newline-separated patterns passed via secret env var)
 if [ -n "${ONEAI_IP_AUDIT_PATTERNS:-}" ]; then
   LEAKS=0
+  BIN_STRINGS="$(mktemp)"
+  strings "$BIN_PATH" > "$BIN_STRINGS"
   while IFS= read -r needle; do
     [ -z "$needle" ] && continue
-    if strings "$BIN_PATH" | grep -Fq "$needle"; then
+    if grep -Fq -- "$needle" "$BIN_STRINGS"; then
       echo "FAIL: Forbidden string leaked into binary (audit pattern matched)" >&2
       LEAKS=1
     fi
   done <<< "$ONEAI_IP_AUDIT_PATTERNS"
+  rm -f "$BIN_STRINGS"
   if [ "$LEAKS" -ne 0 ]; then
     exit 1
   fi
@@ -61,7 +66,7 @@ else
 fi
 
 echo "==> 3/5 Verifying zero debug symbols & zero Python files in .app bundle..."
-if find "$APP_PATH" -name '*.py' | grep -q .; then
+if [ -n "$(find "$APP_PATH" -name '*.py')" ]; then
   echo "FAIL: Python source files found inside .app bundle!" >&2
   exit 1
 fi
@@ -72,7 +77,7 @@ if [ -n "$SIGNING_IDENTITY" ]; then
   # Tauri already signed (and maybe notarized) the app. Signing again would invalidate the
   # notarization ticket and differ from the copy inside the .dmg.
   codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-  if ! codesign -dvv "$APP_PATH" 2>&1 | grep -Eq 'flags=.*runtime'; then
+  if ! grep -Eq 'flags=.*runtime' <<< "$(codesign -dvv "$APP_PATH" 2>&1)"; then
     echo "FAIL: Hardened Runtime is not enabled on $APP_PATH" >&2
     exit 1
   fi
@@ -81,10 +86,16 @@ if [ -n "$SIGNING_IDENTITY" ]; then
 fi
 
 DMG_PATH="$(ls -t "$BUNDLE_DIR"/dmg/*.dmg 2>/dev/null | head -n 1 || true)"
-if [ -n "${APPLE_NOTARY_PROFILE:-}" ] && [ -n "$DMG_PATH" ]; then
-  echo "==> 5/5 Submitting $DMG_PATH to Apple Notary Service (profile: $APPLE_NOTARY_PROFILE)..."
+NOTARY_LOGIN=()
+if [ -n "${APPLE_NOTARY_KEY_PATH:-}" ]; then
+  NOTARY_LOGIN=(--key "$APPLE_NOTARY_KEY_PATH" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER")
+elif [ -n "${APPLE_NOTARY_PROFILE:-}" ]; then
+  NOTARY_LOGIN=(--keychain-profile "$APPLE_NOTARY_PROFILE")
+fi
+if [ ${#NOTARY_LOGIN[@]} -gt 0 ] && [ -n "$DMG_PATH" ]; then
+  echo "==> 5/5 Submitting $DMG_PATH to Apple Notary Service..."
   codesign --force --timestamp --sign "$SIGNING_IDENTITY" "$DMG_PATH"
-  xcrun notarytool submit "$DMG_PATH" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
+  xcrun notarytool submit "$DMG_PATH" "${NOTARY_LOGIN[@]}" --wait
   xcrun stapler staple "$APP_PATH"
   xcrun stapler staple "$DMG_PATH"
   spctl --assess --type exec -vv "$APP_PATH"
@@ -93,7 +104,7 @@ elif [ -n "$SIGNING_IDENTITY" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSW
   xcrun stapler validate "$APP_PATH"
   spctl --assess --type exec -vv "$APP_PATH"
 else
-  echo "==> 5/5 Skipping Apple Notarization (set APPLE_NOTARY_PROFILE, or APPLE_ID + APPLE_PASSWORD + APPLE_TEAM_ID)."
+  echo "==> 5/5 Skipping Apple Notarization (set APPLE_NOTARY_KEY_PATH, APPLE_NOTARY_PROFILE, or APPLE_ID + APPLE_PASSWORD + APPLE_TEAM_ID)."
 fi
 
 echo "Release artifact ready: $APP_PATH"
@@ -108,8 +119,9 @@ if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
   PACKAGE="ofch-desktop-$ARCH.app.tar.gz"
   COPYFILE_DISABLE=1 tar -czf "$UPDATE_DIR/$PACKAGE" -C "$BUNDLE_DIR/macos" "$PRODUCT_NAME.app"
   TAURI_SIGNING_PRIVATE_KEY_PASSWORD="${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" pnpm tauri signer sign "$UPDATE_DIR/$PACKAGE" >/dev/null
-  VERSION="$VERSION" ARCH="$ARCH" PACKAGE="$PACKAGE" SIGNATURE="$(cat "$UPDATE_DIR/$PACKAGE.sig")" node -e '
-    const { VERSION, ARCH, PACKAGE, SIGNATURE, UPDATE_NOTES = "" } = process.env;
+  UPDATE_NOTES="$(node ../../scripts/release.mjs notes "$VERSION")"
+  VERSION="$VERSION" ARCH="$ARCH" UPDATE_NOTES="$UPDATE_NOTES" PACKAGE="$PACKAGE" SIGNATURE="$(cat "$UPDATE_DIR/$PACKAGE.sig")" node -e '
+    const { VERSION, ARCH, PACKAGE, SIGNATURE, UPDATE_NOTES } = process.env;
     const url = `https://github.com/oneAI-company/ofch/releases/download/v${VERSION}/${PACKAGE}`;
     const feed = { version: VERSION, notes: UPDATE_NOTES, pub_date: new Date().toISOString(), platforms: { [`darwin-${ARCH}`]: { signature: SIGNATURE, url } } };
     process.stdout.write(JSON.stringify(feed, null, 2) + "\n");
