@@ -1,0 +1,14 @@
+# Changelog
+
+One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
+
+## 0.2.2
+
+- Package pages link to oneai.company/harness
+
+## 0.2.0
+
+- New macOS desktop app with voice and live artifacts
+- Native Rust CLI
+- Automatic code checks in 11 languages
+- Sign in with GitHub, Google or company SSO
