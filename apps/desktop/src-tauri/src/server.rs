@@ -1157,10 +1157,18 @@ async fn h_patch_thread(
         let cur_wm = t.get("workspace_mode").and_then(|v| v.as_str()).unwrap_or("local");
         if (wm == "local" || wm == "worktree") && wm != cur_wm {
             let repo_path = PathBuf::from(t.get("repo_path").and_then(|v| v.as_str()).unwrap_or(""));
+            let saved = t.get("saved_worktree_path").and_then(|v| v.as_str()).unwrap_or("");
             if wm == "local" {
+                // The work in the worktree is still there when the user switches back
+                t["saved_worktree_path"] = t["workspace_path"].clone();
+                t["saved_worktree_branch"] = t["branch"].clone();
                 t["workspace_path"] = Value::String(repo_path.to_string_lossy().to_string());
                 t["workspace_mode"] = Value::String("local".into());
                 t["branch"] = get_repo_info(&repo_path, &state.git_wrap())["branch"].clone();
+            } else if !saved.is_empty() && Path::new(saved).is_dir() {
+                t["workspace_path"] = t["saved_worktree_path"].clone();
+                t["workspace_mode"] = Value::String("worktree".into());
+                t["branch"] = t["saved_worktree_branch"].clone();
             } else if is_git_repo(&repo_path) {
                 let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("task");
                 if !has_commits(&repo_path) {
@@ -5124,6 +5132,42 @@ mod tests {
         patch.insert("trust_mode".into(), json!(true));
         let _ = h_patch_settings(State(state.clone()), Json(patch)).await;
         assert!(read_pending_host_approval(&sess).is_some());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_switching_to_local_and_back_keeps_the_worktree() {
+        let tmp = std::env::temp_dir().join(format!("oneai-switch-{}", random_hex(4)));
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        for args in [&["init", "-q", "-b", "main"][..], &["commit", "-q", "--allow-empty", "-m", "x"]] {
+            let user = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            assert!(std::process::Command::new("git").args(user).args(args).current_dir(&repo).status().unwrap().success());
+        }
+        let state = AppState::new(Some(tmp.join("desk")), random_hex(32), "http://127.0.0.1:0".into());
+        let proj = state.store.add_project(&repo.to_string_lossy(), None).unwrap();
+        let req = json!({ "project_id": proj["id"], "workspace_mode": "worktree" });
+        h_create_thread(State(state.clone()), Json(serde_json::from_value(req).unwrap())).await;
+        let first = state.store.list_threads()[0].clone();
+        let id = first["id"].as_str().unwrap();
+        let switch = |mode: &str| {
+            let req = serde_json::from_value(json!({ "workspace_mode": mode })).unwrap();
+            h_patch_thread(State(state.clone()), AxPath(id.to_string()), Json(req))
+        };
+        let place = |t: &Value| [t["workspace_mode"].clone(), t["workspace_path"].clone(), t["branch"].clone()];
+
+        switch("local").await;
+        assert_eq!(state.store.get_thread(id).unwrap()["branch"], "main");
+        switch("worktree").await;
+        assert_eq!(place(&state.store.get_thread(id).unwrap()), place(&first));
+
+        // Without the folder there is nothing to go back to
+        switch("local").await;
+        fs::remove_dir_all(first["workspace_path"].as_str().unwrap()).unwrap();
+        switch("worktree").await;
+        let last = state.store.get_thread(id).unwrap();
+        assert!(last["workspace_mode"] == "worktree" && last["workspace_path"] != first["workspace_path"]);
+        assert!(Path::new(last["workspace_path"].as_str().unwrap()).is_dir());
         let _ = fs::remove_dir_all(&tmp);
     }
 
