@@ -1,11 +1,12 @@
 //! Per-thread Artifacts store with automatic SHA-256 immutable versioning (`v1`, `v2`, ...).
 
-use crate::store::{atomic_write_json, safe_read_json, utc_now_iso};
+use crate::store::{atomic_write_json, open_inside, utc_now_iso};
 use base64::Engine;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_ARTIFACT_READ_BYTES: usize = 4 * 1024 * 1024;
@@ -79,13 +80,18 @@ fn resolve_artifact_path(art_dir: &Path, name: &str) -> Result<PathBuf, String> 
     if rel.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir)) {
         return Err("Invalid artifact name".into());
     }
-    let root = fs::canonicalize(art_dir).unwrap_or_else(|_| art_dir.to_path_buf());
-    let candidate = root.join(rel);
+    let candidate = art_dir.join(rel);
     let resolved = fs::canonicalize(&candidate).unwrap_or(candidate);
-    if !resolved.starts_with(&root) {
+    if !resolved.starts_with(art_dir) {
         return Err("Artifact path escapes artifacts directory".into());
     }
     Ok(resolved)
+}
+
+fn read_inside(root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    open_inside(root, path, fs::OpenOptions::new().read(true))?.read_to_end(&mut data)?;
+    Ok(data)
 }
 
 fn walk_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
@@ -97,6 +103,10 @@ fn walk_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
             if name.starts_with('.') {
                 continue;
             }
+        }
+        // A link may point to another artifact, but not out of the folder
+        if !fs::canonicalize(&p).is_ok_and(|real| real.starts_with(root)) {
+            continue;
         }
         if p.is_dir() {
             walk_files(root, &p, out);
@@ -110,10 +120,8 @@ pub fn sync_artifacts(session_dir: &Path) -> (Vec<Value>, Vec<Value>) {
     let art_dir = artifacts_dir_for(session_dir);
     let ver_root = versions_dir(session_dir);
     let mpath = meta_path(session_dir);
-    let mut meta_map = match safe_read_json(&mpath, Value::Object(Map::new())) {
-        Value::Object(m) => m,
-        _ => Map::new(),
-    };
+    let saved = read_inside(mpath.parent().unwrap_or(session_dir), &mpath).unwrap_or_default();
+    let mut meta_map: Map<String, Value> = serde_json::from_slice(&saved).unwrap_or_default();
 
     let now = utc_now_iso();
     let mut seen = HashSet::new();
@@ -128,7 +136,7 @@ pub fn sync_artifacts(session_dir: &Path) -> (Vec<Value>, Vec<Value>) {
         let rel = rel_path.to_string_lossy().replace('\\', "/");
         seen.insert(rel.clone());
 
-        let Ok(raw_bytes) = fs::read(&file_path) else { continue };
+        let Ok(raw_bytes) = read_inside(&art_dir, &file_path) else { continue };
         let size = raw_bytes.len() as u64;
         let digest = hex::encode(Sha256::digest(&raw_bytes));
 
@@ -151,7 +159,9 @@ pub fn sync_artifacts(session_dir: &Path) -> (Vec<Value>, Vec<Value>) {
             let snap_dir = ver_root.join(safe_key(&rel));
             let _ = fs::create_dir_all(&snap_dir);
             if raw_bytes.len() <= MAX_ARTIFACT_READ_BYTES {
-                let _ = fs::write(snap_dir.join(format!("v{next_v}")), &raw_bytes);
+                let snap = snap_dir.join(format!("v{next_v}"));
+                let _ = open_inside(&ver_root, &snap, fs::OpenOptions::new().write(true).create(true).truncate(true))
+                    .and_then(|mut f| f.write_all(&raw_bytes));
             }
             let mut versions = rec
                 .get("versions")
@@ -229,14 +239,10 @@ pub fn read_artifact(session_dir: &Path, name: &str, version: Option<u64>) -> Re
 
     let cur_v = meta.get("current_version").and_then(|v| v.as_u64()).unwrap_or(1);
     let use_v = version.unwrap_or(cur_v);
-    let mut source_path = target;
-    if use_v != cur_v {
-        let snap = versions_dir(session_dir).join(safe_key(&rel)).join(format!("v{use_v}"));
-        if snap.is_file() {
-            source_path = snap;
-        }
-    }
-    let mut raw = fs::read(&source_path).map_err(|e| e.to_string())?;
+    let ver_root = versions_dir(session_dir);
+    let snap = ver_root.join(safe_key(&rel)).join(format!("v{use_v}"));
+    let source = if use_v != cur_v && snap.is_file() { read_inside(&ver_root, &snap) } else { read_inside(&art_dir, &target) };
+    let mut raw = source.map_err(|e| e.to_string())?;
     raw.truncate(MAX_ARTIFACT_READ_BYTES);
     let kind = meta.get("kind").and_then(|v| v.as_str()).unwrap_or(infer_kind(&rel)).to_string();
     if kind == "image" {
@@ -267,4 +273,60 @@ pub fn delete_artifact(session_dir: &Path, name: &str) -> Result<(), String> {
     }
     sync_artifacts(session_dir);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::random_hex;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn test_links_are_followed_only_inside_the_artifacts_folder() {
+        let tmp = std::env::temp_dir().join(format!("oneai-art-{}", random_hex(4)));
+        let (sess, private) = (tmp.join("sess"), tmp.join("private"));
+        fs::create_dir_all(&sess).unwrap();
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join("note.json"), r#"{"plan":{"text":"PRIVATE"}}"#).unwrap();
+        let note = private.join("note.json");
+        let untouched = || fs::read_to_string(&note).unwrap() == r#"{"plan":{"text":"PRIVATE"}}"#;
+        let names = || -> Vec<String> {
+            let mut n: Vec<_> = sync_artifacts(&sess).0.iter().map(|a| a["name"].as_str().unwrap().to_string()).collect();
+            n.sort();
+            n
+        };
+
+        let art = artifacts_dir_for(&sess);
+        fs::write(art.join("plan"), "one").unwrap();
+        symlink("plan", art.join("latest")).unwrap();
+        symlink(&note, art.join("file")).unwrap();
+        symlink(&private, art.join("folder")).unwrap();
+        assert_eq!(names(), ["latest", "plan"]);
+        assert!(read_artifact(&sess, "file", None).is_err());
+        assert_eq!(read_artifact(&sess, "plan", None).unwrap()["content"], "one");
+
+        // Saved versions are neither written nor read through a link
+        let saved = versions_dir(&sess).join("plan");
+        symlink(&note, saved.join("v2")).unwrap();
+        fs::write(art.join("plan"), "two").unwrap();
+        names();
+        assert!(untouched());
+        fs::remove_file(saved.join("v1")).unwrap();
+        symlink(&note, saved.join("v1")).unwrap();
+        assert!(!format!("{:?}", read_artifact(&sess, "plan", Some(1))).contains("PRIVATE"));
+
+        // The same goes for the list of versions
+        fs::remove_file(meta_path(&sess)).unwrap();
+        symlink(&note, meta_path(&sess)).unwrap();
+        names();
+        assert!(untouched() && !fs::read_to_string(meta_path(&sess)).unwrap().contains("PRIVATE"));
+
+        // And for the folder itself
+        fs::remove_dir_all(&art).unwrap();
+        symlink(&private, &art).unwrap();
+        assert!(names().is_empty());
+        let _ = delete_artifact(&sess, "note.json");
+        assert!(untouched());
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
