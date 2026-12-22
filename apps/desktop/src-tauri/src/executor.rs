@@ -138,57 +138,68 @@ fn normalize_contents(contents: Vec<Value>) -> Vec<Value> {
         cleaned.push(json!({ "role": if role.is_empty() { "user" } else { role }, "parts": valid_parts }));
     }
 
-    // Ensure every model turn with functionCall(s) is immediately followed by functionResponse(s)
-    let mut out = Vec::with_capacity(cleaned.len());
-    for i in 0..cleaned.len() {
-        let cur = cleaned[i].clone();
-        let is_model = cur.get("role").and_then(|v| v.as_str()) == Some("model");
-        out.push(cur.clone());
-        if is_model {
-            let fc_names: Vec<String> = cur
-                .get("parts")
-                .and_then(|v| v.as_array())
-                .map(|parts| {
-                    parts
-                        .iter()
-                        .filter_map(|p| p.get("functionCall"))
-                        .map(|fc| fc.get("name").and_then(|v| v.as_str()).unwrap_or("bash").to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !fc_names.is_empty() {
-                let next_has_fr = cleaned
-                    .get(i + 1)
-                    .map(|nxt| {
-                        nxt.get("role").and_then(|v| v.as_str()) == Some("user")
-                            && nxt
-                                .get("parts")
-                                .and_then(|v| v.as_array())
-                                .map(|ps| ps.iter().any(|p| p.get("functionResponse").is_some()))
-                                .unwrap_or(false)
-                    })
-                    .unwrap_or(false);
-                if !next_has_fr {
-                    let synth: Vec<Value> = fc_names
-                        .into_iter()
-                        .map(|name| {
-                            json!({
-                                "functionResponse": {
-                                    "name": name,
-                                    "response": {
-                                        "exit_code": 130,
-                                        "output": "[Previous tool call was interrupted before completing]"
-                                    }
-                                }
-                            })
-                        })
-                        .collect();
-                    out.push(json!({ "role": "user", "parts": synth }));
-                }
-            }
+    // Every call of the model needs one answer directly after it. Fill in the ones that are missing
+    let mut out: Vec<Value> = Vec::with_capacity(cleaned.len());
+    let mut rest = cleaned.into_iter().peekable();
+    while let Some(cur) = rest.next() {
+        let calls: Vec<String> = match cur["role"].as_str() {
+            Some("model") => function_calls(&cur).iter().map(|c| tool_name(c).to_string()).collect(),
+            _ => Vec::new(),
+        };
+        out.push(cur);
+        if calls.is_empty() {
+            continue;
         }
+        let is_answer = |c: &Value| c["role"] == "user" && c["parts"][0].get("functionResponse").is_some();
+        let mut answers = match rest.next_if(is_answer) {
+            Some(c) => c["parts"].as_array().cloned().unwrap_or_default(),
+            None => Vec::new(),
+        };
+        if answers.len() != calls.len() {
+            answers = calls
+                .iter()
+                .map(|name| match answers.iter().position(|a| tool_name(&a["functionResponse"]) == name) {
+                    Some(i) => answers.remove(i),
+                    None => function_response(name, 130, "[Previous tool call was interrupted before completing]"),
+                })
+                .collect();
+        }
+        out.push(json!({ "role": "user", "parts": answers }));
     }
     out
+}
+
+fn tool_name(call: &Value) -> &str {
+    call.get("name").and_then(|v| v.as_str()).unwrap_or("bash")
+}
+
+fn function_calls(content: &Value) -> Vec<&Value> {
+    let parts = content.get("parts").and_then(|v| v.as_array());
+    parts.into_iter().flatten().filter_map(|p| p.get("functionCall")).collect()
+}
+
+fn function_response(name: &str, exit_code: i32, output: &str) -> Value {
+    json!({ "functionResponse": { "name": name, "response": { "exit_code": exit_code, "output": output } } })
+}
+
+/// One answer for every call in `model_content`, in the same order, because providers refuse anything else.
+/// `answers[i]` belongs to `ran[i]`. A call that is not in `ran` was blocked, and the model is told so.
+fn answer_every_call(model_content: &Value, ran: &[Value], answers: Vec<Value>, notice: &str) -> Vec<Value> {
+    let args = |c: &Value| c.get("args").filter(|a| !a.is_null()).cloned().unwrap_or_else(|| json!({}));
+    let calls = function_calls(model_content);
+    let mut left: Vec<(&Value, Value)> = ran.iter().zip(answers).collect();
+    let mut found: Vec<Option<Value>> = vec![None; calls.len()];
+    // Two calls of the same tool differ only in their arguments, so these decide first
+    for with_args in [true, false] {
+        for (slot, call) in found.iter_mut().zip(&calls).filter(|(slot, _)| slot.is_none()) {
+            let same = |c: &Value| tool_name(c) == tool_name(call) && (!with_args || args(c) == args(call));
+            *slot = left.iter().position(|(c, _)| same(c)).map(|i| left.remove(i).1);
+        }
+    }
+    let reason = if notice.is_empty() { String::new() } else { format!(" {notice}") };
+    let blocked = format!("[Not run: blocked by a safety policy.{reason}]");
+    let answered = found.into_iter().zip(calls);
+    answered.map(|(a, c)| a.unwrap_or_else(|| function_response(tool_name(c), 126, &blocked))).collect()
 }
 
 fn validate_transcript_json(raw: &[u8]) -> Option<Vec<Value>> {
@@ -1966,7 +1977,8 @@ pub async fn run_thin_turn_loop(
             turn_record["transcript_reset"] = json!(true);
         }
 
-        if tool_calls.is_empty() {
+        // When all calls were blocked, the model has to hear it and goes on
+        if tool_calls.is_empty() && function_calls(&model_content).is_empty() {
             contents.push(model_content);
             turn_record["transcript_len"] = json!(contents.len());
             write_transcript_atomic(&transcript_path, &contents);
@@ -2199,11 +2211,12 @@ pub async fn run_thin_turn_loop(
         emit(json!({ "type": "turn_end", "turn_record": turn_record, "_prev_cost": prev_cost }));
 
         // If aborted before ANY tool executed, never persist an orphan functionCall + empty parts:[] turn
-        if fn_responses.is_empty() {
+        if fn_responses.is_empty() && !tool_calls.is_empty() {
             status = "aborted".into();
             emit(json!({ "type": "aborted" }));
             break;
         }
+        let fn_responses = answer_every_call(&model_content, &tool_calls, fn_responses, safety_notice);
 
         let mut fallback_contents = contents.clone();
         fallback_contents.push(model_content.clone());
@@ -2303,6 +2316,37 @@ mod tests {
         assert_eq!(read_turn_state(&tmp)["s"], "sealed-b");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_saved_history_with_missing_answers_is_repaired() {
+        let call = |name: &str| json!({ "functionCall": { "name": name, "args": {} } });
+        let answer = |name: &str, out: &str| json!({ "functionResponse": { "name": name, "response": { "exit_code": 0, "output": out } } });
+        let entry = |role: &str, parts: Vec<Value>| json!({ "role": role, "parts": parts });
+        let outputs = |e: &Value| -> Vec<String> {
+            e["parts"].as_array().unwrap().iter().map(|p| p["functionResponse"]["response"]["output"].as_str().unwrap_or("text").to_string()).collect()
+        };
+        let lost = "[Previous tool call was interrupted before completing]";
+
+        // One of two calls was never answered. The answer that exists stays with its own call
+        let fixed = normalize_contents(vec![
+            entry("model", vec![call("bash"), call("update_steps")]),
+            entry("user", vec![answer("update_steps", "ok")]),
+            entry("user", vec![json!({ "text": "go on" })]),
+        ]);
+        assert_eq!(fixed.len(), 3);
+        assert_eq!(outputs(&fixed[1]), [lost, "ok"]);
+
+        // No answer at all, also at the very end
+        let fixed = normalize_contents(vec![entry("model", vec![call("bash"), call("bash")])]);
+        assert_eq!(outputs(&fixed[1]), [lost, lost]);
+
+        // A complete history stays as it is, even if a name differs
+        let fine = vec![
+            entry("model", vec![call("shell"), call("bash")]),
+            entry("user", vec![answer("bash", "a"), answer("bash", "b")]),
+        ];
+        assert_eq!(normalize_contents(fine.clone()), fine);
     }
 
     #[test]

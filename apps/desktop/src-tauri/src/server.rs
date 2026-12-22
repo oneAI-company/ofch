@@ -3186,6 +3186,131 @@ pub fn default_cloud_url() -> &'static str {
 mod tests {
     use super::*;
 
+    /// A cloud on 127.0.0.1. `reply` gets the number of the step and the request, and returns the delay in
+    /// milliseconds, the HTTP status and the body. The second value collects all requests.
+    async fn mock_cloud(
+        reply: impl Fn(usize, &Value) -> (u64, u16, Value) + Send + Sync + 'static,
+    ) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (log, reply) = (seen.clone(), Arc::new(reply));
+        let app = Router::new().route(
+            "/api/v1/agent/step",
+            post(move |Json(body): Json<Value>| {
+                let (log, reply) = (log.clone(), reply.clone());
+                async move {
+                    let (delay, status, out) = {
+                        let mut log = log.lock().unwrap();
+                        log.push(body);
+                        reply(log.len() - 1, &log[log.len() - 1])
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    (StatusCode::from_u16(status).unwrap(), Json(out))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, seen)
+    }
+
+    /// An answer of the model: text, or a list of calls as `(name, args)`.
+    fn model_says(text: &str, calls: &[(&str, Value)]) -> Value {
+        let calls: Vec<Value> = calls.iter().map(|(name, args)| json!({ "name": name, "args": args })).collect();
+        let parts: Vec<Value> = match text {
+            "" => calls.iter().map(|c| json!({ "functionCall": c })).collect(),
+            t => vec![json!({ "text": t })],
+        };
+        json!({
+            "text": text,
+            "tool_calls": calls,
+            "raw_model_content": { "role": "model", "parts": parts },
+            "cost_usd": 0.001,
+            "turn_state": { "v": 1 },
+        })
+    }
+
+    /// The app with one local thread, `thr-1`, signed in to `cloud_url`.
+    fn app_with_thread(cloud_url: &str) -> (Arc<AppState>, PathBuf) {
+        let tmp = std::env::temp_dir().join(format!("oneai-run-{}", random_hex(4)));
+        let ws = tmp.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let state = AppState::new(Some(tmp.join("desk")), random_hex(32), "http://127.0.0.1:0".into());
+        let mut p = Map::new();
+        p.insert("cloud_url".into(), json!(cloud_url));
+        p.insert("cloud_token".into(), json!("test-jwt"));
+        p.insert("cloud_org_id".into(), json!("org-1"));
+        state.store.update_settings(&p);
+        state.store.save_thread(json!({
+            "id": "thr-1", "title": "T", "workspace_path": ws.to_string_lossy(), "workspace_mode": "local",
+            "model": "gemini-2.5-pro", "effort": "auto", "max_cost_usd": 1.0, "status": "idle",
+        }));
+        (state, tmp)
+    }
+
+    async fn send(state: &Arc<AppState>, prompt: &str, mode: &str) {
+        let req = serde_json::from_value(json!({ "prompt": prompt, "mode": mode })).unwrap();
+        let res = h_send_message(State(state.clone()), AxPath("thr-1".into()), Json(req)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    /// Wait until nothing runs, and return the thread as the window sees it.
+    async fn when_idle(state: &Arc<AppState>) -> Value {
+        for _ in 0..300 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if !state.active_runs.lock().unwrap().contains_key("thr-1") {
+                return state.enrich_thread(state.store.get_thread("thr-1").unwrap());
+            }
+        }
+        panic!("the run did not end");
+    }
+
+    fn transcript(state: &Arc<AppState>) -> String {
+        fs::read_to_string(state.store.session_dir_for("thr-1").join("transcript.json")).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn test_every_call_gets_an_answer_even_when_it_was_blocked() {
+        let wipe = json!({ "command": "wipe the disk" });
+        let list = json!({ "command": "echo LISTED" });
+        let steps = json!({ "steps": [{ "title": "Look", "status": "in_progress" }] });
+        let (url, seen) = mock_cloud(move |n, _| {
+            let mut out = match n {
+                0 => model_says("", &[("bash", wipe.clone()), ("update_steps", steps.clone()), ("bash", list.clone())]),
+                1 => model_says("", &[("bash", wipe.clone())]),
+                _ => model_says("Understood.", &[]),
+            };
+            if n < 2 {
+                // The server holds back the first call and says why
+                out["tool_calls"].as_array_mut().unwrap().remove(0);
+                out["safety_notice"] = json!("Too dangerous");
+            }
+            (0, 200, out)
+        })
+        .await;
+        let (state, tmp) = app_with_thread(&url);
+        send(&state, "clean up", "send").await;
+        assert_eq!(when_idle(&state).await["status"], "done");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "the model must hear that its only call was blocked, and go on");
+        let answers = |n: usize| -> Vec<(String, i64, String)> {
+            let parts = seen[n]["contents"].as_array().unwrap().last().unwrap()["parts"].as_array().unwrap().clone();
+            parts
+                .iter()
+                .map(|p| {
+                    let r = &p["functionResponse"];
+                    let out = r["response"]["output"].as_str().unwrap().lines().next().unwrap().to_string();
+                    (r["name"].as_str().unwrap().to_string(), r["response"]["exit_code"].as_i64().unwrap(), out)
+                })
+                .collect()
+        };
+        let blocked = ("bash".to_string(), 126, "[Not run: blocked by a safety policy. Too dangerous]".to_string());
+        assert_eq!(answers(1), [blocked.clone(), ("update_steps".into(), 0, "ok".into()), ("bash".into(), 0, "LISTED".into())]);
+        assert_eq!(answers(2), [blocked]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[tokio::test]
     async fn test_ipc_auth_origin_and_scoped_browser_token() {
         let tmp = std::env::temp_dir().join(format!("oneai-ipc-test-{}", random_hex(4)));
