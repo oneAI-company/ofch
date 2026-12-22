@@ -2,6 +2,7 @@
 //! CLI session persistence, git helpers, and verified savings math.
 
 use crate::ui::{accent, amber, bold, cyan, dim, green, red, Theme};
+use ofch_core::diag::git_command;
 use rand::RngCore;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -535,20 +536,20 @@ pub fn last_session_in(folder: &Path) -> Option<Value> {
     saved_sessions().find(|s| s["cwd"].as_str().map(Path::new).is_some_and(|cwd| cwd.is_absolute() && real(cwd) == folder))
 }
 
-// --- Git helpers ---
-pub fn get_git_info(cwd: &Path) -> Option<(String, bool)> {
-    let br = Command::new("git").args(["rev-parse", "--abbrev-ref", "HEAD"]).current_dir(cwd).output().ok()?;
+// --- Git helpers. `wrap` starts the sandbox, see `git_command` ---
+pub fn get_git_info(cwd: &Path, wrap: &[String]) -> Option<(String, bool)> {
+    let br = git_command(cwd, wrap).args(["rev-parse", "--abbrev-ref", "HEAD"]).output().ok()?;
     if !br.status.success() {
         return None;
     }
     let branch = String::from_utf8_lossy(&br.stdout).trim().to_string();
-    let st = Command::new("git").args(["status", "--porcelain"]).current_dir(cwd).output().ok()?;
+    let st = git_command(cwd, wrap).args(["status", "--porcelain"]).output().ok()?;
     let dirty = st.status.success() && !String::from_utf8_lossy(&st.stdout).trim().is_empty();
     Some((branch, dirty))
 }
 
-pub fn print_git_diff(cwd: &Path, c: bool) {
-    let Ok(diff) = Command::new("git").arg("diff").current_dir(cwd).output() else {
+pub fn print_git_diff(cwd: &Path, wrap: &[String], c: bool) {
+    let Ok(diff) = git_command(cwd, wrap).arg("diff").output() else {
         println!("{}", dim("  Not a git repository (or git unavailable).\n", c));
         return;
     };
@@ -562,7 +563,7 @@ pub fn print_git_diff(cwd: &Path, c: bool) {
         println!("{}", dim("  Working tree clean — no unstaged diffs.\n", c));
         return;
     }
-    if let Ok(stat) = Command::new("git").args(["diff", "--stat"]).current_dir(cwd).output() {
+    if let Ok(stat) = git_command(cwd, wrap).args(["diff", "--stat"]).output() {
         let s = String::from_utf8_lossy(&stat.stdout);
         if !s.trim().is_empty() {
             println!("\n{}\n", dim(s.trim(), c));
@@ -602,9 +603,9 @@ pub struct RestoreReport {
 const MAX_SNAPSHOT_UNTRACKED_FILES: usize = 2_000;
 const MAX_SNAPSHOT_UNTRACKED_BYTES: u64 = 50 * 1024 * 1024;
 
-fn git_bytes(cwd: &Path, index: Option<&Path>, args: &[&str]) -> Result<Vec<u8>, String> {
-    let mut cmd = Command::new("git");
-    cmd.args(args).current_dir(cwd);
+fn git_bytes(cwd: &Path, wrap: &[String], index: Option<&Path>, args: &[&str]) -> Result<Vec<u8>, String> {
+    let mut cmd = git_command(cwd, wrap);
+    cmd.args(args);
     if let Some(ix) = index {
         cmd.env("GIT_INDEX_FILE", ix);
     }
@@ -615,8 +616,8 @@ fn git_bytes(cwd: &Path, index: Option<&Path>, args: &[&str]) -> Result<Vec<u8>,
     Ok(out.stdout)
 }
 
-fn git_line(cwd: &Path, index: Option<&Path>, args: &[&str]) -> Result<String, String> {
-    git_bytes(cwd, index, args).map(|o| String::from_utf8_lossy(&o).trim().to_string())
+fn git_line(cwd: &Path, wrap: &[String], index: Option<&Path>, args: &[&str]) -> Result<String, String> {
+    git_bytes(cwd, wrap, index, args).map(|o| String::from_utf8_lossy(&o).trim().to_string())
 }
 
 /// Private index file that is removed when dropped.
@@ -634,8 +635,8 @@ impl Drop for TempIndex {
     }
 }
 
-fn untracked_is_small(cwd: &Path) -> bool {
-    let Ok(list) = git_bytes(cwd, None, &["ls-files", "-o", "--exclude-standard", "-z"]) else {
+fn untracked_is_small(cwd: &Path, wrap: &[String]) -> bool {
+    let Ok(list) = git_bytes(cwd, wrap, None, &["ls-files", "-o", "--exclude-standard", "-z"]) else {
         return false;
     };
     let mut bytes = 0u64;
@@ -653,21 +654,21 @@ fn untracked_is_small(cwd: &Path) -> bool {
 }
 
 /// Record tracked and (non-ignored) untracked files under `cwd` as a git tree.
-pub fn capture_git_snapshot(cwd: &Path) -> Option<GitSnapshot> {
-    let real_index = git_line(cwd, None, &["rev-parse", "--git-path", "index"]).ok()?;
+pub fn capture_git_snapshot(cwd: &Path, wrap: &[String]) -> Option<GitSnapshot> {
+    let real_index = git_line(cwd, wrap, None, &["rev-parse", "--git-path", "index"]).ok()?;
     let index = TempIndex::new();
     // Start from the real index so unchanged tracked files are not hashed again
     let _ = fs::copy(cwd.join(real_index), &index.0);
-    let has_untracked = untracked_is_small(cwd);
+    let has_untracked = untracked_is_small(cwd, wrap);
     let mode = if has_untracked { "-A" } else { "-u" };
-    git_bytes(cwd, Some(&index.0), &["add", mode, "--", "."]).ok()?;
-    let tree = git_line(cwd, Some(&index.0), &["write-tree"]).ok()?;
+    git_bytes(cwd, wrap, Some(&index.0), &["add", mode, "--", "."]).ok()?;
+    let tree = git_line(cwd, wrap, Some(&index.0), &["write-tree"]).ok()?;
     Some(GitSnapshot { tree, has_untracked })
 }
 
 /// `(status, path)` for every file that differs between two trees; submodules are left out.
-fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<(char, String)>, String> {
-    let raw = git_bytes(root, None, &["diff-tree", "-r", "-z", "--no-renames", from, to])?;
+fn changed_paths(root: &Path, wrap: &[String], from: &str, to: &str) -> Result<Vec<(char, String)>, String> {
+    let raw = git_bytes(root, wrap, None, &["diff-tree", "-r", "-z", "--no-renames", from, to])?;
     let text = String::from_utf8(raw).map_err(|_| "file name is not valid UTF-8".to_string())?;
     let mut fields = text.split('\0');
     let mut out = Vec::new();
@@ -685,20 +686,20 @@ fn changed_paths(root: &Path, from: &str, to: &str) -> Result<Vec<(char, String)
 
 /// Undo exactly what changed between `before` and `after` (one agent turn). A file that changed
 /// again after the turn holds the user's own work, so it is reported and left untouched.
-pub fn restore_git_snapshot(cwd: &Path, before: &GitSnapshot, after: &GitSnapshot) -> Result<RestoreReport, String> {
-    let root = PathBuf::from(git_line(cwd, None, &["rev-parse", "--show-toplevel"])?);
+pub fn restore_git_snapshot(cwd: &Path, wrap: &[String], before: &GitSnapshot, after: &GitSnapshot) -> Result<RestoreReport, String> {
+    let root = PathBuf::from(git_line(cwd, wrap, None, &["rev-parse", "--show-toplevel"])?);
     let real_cwd = fs::canonicalize(cwd).map_err(|e| e.to_string())?; // comparable with git's root
-    let now = capture_git_snapshot(cwd).ok_or("could not read the current workspace")?;
+    let now = capture_git_snapshot(cwd, wrap).ok_or("could not read the current workspace")?;
     let edited_since: HashSet<String> =
-        changed_paths(&root, &after.tree, &now.tree)?.into_iter().map(|(_, p)| p).collect();
+        changed_paths(&root, wrap, &after.tree, &now.tree)?.into_iter().map(|(_, p)| p).collect();
     let still_different: HashSet<String> =
-        changed_paths(&root, &before.tree, &now.tree)?.into_iter().map(|(_, p)| p).collect();
+        changed_paths(&root, wrap, &before.tree, &now.tree)?.into_iter().map(|(_, p)| p).collect();
     let untracked_known = before.has_untracked && after.has_untracked && now.has_untracked;
 
     let mut report = RestoreReport { untracked_skipped: !untracked_known, ..Default::default() };
     let mut remove = Vec::new();
     let mut rewrite = Vec::new();
-    for (status, path) in changed_paths(&root, &before.tree, &after.tree)? {
+    for (status, path) in changed_paths(&root, wrap, &before.tree, &after.tree)? {
         if !still_different.contains(&path) {
             continue; // already back to its old content
         }
@@ -723,11 +724,11 @@ pub fn restore_git_snapshot(cwd: &Path, before: &GitSnapshot, after: &GitSnapsho
     }
     if !rewrite.is_empty() {
         let index = TempIndex::new();
-        git_bytes(&root, Some(&index.0), &["read-tree", &before.tree])?;
+        git_bytes(&root, wrap, Some(&index.0), &["read-tree", &before.tree])?;
         for chunk in rewrite.chunks(200) {
             let mut args = vec!["checkout-index", "-f", "--"];
             args.extend(chunk.iter().map(String::as_str));
-            git_bytes(&root, Some(&index.0), &args)?;
+            git_bytes(&root, wrap, Some(&index.0), &args)?;
         }
     }
     report.restored = remove.len() + rewrite.len();
@@ -845,13 +846,26 @@ mod snapshot_tests {
     fn repo() -> PathBuf {
         let dir = env::temp_dir().join(format!("ofch-undo-{}", make_session_id()));
         fs::create_dir_all(dir.join("sub")).unwrap();
-        git_bytes(&dir, None, &["init", "-q"]).unwrap();
+        git_bytes(&dir, &[], None, &["init", "-q"]).unwrap();
         for f in ["agent.txt", "user.txt", "both.txt", "gone.txt"] {
             fs::write(dir.join(f), "base\n").unwrap();
         }
-        git_bytes(&dir, None, &["add", "."]).unwrap();
-        git_bytes(&dir, None, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"]).unwrap();
+        git_bytes(&dir, &[], None, &["add", "."]).unwrap();
+        git_bytes(&dir, &[], None, &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"]).unwrap();
         dir
+    }
+
+    #[test]
+    fn git_calls_start_behind_the_sandbox() {
+        let dir = repo();
+        let log = dir.join(".git/calls");
+        let wrap = ["sh", "-c", &format!("echo x >> '{}'; exec \"$@\"", log.display()), "sh"].map(String::from);
+        let calls = || fs::read_to_string(&log).unwrap_or_default().lines().count();
+        assert!(get_git_info(&dir, &wrap).is_some());
+        assert_eq!(calls(), 2);
+        assert!(capture_git_snapshot(&dir, &wrap).is_some());
+        assert_eq!(calls(), 6);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -860,21 +874,21 @@ mod snapshot_tests {
         let read = |f: &str| fs::read_to_string(dir.join(f)).unwrap();
         fs::write(dir.join("notes.txt"), "user untracked").unwrap();
         fs::write(dir.join("agent.txt"), "uncommitted user work").unwrap();
-        git_bytes(&dir, None, &["add", "agent.txt"]).unwrap();
-        let staged = git_line(&dir, None, &["diff", "--cached"]).unwrap();
+        git_bytes(&dir, &[], None, &["add", "agent.txt"]).unwrap();
+        let staged = git_line(&dir, &[], None, &["diff", "--cached"]).unwrap();
 
-        let before = capture_git_snapshot(&dir).unwrap();
+        let before = capture_git_snapshot(&dir, &[]).unwrap();
         fs::write(dir.join("agent.txt"), "agent").unwrap();
         fs::write(dir.join("both.txt"), "agent").unwrap();
         fs::write(dir.join("notes.txt"), "agent").unwrap();
         fs::remove_file(dir.join("gone.txt")).unwrap();
         fs::create_dir_all(dir.join("new/deep")).unwrap();
         fs::write(dir.join("new/deep/file.txt"), "agent").unwrap();
-        let after = capture_git_snapshot(&dir).unwrap();
+        let after = capture_git_snapshot(&dir, &[]).unwrap();
         fs::write(dir.join("user.txt"), "user work").unwrap();
         fs::write(dir.join("both.txt"), "user work on top").unwrap();
 
-        let report = restore_git_snapshot(&dir, &before, &after).unwrap();
+        let report = restore_git_snapshot(&dir, &[], &before, &after).unwrap();
         assert_eq!(read("agent.txt"), "uncommitted user work");
         assert_eq!(read("notes.txt"), "user untracked");
         assert_eq!(read("gone.txt"), "base\n");
@@ -883,7 +897,7 @@ mod snapshot_tests {
         assert_eq!(read("both.txt"), "user work on top");
         assert_eq!(report.skipped, vec!["both.txt"]);
         assert_eq!(report.restored, 4);
-        assert_eq!(git_line(&dir, None, &["diff", "--cached"]).unwrap(), staged, "index must not change");
+        assert_eq!(git_line(&dir, &[], None, &["diff", "--cached"]).unwrap(), staged, "index must not change");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -891,10 +905,10 @@ mod snapshot_tests {
     fn undo_works_from_a_subdirectory() {
         let dir = repo();
         let sub = dir.join("sub");
-        let before = capture_git_snapshot(&sub).unwrap();
+        let before = capture_git_snapshot(&sub, &[]).unwrap();
         fs::write(sub.join("a.txt"), "agent").unwrap();
-        let after = capture_git_snapshot(&sub).unwrap();
-        assert_eq!(restore_git_snapshot(&sub, &before, &after).unwrap().restored, 1);
+        let after = capture_git_snapshot(&sub, &[]).unwrap();
+        assert_eq!(restore_git_snapshot(&sub, &[], &before, &after).unwrap().restored, 1);
         assert!(!sub.join("a.txt").exists() && sub.exists());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -902,11 +916,11 @@ mod snapshot_tests {
     #[test]
     fn undo_never_deletes_files_it_did_not_fully_snapshot() {
         let dir = repo();
-        let mut before = capture_git_snapshot(&dir).unwrap();
+        let mut before = capture_git_snapshot(&dir, &[]).unwrap();
         before.has_untracked = false;
         fs::write(dir.join("mine.txt"), "user").unwrap();
-        let after = capture_git_snapshot(&dir).unwrap();
-        let report = restore_git_snapshot(&dir, &before, &after).unwrap();
+        let after = capture_git_snapshot(&dir, &[]).unwrap();
+        let report = restore_git_snapshot(&dir, &[], &before, &after).unwrap();
         assert!(dir.join("mine.txt").exists() && report.untracked_skipped);
         let _ = fs::remove_dir_all(&dir);
     }

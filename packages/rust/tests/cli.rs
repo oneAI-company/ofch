@@ -340,3 +340,16 @@ fn long_piped_input_is_saved_to_a_file() {
     assert!(text(&out.stderr).contains(path.to_str().unwrap()), "{}", text(&out.stderr));
     assert!(!old.exists(), "piped text must not stay forever");
 }
+
+#[test]
+fn own_git_calls_start_nothing_from_the_project_config() {
+    let s = Setup::new(vec![answer("Done.")]);
+    let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(s.dir.join("project")).output().unwrap().status.success());
+    git(&["init", "-q"]);
+    git(&["config", "core.fsmonitor", "touch started; false"]);
+    fs::write(s.dir.join("project/a.txt"), "a").unwrap();
+    git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.fsmonitor=false", "commit", "-q", "--allow-empty", "-m", "x"]);
+    let out = s.run(&["doctor"]);
+    assert!(text(&out.stdout).contains("uncommitted changes"), "{}", text(&out.stdout));
+    assert!(!s.dir.join("project/started").exists());
+}

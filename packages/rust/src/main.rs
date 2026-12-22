@@ -758,9 +758,10 @@ fn cmd_doctor(theme: &Theme) {
     let admin = format!("{base}/admin");
     ok("Account / Admin", &hyperlink(&admin, &admin, theme, c));
 
+    let trust = trust_setting(&[], &load_config());
     #[cfg(target_os = "macos")]
     {
-        if load_config().get("trust").and_then(|v| v.as_bool()).unwrap_or(false) {
+        if trust {
             warn("Sandbox", "off — /trust turns it back on");
         } else if sandbox_available() {
             ok("Sandbox", &dim("on: blocks files with keys and passwords", c));
@@ -769,7 +770,7 @@ fn cmd_doctor(theme: &Theme) {
         }
     }
 
-    if let Some((br, dirty)) = get_git_info(&cwd) {
+    if let Some((br, dirty)) = get_git_info(&cwd, &sandbox::own_wrap(trust)) {
         let tag = if dirty { amber(" (uncommitted changes)", c) } else { dim(" (clean)", c) };
         ok("Git Workspace", &format!("{br}{tag}"));
     } else {
@@ -856,7 +857,7 @@ struct SessionState {
 impl SessionState {
     /// Go back to just before checkpoint `idx`: chat history plus the files the agent changed.
     /// Returns what to tell the user about the files.
-    fn rewind_to(&mut self, idx: usize, workspace: &Path) -> String {
+    fn rewind_to(&mut self, idx: usize, workspace: &Path, wrap: &[String]) -> String {
         let undone = self.checkpoints.split_off(idx);
         let mut restored = 0;
         let mut skipped: Vec<String> = Vec::new();
@@ -865,7 +866,7 @@ impl SessionState {
         // Newest turn first, so each step sees the files as that turn left them
         for cp in undone.iter().rev() {
             let (Some(before), Some(after)) = (&cp.git_before, &cp.git_after) else { continue };
-            match restore_git_snapshot(workspace, before, after) {
+            match restore_git_snapshot(workspace, wrap, before, after) {
                 Ok(r) => {
                     restored += r.restored;
                     partial |= r.untracked_skipped;
@@ -1021,7 +1022,7 @@ fn run_turn_loop(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, the
     // Record what the turn left behind, so `/undo` can tell agent edits from later user edits
     if state.checkpoints.len() > depth {
         if let Some(cp) = state.checkpoints.last_mut().filter(|c| c.git_before.is_some()) {
-            cp.git_after = capture_git_snapshot(&opts.workspace);
+            cp.git_after = capture_git_snapshot(&opts.workspace, &sandbox::own_wrap(opts.trust));
         }
     }
     outcome
@@ -1099,7 +1100,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         turn_state: state.turn_state.clone(),
         base_thinking: state.base_thinking.clone(),
         // `/undo` only exists in the interactive session
-        git_before: if opts.exec_mode || opts.json_mode { None } else { capture_git_snapshot(&opts.workspace) },
+        git_before: if opts.exec_mode || opts.json_mode { None } else { capture_git_snapshot(&opts.workspace, &sandbox::own_wrap(opts.trust)) },
         git_after: None,
     });
 
@@ -1565,7 +1566,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
     let workspace_files = index_workspace_files(&opts.workspace, 600);
 
     loop {
-        let git_part = match get_git_info(&opts.workspace) {
+        let git_part = match get_git_info(&opts.workspace, &sandbox::own_wrap(opts.trust)) {
             Some((br, dirty)) => format!("{br}{}", if dirty { "*" } else { "" }),
             None => opts.workspace.file_name().and_then(|n| n.to_str()).unwrap_or(".").to_string(),
         };
@@ -1677,7 +1678,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
             "/savings" => { print_savings(state.spent_usd, sess.as_ref().and_then(|s| s.get("org")), &theme); continue; }
             "/undo" => {
                 if let Some(label) = state.checkpoints.last().map(|cp| cp.label.clone()) {
-                    let git_note = state.rewind_to(state.checkpoints.len() - 1, &opts.workspace);
+                    let git_note = state.rewind_to(state.checkpoints.len() - 1, &opts.workspace, &sandbox::own_wrap(opts.trust));
                     println!("{} Rewound context before \"{label}\"{git_note}.\n", accent("✓", &theme, c));
                 } else {
                     println!("{}", dim("  Nothing to undo in this session yet.\n", c));
@@ -1704,7 +1705,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
                     if let Ok(idx) = pick.parse::<usize>() {
                         if idx < state.checkpoints.len() {
                             let label = state.checkpoints[idx].label.clone();
-                            let git_note = state.rewind_to(idx, &opts.workspace);
+                            let git_note = state.rewind_to(idx, &opts.workspace, &sandbox::own_wrap(opts.trust));
                             println!("{} Rewound to checkpoint #{} (\"{label}\"){git_note}.\n", accent("✓", &theme, c), idx + 1);
                         }
                     }
@@ -1735,7 +1736,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
                 println!("{} Turn timestamps {}.\n", accent("✓", &theme, c), if opts.show_timestamps { bold("enabled", c) } else { dim("disabled", c) });
                 continue;
             }
-            "/diff" => { print_git_diff(&opts.workspace, c); continue; }
+            "/diff" => { print_git_diff(&opts.workspace, &sandbox::own_wrap(opts.trust), c); continue; }
             "/check" => { tier3::print_diagnostics(&opts.workspace, &theme); continue; }
             "/autocheck" => {
                 opts.auto_check = !opts.auto_check;
@@ -2344,9 +2345,9 @@ mod tests {
         st.apply_compaction(vec![json!("summary")]);
         st.checkpoints.push(cp(1));
         st.contents.push(json!("d"));
-        st.rewind_to(2, Path::new("."));
+        st.rewind_to(2, Path::new("."), &[]);
         assert_eq!(st.contents, vec![json!("summary")]);
-        st.rewind_to(1, Path::new("."));
+        st.rewind_to(1, Path::new("."), &[]);
         assert_eq!(st.contents, vec![json!("a"), json!("b")]);
         assert_eq!(st.checkpoints.len(), 1);
     }
