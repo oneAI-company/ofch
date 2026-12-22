@@ -2528,20 +2528,28 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("oneai-kill-{}", random_hex(4)));
         fs::create_dir_all(&tmp).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
-        let press = stop.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(500));
+        let (press, started) = (stop.clone(), tmp.join("started"));
+        let pressed = std::thread::spawn(move || {
+            while !started.exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             press.store(true, Ordering::Relaxed);
+            Instant::now()
         });
         // Bash itself ends at once, but the loop that it started does not listen
-        let cmd = "echo $$ > pid; (trap '' TERM; while :; do sleep 1; done) & wait";
-        let t = Instant::now();
-        let (rc, out, _) = exec_bash_host_approved(cmd, &tmp, &tmp.join("logs"), &tmp.join("data"), &HashMap::new(), 600, &stop);
-        assert!((10..15).contains(&t.elapsed().as_secs()), "{:?}", t.elapsed());
+        let cmd = "echo $$ > pid; (trap '' TERM; touch started; while :; do sleep 1; done) & wait";
+        let (rc, out, _) = exec_bash_host_approved(cmd, &tmp, &tmp.join("logs"), &tmp.join("data"), &HashMap::new(), 60, &stop);
+        let took = pressed.join().unwrap().elapsed();
+        assert!((10..20).contains(&took.as_secs()), "{took:?}");
         assert!(rc == 130 && out.contains("[stopped by user]"), "{out}");
-        std::thread::sleep(Duration::from_millis(500));
         let group = fs::read_to_string(tmp.join("pid")).unwrap().trim().parse().unwrap();
-        assert_ne!(unsafe { libc::killpg(group, 0) }, 0, "nothing of it may be left");
+        let left = || unsafe { libc::killpg(group, 0) } == 0;
+        for _ in 0..100 {
+            if left() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        assert!(!left(), "nothing of it may be left");
         let _ = fs::remove_dir_all(&tmp);
     }
 

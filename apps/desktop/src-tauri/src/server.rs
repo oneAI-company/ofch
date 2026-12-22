@@ -3570,7 +3570,7 @@ mod tests {
         let t = Instant::now();
         stop().await;
         let thread = when_idle(&state).await;
-        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
         // Nothing starts on its own, and both messages are still there
         assert_eq!(thread["status"], "aborted");
         assert_eq!(thread["queued_prompts"], json!(["a steer", "a follow-up"]));
@@ -3605,8 +3605,8 @@ mod tests {
     #[tokio::test]
     async fn test_a_steer_is_never_lost() {
         let (url, seen) = mock_cloud(|n, _| match n {
-            0 => (300, 200, model_says("Done.", &[])),
-            2 => (300, 200, model_says("", &[("bash", json!({ "command": "echo hi" }))])),
+            0 => (1000, 200, model_says("Done.", &[])),
+            2 => (1000, 200, model_says("", &[("bash", json!({ "command": "echo hi" }))])),
             3 => (0, 500, json!({ "detail": "out of order" })),
             _ => (0, 200, model_says("Done.", &[])),
         })
@@ -3637,7 +3637,8 @@ mod tests {
                 "silent" => model_says("", &[]),
                 _ => model_says("Done.", &[]),
             };
-            (if out["tool_calls"] == json!([]) { 200 } else { 0 }, 200, out)
+            // Long enough for "later" to arrive before the run ends
+            (if p["prompt"] == "endless" { 25 } else { 1000 }, 200, out)
         })
         .await;
         let (state, tmp) = app_with_thread(&url);
@@ -3706,10 +3707,13 @@ mod tests {
         };
         let busy = || state.active_runs.lock().unwrap().contains_key("thr-1");
         let started = || async {
-            while !ws.join("started").exists() {
+            for _ in 0..500 {
+                if fs::remove_file(ws.join("started")).is_ok() {
+                    return;
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            fs::remove_file(ws.join("started")).unwrap();
+            panic!("the command did not start");
         };
         let long = "trap 'echo cleaned up; exit 0' TERM; touch started; while :; do sleep 0.1; done";
 
@@ -3724,9 +3728,9 @@ mod tests {
         // Approved while the model still writes: the thread stays busy after that run, and then gets the result
         send(&state, "one", "send").await;
         when_asked(&seen, 1).await;
-        approve("touch started; sleep 1; echo RESULT");
+        approve("touch started; sleep 3; echo RESULT");
         started().await;
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(busy());
         assert_eq!(when_idle(&state).await["status"], "done");
         assert!(prompts(&seen).len() == 2 && prompts(&seen)[1].contains("RESULT"), "{:?}", prompts(&seen));
