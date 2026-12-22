@@ -496,26 +496,32 @@ pub fn persist_cli_session(
     let _ = write_private_json(&cli_sessions_dir().join(format!("{id}.json")), &rec);
 }
 
+/// All saved sessions, newest first. A file is only read when the caller gets that far.
+fn saved_sessions() -> impl Iterator<Item = Value> {
+    let mut files: Vec<(SystemTime, PathBuf)> = fs::read_dir(cli_sessions_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .map(|e| (e.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), e.path()))
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files
+        .into_iter()
+        .filter_map(|(_, path)| serde_json::from_str::<Value>(&fs::read_to_string(path).ok()?).ok())
+        .filter(|s| s.get("id").is_some())
+}
+
 pub fn list_cli_sessions(limit: usize) -> Vec<Value> {
-    let dir = cli_sessions_dir();
-    let Ok(entries) = fs::read_dir(dir) else { return Vec::new(); };
-    let mut items = Vec::new();
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let mtime = entry.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
-        if let Ok(raw) = fs::read_to_string(&p) {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if val.get("id").is_some() {
-                    items.push((mtime, val));
-                }
-            }
-        }
-    }
-    items.sort_by(|a, b| b.0.cmp(&a.0));
-    items.into_iter().take(limit).map(|(_, v)| v).collect()
+    saved_sessions().take(limit).collect()
+}
+
+/// The newest session that ran in this folder.
+pub fn last_session_in(folder: &Path) -> Option<Value> {
+    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let folder = real(folder);
+    // Older versions saved a relative `-w` as it was typed. That can be any folder.
+    saved_sessions().find(|s| s["cwd"].as_str().map(Path::new).is_some_and(|cwd| cwd.is_absolute() && real(cwd) == folder))
 }
 
 // --- Git helpers ---

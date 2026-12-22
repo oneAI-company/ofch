@@ -211,3 +211,29 @@ fn the_exit_code_says_how_a_run_ended() {
         assert_eq!(last_event(&out)["type"], "done");
     }
 }
+
+#[test]
+fn continue_stays_in_this_folder() {
+    let s = Setup::new(vec![answer("Fine.")]);
+    let history = |t: &str| json!([{ "role": "user", "parts": [{ "text": t }] }, { "role": "model", "parts": [{ "text": "ok" }] }]);
+    s.save_session("typed", ".", 5, history("an older version saved this path as it was typed"));
+    for i in 0..25 {
+        s.save_session(&format!("other-{i}"), "/somewhere/else", 10 + i, history("other project"));
+    }
+    let out = s.run(&["exec", "-c", "go on"]);
+    assert_eq!((out.status.code(), s.requests().len()), (Some(2), 0), "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("No saved session in this folder"));
+
+    s.save_session("old", s.dir.join("project").to_str().unwrap(), 900, history("older"));
+    s.save_session("mine", s.dir.join("project").to_str().unwrap(), 500, history("this project"));
+    assert!(s.run(&["exec", "-c", "go on"]).status.success());
+    assert_eq!(s.requests()[0]["contents"][0]["parts"][0]["text"], "this project");
+    assert_eq!(s.requests()[0]["thread_id"], "mine");
+
+    // The folder counts, not how it was written
+    fs::create_dir(s.dir.join("project/sub")).unwrap();
+    std::os::unix::fs::symlink(s.dir.join("project/sub"), s.dir.join("link")).unwrap();
+    assert!(s.run(&["exec", "-w", "sub", "start here"]).status.success());
+    assert!(s.run(&["exec", "-w", s.dir.join("link").to_str().unwrap(), "-c", "go on"]).status.success());
+    assert_eq!(s.requests()[2]["thread_id"], s.requests()[1]["thread_id"]);
+}

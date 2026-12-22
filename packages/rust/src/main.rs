@@ -12,7 +12,7 @@ use config::{
     active_provider_label, api_base_url, base64_encode, capture_git_snapshot, clear_local_keys,
     clear_session, cli_sessions_dir, detect_gcloud_project, discover_skills,
     extract_meaningful_commands, fetch_gcloud_access_token, fmt_usd_short, format_savings_compact,
-    get_git_info, index_workspace_files, list_cli_sessions, load_config, load_local_keys,
+    get_git_info, index_workspace_files, last_session_in, list_cli_sessions, load_config, load_local_keys,
     load_session, make_session_id, mime_for_path, notify_completion, org_vault_summary,
     persist_cli_session, print_git_diff, resolve_byok_headers, resolve_savings_policy,
     restore_git_snapshot, save_config_key, save_local_keys, save_session,
@@ -1843,7 +1843,7 @@ fn print_help(theme: &Theme) {
         "\n{}  {} {}  {}\n\n\
 {}\n\
   {}                               Start interactive session\n\
-  {}               Resume most recent session\n\
+  {}               Continue the last session in this folder\n\
   {}                      Pick a previous session to resume\n\
   {}                         Sign in to One AI Cloud (opens browser)\n\
   {}                        Clear local session credentials\n\
@@ -1857,7 +1857,7 @@ fn print_help(theme: &Theme) {
   {}                   Model ID {}\n\
   {}               auto | low | medium | high | xhigh {}\n\
   {}              Workspace directory {}\n\
-  {}                     Continue most recent saved session\n\
+  {}                     Continue the last session in this folder\n\
   {}                           Choose a saved session interactively\n\
   {}                             Emit newline-delimited JSON events\n\
   {}                     Theme ID (synced with Desktop: light, dark, dracula, catppuccin-mocha, one-dark-pro, tokyo-night, gruvbox-dark, or custom)\n\
@@ -2079,6 +2079,8 @@ fn run_cli(args: Vec<String>) -> i32 {
         }
     }
 
+    // A saved session needs the full path, or `-c` cannot find it later
+    opts.workspace = std::path::absolute(&opts.workspace).unwrap_or(opts.workspace);
     if opts.confirm_bash && (opts.json_mode || !io::stdin().is_terminal()) {
         eprintln!("--confirm needs a terminal to ask in, so it can't be used with --json or piped input. Nothing was run.");
         process::exit(2);
@@ -2097,9 +2099,14 @@ fn run_cli(args: Vec<String>) -> i32 {
 
     let mut resumed: Option<Value> = None;
     if opts.continue_session {
-        let all = list_cli_sessions(20);
-        let cwd_s = opts.workspace.display().to_string();
-        resumed = all.iter().find(|r| r["cwd"].as_str() == Some(cwd_s.as_str())).or_else(|| all.first()).cloned();
+        resumed = last_session_in(&opts.workspace);
+        if resumed.is_none() && !prompt.is_empty() {
+            eprintln!("No saved session in this folder, so there is nothing to continue. Nothing was run.");
+            return 2;
+        }
+        if resumed.is_none() {
+            eprintln!("No saved session in this folder yet. This is a new one.");
+        }
     } else if opts.resume_session && io::stdin().is_terminal() {
         let saved = list_cli_sessions(9);
         if !saved.is_empty() {
