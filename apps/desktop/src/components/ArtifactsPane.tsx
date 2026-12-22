@@ -1,6 +1,7 @@
 import { useEffect, useId, useMemo, useState } from "react";
 import { Check, Code2, Copy, ExternalLink, Eye, FileText, Trash2 } from "lucide-react";
 import { api, openExternalUrl } from "../lib/api";
+import { THEME_CHANGE_EVENT } from "../lib/themes";
 import type { ArtifactDetail, ArtifactMeta } from "../lib/types";
 import { Markdown } from "./Markdown";
 
@@ -17,6 +18,13 @@ function MermaidDiagram({ source }: { source: string }) {
   const uid = useId().replace(/:/g, "");
   const [svg, setSvg] = useState("");
   const [err, setErr] = useState("");
+  const [themeRev, setThemeRev] = useState(0);
+
+  useEffect(() => {
+    const onThemeChange = () => setThemeRev((n) => n + 1);
+    window.addEventListener(THEME_CHANGE_EVENT, onThemeChange);
+    return () => window.removeEventListener(THEME_CHANGE_EVENT, onThemeChange);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -24,18 +32,21 @@ function MermaidDiagram({ source }: { source: string }) {
       try {
         const mod = await import("mermaid");
         const m = mod.default;
+        const cs = getComputedStyle(document.documentElement);
+        const cssVar = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
         m.initialize({
           startOnLoad: false,
           securityLevel: "strict",
           theme: "base",
           themeVariables: {
-            background: "#f6f6f2",
-            primaryColor: "#fbfbf8",
-            primaryTextColor: "#141917",
-            primaryBorderColor: "#154236",
-            lineColor: "#154236",
-            secondaryColor: "#ebede8",
-            tertiaryColor: "#f6f6f2",
+            background: cssVar("--bg-page", "#f6f6f2"),
+            primaryColor: cssVar("--bg-paper", "#fbfbf8"),
+            primaryTextColor: cssVar("--ink-primary", "#141917"),
+            primaryBorderColor: cssVar("--accent-pine", "#154236"),
+            lineColor: cssVar("--accent-pine", "#154236"),
+            secondaryColor: cssVar("--bg-white", "#ebede8"),
+            tertiaryColor: cssVar("--bg-page", "#f6f6f2"),
+            textColor: cssVar("--ink-primary", "#141917"),
             fontFamily: "Plus Jakarta Sans, sans-serif",
           },
         });
@@ -54,7 +65,7 @@ function MermaidDiagram({ source }: { source: string }) {
     return () => {
       cancelled = true;
     };
-  }, [source, uid]);
+  }, [source, uid, themeRev]);
 
   if (err) {
     return (

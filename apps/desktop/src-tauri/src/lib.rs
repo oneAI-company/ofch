@@ -118,6 +118,17 @@ fn open_in_editor(path: String, handle: tauri::State<'_, RuntimeHandle>) -> Resu
 }
 
 #[tauri::command]
+fn open_themes_folder(handle: tauri::State<'_, RuntimeHandle>) -> Result<String, String> {
+    let dir = &handle.state.store.themes_dir;
+    let _ = std::fs::create_dir_all(dir);
+    Command::new("open")
+        .arg(dir)
+        .spawn()
+        .map_err(|e| format!("Failed to open themes folder: {e}"))?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
@@ -239,6 +250,7 @@ pub fn run() {
             get_ipc_token,
             get_ipc_config,
             open_in_editor,
+            open_themes_folder,
             open_external_url,
             set_ui_zoom,
             pick_folder

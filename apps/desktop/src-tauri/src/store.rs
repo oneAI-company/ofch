@@ -257,6 +257,10 @@ pub fn default_settings() -> Map<String, Value> {
     m.insert("show_cost_savings".into(), json!(true));
     m.insert("savings_baseline".into(), Value::String("both".into()));
     m.insert("theme".into(), Value::String("light".into()));
+    m.insert("custom_themes".into(), json!([]));
+    m.insert("font_sans".into(), Value::String("jakarta".into()));
+    m.insert("font_mono".into(), Value::String("ibm-plex".into()));
+    m.insert("ui_density".into(), Value::String("default".into()));
     m.insert("telemetry".into(), json!(false));
     m.insert(
         "cloud_url".into(),
@@ -292,6 +296,7 @@ pub fn default_settings() -> Map<String, Value> {
 pub struct DeskStore {
     pub data_dir: PathBuf,
     pub sessions_dir: PathBuf,
+    pub themes_dir: PathBuf,
     settings_path: PathBuf,
     state_path: PathBuf,
     vault: LocalSecretVault,
@@ -313,6 +318,9 @@ impl DeskStore {
         let sessions_dir = data_dir.join("sessions");
         let _ = fs::create_dir_all(&sessions_dir);
         enforce_private_dir_perms(&sessions_dir);
+        let themes_dir = data_dir.join("themes");
+        let _ = fs::create_dir_all(&themes_dir);
+        enforce_private_dir_perms(&themes_dir);
         let settings_path = data_dir.join("settings.json");
         let state_path = data_dir.join("state.json");
 
@@ -325,6 +333,7 @@ impl DeskStore {
             vault: LocalSecretVault::new(use_os_keychain, vault_dir),
             data_dir,
             sessions_dir,
+            themes_dir,
             settings_path,
             state_path,
             lock: Mutex::new(()),
@@ -419,6 +428,18 @@ impl DeskStore {
         {
             merged.insert("vertex_project".into(), Value::String(detect_gcloud_project()));
         }
+        let custom = ofch_core::themes::load_merged_custom_themes(
+            &self.themes_dir,
+            merged.get("custom_themes"),
+        );
+        merged.insert(
+            "custom_themes".into(),
+            Value::Array(custom.into_iter().map(|t| t.to_json()).collect()),
+        );
+        merged.insert(
+            "themes_dir".into(),
+            Value::String(self.themes_dir.to_string_lossy().to_string()),
+        );
         merged
     }
 
@@ -446,6 +467,18 @@ impl DeskStore {
         {
             merged.insert("vertex_project".into(), Value::String(detect_gcloud_project()));
         }
+        let custom = ofch_core::themes::load_merged_custom_themes(
+            &self.themes_dir,
+            merged.get("custom_themes"),
+        );
+        merged.insert(
+            "custom_themes".into(),
+            Value::Array(custom.into_iter().map(|t| t.to_json()).collect()),
+        );
+        merged.insert(
+            "themes_dir".into(),
+            Value::String(self.themes_dir.to_string_lossy().to_string()),
+        );
         if mask_keys {
             let signed_in = !merged
                 .get("cloud_token")
@@ -497,7 +530,11 @@ impl DeskStore {
             cur.remove(*sk);
         }
         for (k, v) in patch {
-            if k.ends_with("_set") || k == "cloud_signed_in" || k == "keychain_protected" {
+            if k.ends_with("_set")
+                || k == "cloud_signed_in"
+                || k == "keychain_protected"
+                || k == "themes_dir"
+            {
                 continue;
             }
             if SECRET_KEYS.contains(&k.as_str()) {
@@ -506,6 +543,45 @@ impl DeskStore {
                         self.vault.set(k, s);
                     }
                 }
+                continue;
+            }
+            if k == "custom_themes" {
+                let sanitized = ofch_core::themes::sanitize_custom_themes_array(v);
+                ofch_core::themes::sync_themes_dir(&self.themes_dir, &sanitized);
+                cur.insert(
+                    k.clone(),
+                    Value::Array(sanitized.into_iter().map(|t| t.to_json()).collect()),
+                );
+                continue;
+            }
+            if k == "theme" {
+                cur.insert(k.clone(), ofch_core::themes::sanitize_theme_id_value(v));
+                continue;
+            }
+            if k == "font_sans" {
+                let valid = match v.as_str() {
+                    Some("jakarta" | "inter" | "system" | "editorial") => v.as_str().unwrap(),
+                    _ => "jakarta",
+                };
+                cur.insert(k.clone(), Value::String(valid.into()));
+                continue;
+            }
+            if k == "font_mono" {
+                let valid = match v.as_str() {
+                    Some("ibm-plex" | "jetbrains" | "fira-code" | "geist-mono" | "system-mono") => {
+                        v.as_str().unwrap()
+                    }
+                    _ => "ibm-plex",
+                };
+                cur.insert(k.clone(), Value::String(valid.into()));
+                continue;
+            }
+            if k == "ui_density" {
+                let valid = match v.as_str() {
+                    Some("compact" | "default" | "comfortable") => v.as_str().unwrap(),
+                    _ => "default",
+                };
+                cur.insert(k.clone(), Value::String(valid.into()));
                 continue;
             }
             cur.insert(k.clone(), v.clone());
@@ -1066,6 +1142,101 @@ mod tests {
         st["daily_spend"]["date"] = json!("2020-01-01");
         atomic_write_json(&store.state_path, &st).unwrap();
         assert_eq!(store.today_spend_usd(), 0.0);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_custom_themes_persistence_and_sanitization() {
+        let tmp = std::env::temp_dir().join(format!("oneai-themes-{}", random_hex(4)));
+        let store = DeskStore::new(Some(tmp.clone()));
+
+        let initial = store.get_settings(true);
+        assert_eq!(initial.get("theme").and_then(|v| v.as_str()), Some("light"));
+        assert_eq!(
+            initial.get("custom_themes").and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(0)
+        );
+
+        let mut patch = Map::new();
+        patch.insert("theme".into(), json!("custom-midnight"));
+        patch.insert(
+            "custom_themes".into(),
+            json!([
+                {
+                    "id": "custom-midnight",
+                    "name": "Midnight Forest",
+                    "mode": "dark",
+                    "description": "Custom dark theme",
+                    "tokens": {
+                        "bg_page": "#0F1412",
+                        "bg_paper": "#161E1B",
+                        "bg_white": "#1D2824",
+                        "ink_primary": "#F2F5F3",
+                        "ink_secondary": "#C9D3CE",
+                        "ink_muted": "#8A9891",
+                        "border_primary": "#2D3C36",
+                        "accent_pine": "#6CE0B3",
+                        "accent_error": "#E07A6B"
+                    }
+                },
+                {
+                    "id": "bad-css-injection",
+                    "name": "Evil Theme",
+                    "mode": "dark",
+                    "tokens": {
+                        "bg_page": "red; background: url(https://evil.test)",
+                        "bg_paper": "#111",
+                        "bg_white": "#222",
+                        "ink_primary": "#fff",
+                        "ink_secondary": "#ccc",
+                        "ink_muted": "#999",
+                        "border_primary": "#333",
+                        "accent_pine": "#0f0",
+                        "accent_error": "#f00"
+                    }
+                }
+            ]),
+        );
+
+        let updated = store.update_settings(&patch);
+        assert_eq!(
+            updated.get("theme").and_then(|v| v.as_str()),
+            Some("custom-midnight")
+        );
+        let themes = updated
+            .get("custom_themes")
+            .and_then(|v| v.as_array())
+            .expect("custom_themes array");
+        assert_eq!(themes.len(), 1);
+        assert_eq!(themes[0]["id"].as_str(), Some("custom-midnight"));
+        assert_eq!(themes[0]["tokens"]["bg_page"].as_str(), Some("#0f1412"));
+
+        let reloaded = DeskStore::new(Some(tmp.clone())).get_settings(true);
+        assert_eq!(
+            reloaded.get("theme").and_then(|v| v.as_str()),
+            Some("custom-midnight")
+        );
+        assert_eq!(
+            reloaded.get("custom_themes").and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(1)
+        );
+        // Saved custom theme is also materialized as a drop-in JSON file in themes/
+        assert!(store.themes_dir.join("custom-midnight.json").exists());
+
+        // Dropping an external dotfiles JSON file into themes/ is automatically discovered
+        fs::write(
+            store.themes_dir.join("dotfiles-ember.json"),
+            r##"{"name":"Dotfiles Ember","mode":"dark","tokens":{"bg_page":"#161210","bg_paper":"#1e1815","bg_white":"#28201c","ink_primary":"#f5ebe0","ink_secondary":"#d4c3b2","ink_muted":"#968473","border_primary":"#3f332c","accent_pine":"#f08c4b","accent_error":"#e05252"}}"##,
+        )
+        .unwrap();
+        let after_drop = store.get_settings(true);
+        let arr = after_drop
+            .get("custom_themes")
+            .and_then(|v| v.as_array())
+            .expect("custom_themes");
+        assert_eq!(arr.len(), 2);
+        assert!(arr.iter().any(|t| t["id"].as_str() == Some("custom-dotfiles-ember")));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

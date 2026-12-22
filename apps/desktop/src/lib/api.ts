@@ -91,6 +91,7 @@ export const api = {
   getSettings: () => req<DeskSettings>("/api/settings"),
   patchSettings: (patch: Partial<DeskSettings>) =>
     req<DeskSettings>("/api/settings", { method: "PATCH", body: JSON.stringify(patch) }),
+  reloadThemes: () => req<DeskSettings>("/api/themes/reload", { method: "POST" }),
 
   listProjects: () => req<Project[]>("/api/projects"),
   addProject: (path: string, name?: string) =>
@@ -342,6 +343,12 @@ export async function nativeOpenEditor(path: string): Promise<void> {
   if (!isTauri()) return;
   const { invoke } = await import("@tauri-apps/api/core");
   await invoke("open_in_editor", { path });
+}
+
+export async function nativeOpenThemesFolder(): Promise<string | null> {
+  if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string>("open_themes_folder");
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

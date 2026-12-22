@@ -8,3 +8,4 @@
 pub mod diag;
 pub mod provider;
 pub mod signing;
+pub mod themes;
