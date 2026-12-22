@@ -4,6 +4,8 @@ import { openExternalUrl } from "../lib/api";
 import type { CloudStatus, DeskSettings, ModelSpec } from "../lib/types";
 import { FlatSelect } from "./FlatSelect";
 import { ThemeStudio } from "./ThemeStudio";
+import { UpdateSettings } from "./UpdateCard";
+import type { Updater } from "../hooks/useUpdater";
 
 export type SettingsTab = "general" | "themes";
 
@@ -12,6 +14,7 @@ interface SettingsModalProps {
   models: ModelSpec[];
   cloudStatus: CloudStatus | null;
   initialTab?: SettingsTab;
+  updater: Updater;
   onSave: (patch: Partial<DeskSettings>) => Promise<void>;
   onThemePatch: (patch: Partial<DeskSettings>) => Promise<void>;
   onReloadThemes: () => Promise<void>;
@@ -27,6 +30,7 @@ export function SettingsModal({
   models,
   cloudStatus,
   initialTab = "general",
+  updater,
   onSave,
   onThemePatch,
   onReloadThemes,
@@ -369,6 +373,8 @@ export function SettingsModal({
             onChange={(e) => setForm({ ...form, trust_mode: e.target.checked })}
           />
         </label>
+
+        <UpdateSettings updater={updater} />
 
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", paddingTop: 14, borderTop: "1px solid var(--border-secondary)" }}>
           <span style={{ fontFamily: "var(--font-mono)", fontSize: 12.5, color: "var(--accent-pine)" }}>

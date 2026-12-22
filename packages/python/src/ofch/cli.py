@@ -21,7 +21,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from . import __version__, update_check
 
 DEFAULT_API_URL = "https://ofch.oneai.company"
 DEFAULT_MODEL = "gemini-4-neon"
@@ -297,6 +297,16 @@ def cmd_run(prompt: str, *, model: str, effort: str, workspace: str, max_turns: 
 
 def main(argv: list[str] | None = None) -> int:
     args_in = list(sys.argv[1:] if argv is None else argv)
+    if any(a in ("-h", "--help", "-v", "--version") for a in args_in):
+        return _dispatch(args_in)
+    update_check.start()
+    try:
+        return _dispatch(args_in)
+    finally:
+        update_check.show()
+
+
+def _dispatch(args_in: list[str]) -> int:
     if args_in and args_in[0] in ("login", "logout", "status"):
         cmd = args_in[0]
         if cmd == "login":

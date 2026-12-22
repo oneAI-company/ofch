@@ -41,6 +41,8 @@ import { PromoteAutopilotModal } from "./components/PromoteAutopilotModal";
 import { computeOnboardingState } from "./lib/onboarding";
 import { RemoteModal } from "./components/RemoteModal";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
+import { UpdateCard } from "./components/UpdateCard";
+import { useUpdater } from "./hooks/useUpdater";
 import { Sidebar } from "./components/Sidebar";
 import { StepChecklist } from "./components/StepChecklist";
 import { Stream } from "./components/Stream";
@@ -1770,6 +1772,7 @@ export default function App() {
       ? selectedTurn
       : activeThread?.turns || 0;
 
+  const updater = useUpdater(runningThreads.length);
   const isRunning = activeThread?.status === "running";
   const isWaiting = !isRunning && (activeThread?.timers || []).length > 0;
   const isFocusSplit = !sidebarOpen && !inspectorOpen && !voiceOpen;
@@ -3103,6 +3106,7 @@ export default function App() {
           models={models}
           cloudStatus={cloudStatus}
           initialTab={settingsTab}
+          updater={updater}
           onSave={async (patch) => {
             const updated = await api.patchSettings(patch);
             setSettings(updated);
@@ -3263,6 +3267,9 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* Settings has its own update row, and the card would cover its save button. */}
+      {!settingsOpen && <UpdateCard updater={updater} runningTasks={runningThreads.length} />}
 
       {toast && <div className="toast">{toast}</div>}
     </div>

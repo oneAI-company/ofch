@@ -3157,6 +3157,74 @@ button { background: none; border: 0; padding: 0; cursor: pointer; }
   font-weight: 500;
 }
 
+/* ── Update card ─────────────────────────────────────────────────────────── */
+.update-card {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 190;
+  width: 368px;
+  max-width: calc(100vw - 44px);
+  overflow: hidden;
+  background: var(--bg-page);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 18px 48px rgba(20, 25, 23, 0.18);
+  animation: updateIn 0.42s var(--ease-calm);
+}
+.update-meter {
+  display: block;
+  width: 100%;
+  padding: 14px 18px 12px;
+  background: var(--accent-pine-soft);
+  border-bottom: 1px solid var(--border-secondary);
+}
+.update-meter circle { fill: var(--accent-pine); opacity: 0.2; transition: opacity 0.3s; }
+.update-meter circle.is-on { opacity: 1; }
+.update-meter.is-waiting circle { animation: updateWave 1.7s ease-in-out infinite; }
+.update-body { padding: 16px 20px 18px; }
+.update-eyebrow {
+  display: flex;
+  justify-content: space-between;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-pine);
+}
+.update-title { margin: 5px 0 0; font-family: var(--font-serif); font-weight: 400; font-size: 23px; line-height: 1.2; }
+.update-detail { margin: 7px 0 0; font-size: 13.5px; line-height: 1.5; color: var(--ink-muted); }
+.update-notes { margin: 11px 0 0; padding: 0; list-style: none; font-size: 13.5px; line-height: 1.45; color: var(--ink-secondary); }
+.update-notes li { position: relative; padding-left: 15px; }
+.update-notes li + li { margin-top: 5px; }
+.update-notes li::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0.55em;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent-pine);
+}
+.update-actions { display: flex; align-items: center; gap: 18px; margin-top: 16px; }
+.update-settings {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  flex-wrap: wrap;
+  padding: 10px 0;
+  border-top: 1px solid var(--border-secondary);
+}
+@keyframes updateIn { from { opacity: 0; transform: translateY(14px); } }
+@keyframes updateWave { 50% { opacity: 0.85; } }
+@media (prefers-reduced-motion: reduce) {
+  .update-card,
+  .update-meter.is-waiting circle { animation: none; }
+}
+
 /* ── Inline Stream Artifact Links (Flat Hairline Rows) ───────────────────── */
 .stream-artifacts {
   display: flex;

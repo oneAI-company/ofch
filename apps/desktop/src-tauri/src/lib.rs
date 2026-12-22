@@ -15,6 +15,7 @@ pub mod skills;
 pub mod store;
 pub mod timers;
 pub mod transport;
+pub mod updates;
 pub mod voice;
 
 use crate::server::AppState;
@@ -245,7 +246,9 @@ pub fn run() {
     };
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(handle)
+        .manage(updates::FoundUpdate::default())
         .invoke_handler(tauri::generate_handler![
             get_ipc_token,
             get_ipc_config,
@@ -253,7 +256,10 @@ pub fn run() {
             open_themes_folder,
             open_external_url,
             set_ui_zoom,
-            pick_folder
+            pick_folder,
+            updates::check_for_update,
+            updates::install_update,
+            updates::restart_app
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::Destroyed = event {

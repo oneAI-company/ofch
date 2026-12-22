@@ -7,6 +7,8 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -1483,6 +1485,136 @@ async function runTurnLoop(prompt, opts, state) {
   return true;
 }
 
+// ── Update notice ───────────────────────────────────────────────────────────
+// Asks oneai.company once a day which version is current. The npm, PyPI and Rust CLIs share the
+// cached answer. The feed only supplies version numbers; the update commands are fixed in here.
+const UPDATE_FEED_URL = "https://oneai.company/updates/ofch.json";
+const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const UPDATE_RETRY_MS = 60 * 60 * 1000;
+const UPDATE_CHANNELS = ["npm", "pypi", "crates", "github"];
+
+let updateChecksOn = false;
+let updateNoticeShown = false;
+let updateRequest = null;
+
+const updateCachePath = () => path.join(configDir(), "update-check.json");
+
+function parseVersion(value) {
+  const m = /^(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/.exec(typeof value === "string" ? value : "");
+  return m ? m.slice(1).map(Number) : null;
+}
+
+function isNewerVersion(candidate, current) {
+  const a = parseVersion(candidate);
+  const b = parseVersion(current);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i];
+  return false;
+}
+
+function readUpdateCache() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(updateCachePath(), "utf8"));
+    return raw && typeof raw === "object" ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeUpdateCache(cache) {
+  try {
+    fs.mkdirSync(configDir(), { recursive: true, mode: 0o700 });
+    const tmp = `${updateCachePath()}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(cache) + "\n", { mode: 0o600 });
+    fs.renameSync(tmp, updateCachePath());
+  } catch {
+    // A read-only home only means we ask again next time.
+  }
+}
+
+function startUpdateCheck(args) {
+  updateChecksOn =
+    IS_ERR_TTY &&
+    !process.env.CI &&
+    !process.env.OFCH_NO_UPDATE_CHECK &&
+    !process.env.NO_UPDATE_NOTIFIER &&
+    args[0] !== "exec" &&
+    !args.includes("--json");
+  if (!updateChecksOn) return;
+  process.on("exit", () => showUpdateNotice(process.stderr));
+
+  const cache = readUpdateCache();
+  const now = Date.now();
+  const wait = Number(cache.next_check_ms) - now;
+  if (wait > 0 && wait <= UPDATE_INTERVAL_MS) return;
+
+  const save = (latest, wait) => {
+    updateRequest = null;
+    writeUpdateCache({ next_check_ms: now + wait, latest });
+  };
+  const failed = () => updateRequest && save(cache.latest || {}, UPDATE_RETRY_MS);
+  // node:https instead of fetch: destroy() also drops a connection that is still opening, so an
+  // unreachable network cannot keep a finished command waiting.
+  const url = process.env.OFCH_UPDATE_FEED_URL || UPDATE_FEED_URL;
+  try {
+    updateRequest = (url.startsWith("http:") ? http : https).get(url, { headers: { "User-Agent": `ofch-npm/${VERSION}` }, timeout: 3000 }, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => {
+        body += chunk;
+        if (body.length > 65_536) res.destroy();
+      });
+      res.on("error", failed);
+      res.on("end", () => {
+        try {
+          if (res.statusCode !== 200) throw new Error(`HTTP ${res.statusCode}`);
+          const { cli } = JSON.parse(body);
+          save(Object.fromEntries(UPDATE_CHANNELS.filter((c) => parseVersion(cli[c])).map((c) => [c, cli[c]])), UPDATE_INTERVAL_MS);
+        } catch {
+          failed();
+        }
+      });
+    });
+    updateRequest.on("timeout", () => updateRequest?.destroy(new Error("timeout")));
+    updateRequest.on("error", failed);
+  } catch {
+    failed();
+  }
+}
+
+/** Never keep a finished command waiting for the update check. */
+function endUpdateCheck() {
+  const pending = updateRequest;
+  updateRequest = null;
+  pending?.destroy();
+}
+
+function updateCommand(scriptPath = process.argv[1] || "") {
+  let file = scriptPath;
+  try {
+    file = fs.realpathSync(scriptPath);
+  } catch {
+    // Keep the path as given.
+  }
+  const where = file.replaceAll("\\", "/");
+  if (where.includes("/_npx/")) return "npx @oneai-company/ofch@latest";
+  if (where.includes("/.bun/")) return "bun add -g @oneai-company/ofch@latest";
+  if (/\/\.?pnpm\//.test(where)) return "pnpm add -g @oneai-company/ofch@latest";
+  return "npm i -g @oneai-company/ofch@latest";
+}
+
+function showUpdateNotice(stream) {
+  if (!updateChecksOn || updateNoticeShown) return;
+  const latest = readUpdateCache().latest?.npm;
+  if (!isNewerVersion(latest, VERSION)) return;
+  updateNoticeShown = true;
+  const c = Boolean(stream.isTTY) && !process.env.NO_COLOR && process.env.TERM !== "dumb";
+  stream.write(
+    `\n${accent("▌", c)} ${bold("Update available", c)}  ${dim(`${VERSION} →`, c)} ${bold(accent(latest, c), c)}\n` +
+      `${accent("▌", c)} ${updateCommand()}\n\n`,
+  );
+}
+
 async function cmdRun(prompt, opts, initialState = null) {
   const state = initialState || { contents: [], turnState: {}, baseThinking: "", spentUsd: 0, totalTurns: 0 };
   const ok = await runTurnLoop(prompt, opts, state);
@@ -1939,6 +2071,7 @@ async function cmdInteractive(opts, initialRecord = null) {
   if (!opts.effort) opts.effort = initialRecord?.effort || "auto";
 
   printWelcomeBanner(sess, opts, cwd, initialRecord);
+  showUpdateNotice(process.stdout);
 
   let state = initialRecord
     ? hydrateStateFromRecord(initialRecord)
@@ -2216,6 +2349,7 @@ ${bold("Options")}
 
 ${bold("Environment")}
   ${dim("OFCH_API_URL")}                       One AI Cloud base URL ${dim(`(default: ${DEFAULT_API_URL})`)}
+  ${dim("OFCH_NO_UPDATE_CHECK=1")}             Don't look for new versions once a day
   ${dim("ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY")}  Optional transient BYOK keys
 `);
 }
@@ -2230,6 +2364,7 @@ async function main() {
     console.log(`ofch ${VERSION}`);
     return;
   }
+  startUpdateCheck(args);
   if (args[0] === "login") {
     await cmdLogin({ noBrowser: args.includes("--no-browser") });
     return;
@@ -2321,7 +2456,7 @@ async function main() {
   await cmdRun(prompt, opts, initialState);
 }
 
-main().catch((err) => {
+main().finally(endUpdateCheck).catch((err) => {
   console.error(`${red("✗", USE_ERR_COLOR)} ${err?.message || String(err)}`);
   process.exit(1);
 });

@@ -4,6 +4,7 @@
 mod config;
 mod tier3;
 mod ui;
+mod update;
 
 use config::{
     active_provider_label, api_base_url, base64_encode, capture_git_snapshot, clear_local_keys,
@@ -1296,6 +1297,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
     }
     let resumed_meta = resumed.as_ref().map(|r| (r.get("title").and_then(|v| v.as_str()).unwrap_or(""), r.get("spent_usd").and_then(|v| v.as_f64()).unwrap_or(0.0)));
     print_welcome_banner(sess.as_ref(), &opts, &theme, resumed_meta);
+    update::show(&theme, true);
 
     let mut state = resumed.as_ref().map(SessionState::from_record).unwrap_or_else(SessionState::fresh);
     let mut history: Vec<String> = Vec::new();
@@ -1658,6 +1660,7 @@ fn print_help(theme: &Theme) {
   {}                         Show this help\n\n\
 {}\n\
   {}                       One AI Cloud base URL {}\n\
+  {}             Don't look for new versions once a day\n\
   {}  Optional transient BYOK keys\n",
         badge1(theme, c),
         bold("OFCH", c),
@@ -1697,50 +1700,65 @@ fn print_help(theme: &Theme) {
         bold("Environment", c),
         dim("OFCH_API_URL", c),
         dim(&format!("(default: {DEFAULT_API_URL})"), c),
+        dim("OFCH_NO_UPDATE_CHECK=1", c),
         dim("ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY", c),
     );
 }
 
+fn saved_theme() -> Theme {
+    let name = ofch_core::themes::read_shared_active_theme()
+        .or_else(|| load_config().get("theme").and_then(|v| v.as_str()).map(String::from))
+        .unwrap_or_else(|| "dark".to_string());
+    find_theme(&name)
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    update::start(&args);
+    let ok = run_cli(args);
+    update::show(&saved_theme(), false);
+    if !ok {
+        process::exit(1);
+    }
+}
+
+/// Returns false when the task failed.
+fn run_cli(args: Vec<String>) -> bool {
     let saved_cfg = load_config();
-    let saved_theme = ofch_core::themes::read_shared_active_theme()
-        .or_else(|| saved_cfg.get("theme").and_then(|v| v.as_str()).map(String::from))
-        .unwrap_or_else(|| "dark".to_string());
-    let mut theme = find_theme(&saved_theme);
+    let mut theme = saved_theme();
 
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_help(&theme);
-        return;
+        return true;
     }
     if args.iter().any(|a| a == "-v" || a == "--version") {
         println!("ofch {VERSION}");
-        return;
+        return true;
     }
     if let Some(first) = args.first().map(|s| s.as_str()) {
         match first {
             "login" => {
                 cmd_login(args.iter().any(|a| a == "--no-browser"), &theme);
-                return;
+                return true;
             }
             "logout" => {
                 let c = stdout_color();
                 if clear_session() { println!("{} Logged out.", accent("✓", &theme, c)); }
                 else { println!("{}", dim("No active session.", c)); }
-                return;
+                return true;
             }
-            "status" => { print_status(&theme); return; }
-            "doctor" => { cmd_doctor(&theme); return; }
-            "keys" => { cmd_keys(&theme); return; }
-            "account" => { print_account(&theme); return; }
+            "status" => { print_status(&theme); return true; }
+            "doctor" => { cmd_doctor(&theme); return true; }
+            "keys" => { cmd_keys(&theme); return true; }
+            "account" => { print_account(&theme); return true; }
             "check" => {
                 let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 tier3::print_diagnostics(&cwd, &theme);
-                return;
+                return true;
             }
             "mcp" => {
                 tier3::cmd_mcp(&args[1..], &theme);
-                return;
+                return true;
             }
             "acp" => {
                 let mut acp_opts = RunOpts {
@@ -1783,7 +1801,7 @@ fn main() {
                         Err("OFCH step failed (details on stderr)".to_string())
                     }
                 });
-                return;
+                return true;
             }
             _ => {}
         }
@@ -1875,13 +1893,11 @@ fn main() {
         } else {
             print_help(&theme);
         }
-        return;
+        return true;
     }
 
     let mut state = resumed.as_ref().map(SessionState::from_record).unwrap_or_else(SessionState::fresh);
-    if !run_turn_loop(&prompt, &mut opts, &mut state, &theme) {
-        process::exit(1);
-    }
+    run_turn_loop(&prompt, &mut opts, &mut state, &theme)
 }
 
 #[cfg(test)]
