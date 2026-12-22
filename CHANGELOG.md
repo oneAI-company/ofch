@@ -2,6 +2,13 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.4.0
+
+- Follows the rules in your CLAUDE.md and AGENTS.md
+- On a Mac, a CLI sandbox now protects your key files
+- MCP servers with a browser login now work in the CLI
+- npm and pipx now install the full native CLI
+
 ## 0.3.0
 
 - Twelve themes, plus a studio to build your own
