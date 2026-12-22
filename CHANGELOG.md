@@ -2,6 +2,11 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.4.1
+
+- Looks for updates every hour instead of once a day
+- The Mac app also checks soon after your Mac wakes up
+
 ## 0.4.0
 
 - Follows the rules in your CLAUDE.md and AGENTS.md
