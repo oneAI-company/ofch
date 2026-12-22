@@ -54,12 +54,27 @@ pub fn load_servers() -> Map<String, Value> {
 }
 
 pub fn save_servers(servers: &Map<String, Value>) -> Result<(), String> {
-    let p = config_path();
-    let target = fs::canonicalize(&p).unwrap_or(p);
+    write_servers(&config_path(), servers)
+}
+
+/// People edit this file by hand. When it cannot be read, writing would delete every server in it.
+fn write_servers(p: &Path, servers: &Map<String, Value>) -> Result<(), String> {
+    let target = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut root = match fs::read_to_string(&target) {
+        Ok(raw) if !raw.trim().is_empty() => match serde_json::from_str::<Value>(&raw) {
+            Ok(Value::Object(root)) if root.contains_key("mcpServers") => root,
+            Ok(Value::Object(_)) => Map::new(),
+            Ok(_) => return Err(format!("{} does not hold a list of servers. Fix it first, nothing was changed.", target.display())),
+            Err(e) => return Err(format!("{} has a mistake in it ({e}). Fix it first, nothing was changed.", target.display())),
+        },
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", target.display())),
+        _ => Map::new(),
+    };
+    root.insert("mcpServers".into(), Value::Object(servers.clone()));
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let body = serde_json::to_string_pretty(&json!({ "mcpServers": servers })).map_err(|e| e.to_string())? + "\n";
+    let body = serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())? + "\n";
     fs::write(&target, body).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -480,6 +495,30 @@ pub fn remove_old_answers(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mistake_in_the_file_never_costs_the_saved_servers() {
+        let dir = std::env::temp_dir().join(format!("ofch-mcp-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("mcp.json");
+        let one = json!({ "new": { "url": "https://a.example/mcp" } }).as_object().unwrap().clone();
+
+        for broken in ["{ \"mcpServers\": { \"old\": { \"url\": \"https://b.example\" }, } }", "[]"] {
+            fs::write(&p, broken).unwrap();
+            assert!(write_servers(&p, &one).unwrap_err().contains("nothing was changed"));
+            assert_eq!(fs::read_to_string(&p).unwrap(), broken);
+        }
+
+        fs::write(&p, r#"{ "$schema": "x", "mcpServers": { "old": {} } }"#).unwrap();
+        write_servers(&p, &one).unwrap();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(saved, json!({ "$schema": "x", "mcpServers": one }));
+
+        fs::remove_file(&p).unwrap();
+        write_servers(&p, &one).unwrap();
+        assert!(p.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn finds_the_answer_in_an_event_stream() {

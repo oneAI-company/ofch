@@ -1270,7 +1270,8 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 }
                 let spin_text = truncate_visible(&format!("{} {}", bold("bash", ec), dim(&label, ec)), max_cols.saturating_sub(14), ec);
                 let run_spin = RefCell::new(Some(Spinner::start(spin_text.clone(), theme, opts.json_mode)));
-                let dirty_before = if opts.auto_check { Some(tier3::snapshot_dirty_files(&opts.workspace)) } else { None };
+                let own_wrap: &[String] = if opts.trust { &[] } else { &sandbox_wrap };
+                let dirty_before = if opts.auto_check { Some(tier3::snapshot_dirty_files(&opts.workspace, own_wrap)) } else { None };
                 let timeout = tc.pointer("/args/timeout_seconds").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
                 let wrap: &[String] = if opts.trust { &[] } else { &sandbox_wrap };
                 trusted.store(opts.trust, Ordering::Relaxed);
@@ -1315,8 +1316,9 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 // Smart post-edit diagnostics (0ms on read turns, 0 tokens when clean)
                 if let Some(ref before) = dirty_before {
                     if code == 0 {
-                        let after = tier3::snapshot_dirty_files(&opts.workspace);
-                        if let Some(errs) = tier3::maybe_run_post_edit_diagnostics(&opts.workspace, before, &after, if opts.trust { &[] } else { &sandbox_wrap }) {
+                        let own_wrap: &[String] = if opts.trust { &[] } else { &sandbox_wrap };
+                        let after = tier3::snapshot_dirty_files(&opts.workspace, own_wrap);
+                        if let Some(errs) = tier3::maybe_run_post_edit_diagnostics(&opts.workspace, before, &after, own_wrap) {
                             output = format!("{output}\n\n{errs}");
                         }
                     }

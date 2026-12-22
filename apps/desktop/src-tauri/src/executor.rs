@@ -2103,17 +2103,18 @@ pub async fn run_thin_turn_loop(
                     let tn = turn_num;
 
                     tokio::task::spawn_blocking(move || {
-                        let dirty_before = ofch_core::diag::snapshot_dirty_files(&ws_c);
+                        let own_wrap = sandbox_wrap(&data_c, &ro_c, trust_now);
+                        let dirty_before = ofch_core::diag::snapshot_dirty_files(&ws_c, &own_wrap);
                         let (rc, mut out_s, timed_out) = exec_bash_scrubbed(&cmd_c, &ws_c, &home_c, &logs_c, &data_c, &ro_c, &env_c, tout, trust_now, answers_c.as_deref(), &abort_c, &|tail| {
                             on_ev_c(json!({ "type": "tool_output", "turn": tn, "tail": tail, "ts": utc_now_iso() }));
                         });
                         if rc == 0 && !timed_out {
-                            let dirty_after = ofch_core::diag::snapshot_dirty_files(&ws_c);
+                            let dirty_after = ofch_core::diag::snapshot_dirty_files(&ws_c, &own_wrap);
                             if let Some(errs) = ofch_core::diag::maybe_run_post_edit_diagnostics(
                                 &ws_c,
                                 &dirty_before,
                                 &dirty_after,
-                                &sandbox_wrap(&data_c, &ro_c, trust_now),
+                                &own_wrap,
                             ) {
                                 out_s = format!("{out_s}\n\n{errs}");
                             }
