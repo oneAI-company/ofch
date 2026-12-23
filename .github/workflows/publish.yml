@@ -153,6 +153,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Build the Bubblewrap that goes into the Linux binary
+        if: runner.os == 'Linux'
+        run: |
+          sh scripts/build-bwrap.sh "$RUNNER_TEMP/bwrap"
+          echo "OFCH_BWRAP=$RUNNER_TEMP/bwrap/bwrap" >> "$GITHUB_ENV"
       - name: Build stripped native Rust binary
         run: cargo build --release --target ${{ matrix.target }} -p ofch
       - name: Hand the binary to the npm and PyPI jobs
@@ -171,6 +176,10 @@ jobs:
           # scripts/install.sh downloads this name, and the update notice sends people there
           tar -czf "ofch-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" ofch
           gh release upload "${GITHUB_REF_NAME}" "${{ matrix.asset }}" "ofch-${{ matrix.target }}.tar.gz" --clobber
+          if [ -n "${OFCH_BWRAP:-}" ]; then
+            # The licence of Bubblewrap asks for this
+            gh release upload "${GITHUB_REF_NAME}" "$RUNNER_TEMP"/bwrap/bubblewrap-*.tar.xz "$RUNNER_TEMP/bwrap/bubblewrap-LICENSE.txt" --clobber
+          fi
 
   macos-app:
     needs: check
