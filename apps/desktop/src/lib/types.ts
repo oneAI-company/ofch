@@ -151,6 +151,14 @@ export interface Project {
   last_workspace_mode?: "local" | "worktree";
 }
 
+export interface OrgProviderSummary {
+  ids: string[];
+  labels: string[];
+  has_keyless: boolean;
+  vertex_wif_project?: string | null;
+  bedrock_oidc_region?: string | null;
+}
+
 export interface CloudStatus {
   signed_in: boolean;
   /** Signed in before, but the session has ended */
@@ -160,6 +168,8 @@ export interface CloudStatus {
   cloud_url: string;
   admin_url: string;
   use_managed_llm: boolean;
+  org_providers?: OrgProviderSummary | null;
+  org_error?: string | null;
   user: { email: string; name: string; role: string } | null;
   org: {
     id: string;
@@ -195,10 +205,27 @@ export interface CloudStatus {
     };
     providers?: {
       gemini?: { enabled?: boolean; key_configured?: boolean };
-      vertex?: { enabled?: boolean; sa_configured?: boolean; project?: string; location?: string };
+      vertex?: {
+        enabled?: boolean;
+        auth_mode?: "wif" | "sa_json" | string;
+        sa_configured?: boolean;
+        wif_configured?: boolean;
+        wif_provider?: string;
+        impersonate_sa?: string;
+        project?: string;
+        location?: string;
+      };
       anthropic?: { enabled?: boolean; key_configured?: boolean };
       openai?: { enabled?: boolean; key_configured?: boolean };
-      bedrock?: { enabled?: boolean; key_configured?: boolean; region?: string };
+      bedrock?: {
+        enabled?: boolean;
+        auth_mode?: "oidc" | "api_key" | string;
+        key_configured?: boolean;
+        oidc_configured?: boolean;
+        role_arn?: string;
+        audience?: string;
+        region?: string;
+      };
       allowed_models?: string[];
       voice_addon_enabled?: boolean;
     };

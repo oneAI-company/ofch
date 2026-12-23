@@ -143,6 +143,7 @@ export default function App() {
   const [cloudLoaded, setCloudLoaded] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const wasSignedInRef = useRef(false);
+  const [confirmProviderChoice, setConfirmProviderChoice] = useState(false);
   const [cloudAgents, setCloudAgents] = useState<AutopilotAgent[]>([]);
   const openSignInScreen = () => {
     setSettingsOpen(false);
@@ -3223,6 +3224,7 @@ export default function App() {
             setSettings(await api.getSettings());
             setSettingsOpen(false);
             setOnboardingDismissed(false);
+            setConfirmProviderChoice(false);
             await refreshCloud();
             notify("Signed out of One AI Cloud");
           }}
@@ -3240,7 +3242,9 @@ export default function App() {
       )}
 
       {!daemonError && settings && cloudLoaded && !onboardingDismissed && (() => {
-        const ob = computeOnboardingState(settings, cloudStatus);
+        const ob = computeOnboardingState(settings, cloudStatus, {
+          requireProviderConfirmation: confirmProviderChoice,
+        });
         if (!ob.needsOnboarding) return null;
         return (
           <OnboardingScreen
@@ -3248,7 +3252,9 @@ export default function App() {
             settings={settings}
             cloudStatus={cloudStatus}
             hasExistingThreads={threads.length > 0}
+            onSignInStarted={() => setConfirmProviderChoice(true)}
             onAuthComplete={async () => {
+              setConfirmProviderChoice(true);
               setSettings(await api.getSettings());
               await refreshCloud();
               notify("Signed in to One AI Cloud");
@@ -3260,18 +3266,23 @@ export default function App() {
             onSaveSettings={async (patch) => {
               const updated = await api.patchSettings(patch);
               setSettings(updated);
+              setConfirmProviderChoice(false);
               await refreshCloud();
               const liveModels = await api.models().catch(() => null);
               if (liveModels && liveModels.length > 0) setModels(liveModels);
               notify("Provider configured: ready to run");
             }}
             onSignOut={async () => {
+              setConfirmProviderChoice(false);
               await api.cloudSignOut();
               setSettings(await api.getSettings());
               await refreshCloud();
               notify("Signed out");
             }}
-            onSkip={() => setOnboardingDismissed(true)}
+            onSkip={() => {
+              setConfirmProviderChoice(false);
+              setOnboardingDismissed(true);
+            }}
           />
         );
       })()}

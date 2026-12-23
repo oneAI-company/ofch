@@ -2964,11 +2964,33 @@ async fn h_cloud_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     let cloud_url = CloudClient::resolve_base_url(&s);
     let has_token = !s.get("cloud_token").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty();
     // 401 means that the session has ended. Any other error says nothing about the session
-    let (org_detail, session_expired, org_lookup_failed) = match state.cloud.fetch_org(&s).await {
-        Ok(org) => (org, false, false),
-        Err(e) => (None, e.status == 401, e.status != 401),
+    let (org_detail, session_expired, org_error) = if has_token {
+        match state.cloud.fetch_org(&s).await {
+            Ok(opt) => {
+                if cfg!(debug_assertions) {
+                    let prov_summary = opt
+                        .as_ref()
+                        .and_then(|o| o.get("providers"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    eprintln!(
+                        "[cloud] fetch_org ok (org_id={}) providers={}",
+                        s.get("cloud_org_id").and_then(|v| v.as_str()).unwrap_or(""),
+                        prov_summary
+                    );
+                }
+                (opt, false, None)
+            }
+            Err(e) => {
+                eprintln!("[cloud] fetch_org failed (HTTP {}): {}", e.status, e.message);
+                (None, e.status == 401, Some(e.message))
+            }
+        }
+    } else {
+        (None, false, None)
     };
     let signed_in = has_token && !session_expired;
+    let org_lookup_failed = org_error.is_some() && !session_expired;
     let user = if signed_in {
         json!({
             "email": s.get("cloud_user_email").and_then(|v| v.as_str()).unwrap_or(""),
@@ -2978,6 +3000,7 @@ async fn h_cloud_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     } else {
         Value::Null
     };
+    let org_providers = ofch_core::provider::summarize_org_providers(org_detail.as_ref()).to_json();
     let org = org_detail.unwrap_or_else(|| {
         if signed_in {
             json!({
@@ -2997,6 +3020,8 @@ async fn h_cloud_status(State(state): State<Arc<AppState>>) -> Json<Value> {
         "use_managed_llm": s.get("cloud_use_managed_llm").and_then(|v| v.as_bool()).unwrap_or(true),
         "user": user,
         "org": org,
+        "org_providers": org_providers,
+        "org_error": org_error,
     }))
 }
 

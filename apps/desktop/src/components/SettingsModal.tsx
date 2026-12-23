@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Palette, Plug, Sliders } from "lucide-react";
 import { openExternalUrl } from "../lib/api";
+import { resolveOrgProviderSummary } from "../lib/onboarding";
 import type { CloudStatus, DeskSettings, ModelSpec } from "../lib/types";
 import { FlatSelect } from "./FlatSelect";
 import { McpSettings } from "./McpSettings";
@@ -203,16 +204,32 @@ export function SettingsModal({
               )}
             </div>
 
-          {cloudStatus?.signed_in && (
-            <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 13.5 }}>
-              <span>Use Organization Secret Vault (zero raw provider keys stored on this Mac)</span>
-              <input
-                type="checkbox"
-                checked={Boolean(form.cloud_use_managed_llm)}
-                onChange={(e) => setForm({ ...form, cloud_use_managed_llm: e.target.checked })}
-              />
-            </label>
-          )}
+          {cloudStatus?.signed_in && (() => {
+            const { labels: orgProviders } = resolveOrgProviderSummary(cloudStatus);
+            return (
+              <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, fontSize: 13.5 }}>
+                <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                  <span>Use Organization provider setup (zero raw provider keys stored on this Mac)</span>
+                  <span
+                    style={{
+                      fontFamily: "var(--font-mono)",
+                      fontSize: 12,
+                      color: orgProviders.length > 0 ? "var(--accent-pine)" : "var(--ink-muted)",
+                    }}
+                  >
+                    {orgProviders.length > 0
+                      ? `Active in workspace: ${orgProviders.join(", ")}`
+                      : "No workspace provider configured yet in Admin Console"}
+                  </span>
+                </span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(form.cloud_use_managed_llm)}
+                  onChange={(e) => setForm({ ...form, cloud_use_managed_llm: e.target.checked })}
+                />
+              </label>
+            );
+          })()}
         </div>
 
         <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 12 }}>

@@ -220,20 +220,7 @@ pub fn fetch_gcloud_access_token() -> String {
 }
 
 pub fn org_vault_summary(org: Option<&Value>) -> Vec<&'static str> {
-    let mut active = Vec::new();
-    let Some(prov) = org.and_then(|o| o.get("providers")) else {
-        return active;
-    };
-    let flag = |p: &str, k: &str| {
-        prov.get(p).and_then(|x| x.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false)
-            && prov.get(p).and_then(|x| x.get(k)).and_then(|v| v.as_bool()).unwrap_or(false)
-    };
-    if flag("vertex", "sa_configured") { active.push("vertex"); }
-    if flag("gemini", "key_configured") { active.push("gemini"); }
-    if flag("anthropic", "key_configured") { active.push("anthropic"); }
-    if flag("openai", "key_configured") { active.push("openai"); }
-    if flag("bedrock", "key_configured") { active.push("bedrock"); }
-    active
+    ofch_core::provider::summarize_org_providers(org).ids
 }
 
 pub fn provider_for_model(model: &str) -> &'static str {
@@ -362,18 +349,18 @@ pub fn summarize_local_providers() -> Vec<String> {
 pub fn active_provider_label(model: &str, org: Option<&Value>, theme: &Theme, c: bool) -> String {
     let keys = load_local_keys();
     let prov = provider_for_model(model);
-    let vault = org_vault_summary(org);
+    let org_summary = ofch_core::provider::summarize_org_providers(org);
     match prov {
         "anthropic" => {
             if !env_non_empty("ANTHROPIC_API_KEY").is_empty() { return format!("{} {}", accent("Anthropic", theme, c), dim("(env ANTHROPIC_API_KEY)", c)); }
             if !key_str(&keys, "anthropic_api_key").is_empty() { return format!("{} {}", accent("Anthropic", theme, c), dim("(local key)", c)); }
-            if vault.contains(&"anthropic") { return format!("{} {}", accent("Anthropic", theme, c), dim("(Org Vault)", c)); }
+            if org_summary.contains("anthropic") { return format!("{} {}", accent("Anthropic", theme, c), dim("(Org Vault)", c)); }
             format!("{} {}", amber("none", c), dim("— run /keys", c))
         }
         "openai" => {
             if !env_non_empty("OPENAI_API_KEY").is_empty() { return format!("{} {}", accent("OpenAI", theme, c), dim("(env OPENAI_API_KEY)", c)); }
             if !key_str(&keys, "openai_api_key").is_empty() { return format!("{} {}", accent("OpenAI", theme, c), dim("(local key)", c)); }
-            if vault.contains(&"openai") { return format!("{} {}", accent("OpenAI", theme, c), dim("(Org Vault)", c)); }
+            if org_summary.contains("openai") { return format!("{} {}", accent("OpenAI", theme, c), dim("(Org Vault)", c)); }
             format!("{} {}", amber("none", c), dim("— run /keys", c))
         }
         "bedrock" => {
@@ -387,7 +374,17 @@ pub fn active_provider_label(model: &str, org: Option<&Value>, theme: &Theme, c:
             if !key_str(&keys, "bedrock_api_key").is_empty() {
                 return format!("{} {}", accent("AWS Bedrock", theme, c), dim(&format!("(local key · {reg})"), c));
             }
-            if vault.contains(&"bedrock") { return format!("{} {}", accent("AWS Bedrock", theme, c), dim("(Org Vault)", c)); }
+            if org_summary.contains("bedrock") {
+                if let Some(oidc_reg) = &org_summary.bedrock_oidc_region {
+                    let meta = if oidc_reg.is_empty() {
+                        "(Org IAM OIDC)".to_string()
+                    } else {
+                        format!("(Org IAM OIDC · {oidc_reg})")
+                    };
+                    return format!("{} {}", accent("AWS Bedrock", theme, c), dim(&meta, c));
+                }
+                return format!("{} {}", accent("AWS Bedrock", theme, c), dim("(Org Vault)", c));
+            }
             format!("{} {}", amber("none", c), dim("— run /keys", c))
         }
         _ => {
@@ -397,9 +394,14 @@ pub fn active_provider_label(model: &str, org: Option<&Value>, theme: &Theme, c:
                 let k = key_str(&keys, "vertex_project");
                 if !k.is_empty() { k } else { env_non_empty("VERTEX_PROJECT") }
             };
-            if explicit_proj.is_empty() && (vault.contains(&"vertex") || vault.contains(&"gemini")) {
-                let v = if vault.contains(&"vertex") { "Vertex AI" } else { "Gemini API" };
-                return format!("{} {}", accent(v, theme, c), dim("(Org Vault)", c));
+            if explicit_proj.is_empty() && (org_summary.contains("vertex") || org_summary.contains("gemini")) {
+                if org_summary.contains("vertex") {
+                    if let Some(wif_proj) = &org_summary.vertex_wif_project {
+                        return format!("{} {}", accent("Vertex AI", theme, c), dim(&format!("(Org WIF · {wif_proj})"), c));
+                    }
+                    return format!("{} {}", accent("Vertex AI", theme, c), dim("(Org Vault)", c));
+                }
+                return format!("{} {}", accent("Gemini API", theme, c), dim("(Org Vault)", c));
             }
             let proj = detect_gcloud_project();
             if !proj.is_empty() && !fetch_gcloud_access_token().is_empty() {
@@ -1054,5 +1056,28 @@ mod snapshot_tests {
         let plan = plan_undo(&dir, &[], &[(before, after)]).unwrap();
         assert!(plan.is_empty() && plan.incomplete);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn org_vault_summary_uses_shared_ofch_core_parser() {
+        let org = serde_json::json!({
+            "providers": {
+                "vertex": {
+                    "enabled": true,
+                    "auth_mode": "wif",
+                    "project": "two-bed-one-gpu",
+                    "wif_configured": true,
+                    "sa_configured": false
+                },
+                "bedrock": {
+                    "enabled": true,
+                    "auth_mode": "oidc",
+                    "region": "eu-central-1",
+                    "oidc_configured": true,
+                    "key_configured": false
+                }
+            }
+        });
+        assert_eq!(org_vault_summary(Some(&org)), vec!["vertex", "bedrock"]);
     }
 }

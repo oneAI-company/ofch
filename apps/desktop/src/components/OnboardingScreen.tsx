@@ -1,11 +1,18 @@
-import { useEffect, useState } from "react";
-import { Check, ExternalLink, KeyRound, RefreshCw, ShieldCheck } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Check, ExternalLink, KeyRound, Laptop, RefreshCw, ShieldCheck } from "lucide-react";
 import { api, openExternalUrl } from "../lib/api";
 import { OFFICIAL_CLOUD_URL, type OnboardingState } from "../lib/onboarding";
 import type { CloudStatus, DeskSettings } from "../lib/types";
 import { FlatSelect } from "./FlatSelect";
 
 type LocalProviderTab = "anthropic" | "openai" | "gemini" | "vertex" | "bedrock";
+type ProviderSource = "org" | "local" | "manual";
+
+function defaultProviderSource(ob: OnboardingState): ProviderSource {
+  if (ob.hasOrgVaultKey) return "org";
+  if (ob.hasLocalKey) return "local";
+  return "manual";
+}
 
 const VERTEX_LOCATIONS = [
   { value: "global", label: "global (Recommended)", meta: "all Gemini models" },
@@ -30,6 +37,7 @@ interface OnboardingScreenProps {
   settings: DeskSettings;
   cloudStatus: CloudStatus | null;
   hasExistingThreads: boolean;
+  onSignInStarted?: () => void;
   onAuthComplete: () => Promise<void>;
   onRefreshCloud: () => Promise<void>;
   onSaveSettings: (patch: Partial<DeskSettings>) => Promise<void>;
@@ -42,6 +50,7 @@ export function OnboardingScreen({
   settings,
   cloudStatus,
   hasExistingThreads,
+  onSignInStarted,
   onAuthComplete,
   onRefreshCloud,
   onSaveSettings,
@@ -57,6 +66,10 @@ export function OnboardingScreen({
   const [authError, setAuthError] = useState("");
 
   // Step 2: Provider setup state
+  const [selectedSource, setSelectedSource] = useState<ProviderSource>(() =>
+    defaultProviderSource(onboarding),
+  );
+  const userPickedSourceRef = useRef(false);
   const [providerTab, setProviderTab] = useState<LocalProviderTab>("anthropic");
   const [apiKey, setApiKey] = useState("");
   const [vertexProject, setVertexProject] = useState(settings.vertex_project || "");
@@ -72,6 +85,7 @@ export function OnboardingScreen({
     setStartingAuth(true);
     try {
       const res = await api.cloudDeviceStart(OFFICIAL_CLOUD_URL);
+      onSignInStarted?.();
       setDeviceCode(res.device_code);
       setUserCode(res.user_code);
       setVerifyUrl(res.verification_uri);
@@ -125,6 +139,35 @@ export function OnboardingScreen({
     window.addEventListener("focus", handleFocus);
     return () => window.removeEventListener("focus", handleFocus);
   }, [onboarding.step, onRefreshCloud]);
+
+  // Keep the default choice synced with newly detected org/local providers until the user picks manually
+  useEffect(() => {
+    if (onboarding.step !== "provider") {
+      userPickedSourceRef.current = false;
+      return;
+    }
+    if (!userPickedSourceRef.current) {
+      setSelectedSource(defaultProviderSource(onboarding));
+      return;
+    }
+    if (selectedSource === "local" && !onboarding.hasLocalKey) {
+      setSelectedSource(defaultProviderSource(onboarding));
+    }
+  }, [onboarding.step, onboarding.hasOrgVaultKey, onboarding.hasLocalKey, selectedSource]);
+
+  function selectSource(src: ProviderSource) {
+    userPickedSourceRef.current = true;
+    setSelectedSource(src);
+    setProviderError("");
+  }
+
+  function handleChoiceKeyDown(e: React.KeyboardEvent<HTMLDivElement>, src: ProviderSource) {
+    if (e.target !== e.currentTarget) return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      selectSource(src);
+    }
+  }
 
   async function handleRecheckVault() {
     setCheckingVault(true);
@@ -212,6 +255,8 @@ export function OnboardingScreen({
   }
 
   const adminUrl = cloudStatus?.admin_url || `${OFFICIAL_CLOUD_URL}/admin`;
+  const orgName = cloudStatus?.org?.name || "your workspace";
+  const orgError = (cloudStatus?.org_error || "").trim();
   const userRole = cloudStatus?.user?.role || "member";
   const isOrgAdmin = userRole === "owner" || userRole === "admin";
 
@@ -247,7 +292,7 @@ export function OnboardingScreen({
               </span>
               <span className="onboarding-step-sep">/</span>
               <span className={`onboarding-step ${onboarding.step === "provider" ? "is-active" : ""}`}>
-                02 Connect key
+                02 Choose provider
               </span>
             </div>
           </div>
@@ -364,219 +409,413 @@ export function OnboardingScreen({
                     Sign out
                   </button>
                 </div>
-                <div className="onboarding-kicker">STEP 02 OF 02 · PROVIDER CREDENTIALS</div>
-                <h1 className="onboarding-title">Connect a provider key.</h1>
+                <div className="onboarding-kicker">STEP 02 OF 02 · CHOOSE PROVIDER</div>
+                <h1 className="onboarding-title">
+                  {onboarding.hasOrgVaultKey || onboarding.hasLocalKey
+                    ? "Choose how to connect."
+                    : "Connect a provider."}
+                </h1>
                 <p className="onboarding-sub">
-                  No active provider key is configured yet. Choose your{" "}
-                  <strong>Organization Vault</strong> (recommended: zero keys on this Mac) or save
-                  a personal key to macOS Keychain.
+                  {onboarding.hasOrgVaultKey && onboarding.hasLocalKey ? (
+                    <>
+                      We see an active organization setup for <strong>{orgName}</strong> and a local
+                      setup on this Mac. Choose which one to use, or enter a personal API key.
+                    </>
+                  ) : onboarding.hasOrgVaultKey ? (
+                    <>
+                      We see an active organization setup for <strong>{orgName}</strong>. Continue
+                      with your workspace setup, or enter a personal API key instead.
+                    </>
+                  ) : orgError ? (
+                    <>
+                      We couldn&apos;t load organization settings for <strong>{orgName}</strong>.
+                      Sign out and sign back in to refresh your session
+                      {onboarding.hasLocalKey
+                        ? ", or use your detected local setup below."
+                        : ", or enter a personal API key below."}
+                    </>
+                  ) : onboarding.hasLocalKey ? (
+                    <>
+                      No organization provider is configured yet for <strong>{orgName}</strong>, but
+                      we detected a local setup on this Mac. Use it now, set up your organization in
+                      Admin Console, or enter another API key.
+                    </>
+                  ) : (
+                    <>
+                      No organization or local provider is configured yet. Set up your{" "}
+                      <strong>Organization Console</strong> (recommended: zero raw keys on this Mac)
+                      or enter a personal API key below.
+                    </>
+                  )}
                 </p>
               </div>
 
               {providerError && <div className="onboarding-error">{providerError}</div>}
 
-              {/* Option 1: Organization Secret Vault */}
-              <section className="onboarding-option">
-                <div className="onboarding-option-head">
-                  <div>
-                    <div className="onboarding-option-kicker">
-                      <ShieldCheck size={13} />
-                      <span>OPTION A · RECOMMENDED · ZERO RAW KEYS ON THIS MAC</span>
+              <div
+                className="onboarding-choices"
+                role="radiogroup"
+                aria-label="Provider connection source"
+              >
+                {/* Choice 1: Organization Setup (WIF / IAM OIDC / Secret Vault) */}
+                <div
+                  role="radio"
+                  aria-checked={selectedSource === "org"}
+                  tabIndex={0}
+                  className={`onboarding-choice ${selectedSource === "org" ? "is-selected" : ""}`}
+                  onClick={() => selectSource("org")}
+                  onKeyDown={(e) => handleChoiceKeyDown(e, "org")}
+                >
+                  <div className="onboarding-choice-top">
+                    <span
+                      className={`onboarding-radio ${selectedSource === "org" ? "is-selected" : ""}`}
+                      aria-hidden="true"
+                    />
+                    <div className="onboarding-choice-body">
+                      <div className="onboarding-choice-head">
+                        <div>
+                          <div className="onboarding-option-kicker">
+                            <ShieldCheck size={13} />
+                            <span>RECOMMENDED · ZERO RAW KEYS ON THIS MAC</span>
+                          </div>
+                          <h2 className="onboarding-choice-title">
+                            {onboarding.hasOrgVaultKey
+                              ? "Use organization setup"
+                              : "Organization Vault & Federation"}
+                          </h2>
+                        </div>
+                        {onboarding.hasOrgVaultKey ? (
+                          <span className="onboarding-pill-ok">Ready</span>
+                        ) : orgError ? (
+                          <span className="onboarding-pill-muted">Could not verify</span>
+                        ) : (
+                          <span className="onboarding-pill-muted">Not configured</span>
+                        )}
+                      </div>
+
+                      {onboarding.hasOrgVaultKey && (
+                        <div className="onboarding-choice-detected">
+                          <span>Active in {orgName}:</span>{" "}
+                          <strong>{onboarding.orgProviderSummary}</strong>
+                        </div>
+                      )}
+
+                      {!onboarding.hasOrgVaultKey && orgError && (
+                        <div className="onboarding-error" style={{ marginTop: 2 }}>
+                          Could not load organization providers ({orgError}). Click Check again or
+                          Sign out and sign back in.
+                        </div>
+                      )}
+
+                      <p className="onboarding-option-desc">
+                        {onboarding.hasOrgVaultKey
+                          ? onboarding.hasKeylessOrgProvider
+                            ? "Uses your workspace's keyless federation (GCP WIF / AWS IAM OIDC) or Secret Vault. Zero raw keys stored on this Mac."
+                            : "Uses your workspace's configured provider vault in Admin Console. Zero raw keys stored on this Mac."
+                          : isOrgAdmin
+                            ? "Configure keyless GCP WIF, AWS IAM OIDC, or provider API keys once in Admin Console so every device runs with zero raw keys on disk."
+                            : "Ask your workspace admin to configure a provider in Admin Console, then click Check again."}
+                      </p>
+
+                      <div
+                        className="onboarding-choice-inline-actions"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {onboarding.hasOrgVaultKey ? (
+                          <>
+                            <button
+                              type="button"
+                              className="onboarding-link-btn"
+                              onClick={() => openExternalUrl(adminUrl)}
+                            >
+                              Manage in Admin Console ↗
+                            </button>
+                            <button
+                              type="button"
+                              className="onboarding-link-btn"
+                              disabled={checkingVault}
+                              onClick={handleRecheckVault}
+                            >
+                              {checkingVault ? "Checking…" : "Refresh"}
+                            </button>
+                          </>
+                        ) : selectedSource !== "org" ? (
+                          <>
+                            <button
+                              type="button"
+                              className="onboarding-link-btn"
+                              onClick={() => openExternalUrl(adminUrl)}
+                            >
+                              Open Admin Console ↗
+                            </button>
+                            <button
+                              type="button"
+                              className="onboarding-link-btn"
+                              disabled={checkingVault}
+                              onClick={handleRecheckVault}
+                            >
+                              {checkingVault ? "Checking…" : "Check again"}
+                            </button>
+                          </>
+                        ) : null}
+                      </div>
                     </div>
-                    <h2 className="onboarding-option-title">Organization Secret Vault</h2>
                   </div>
-                  {onboarding.hasOrgVaultKey && (
-                    <span className="onboarding-pill-ok">Vault ready</span>
-                  )}
                 </div>
-                <p className="onboarding-option-desc">
-                  {onboarding.hasOrgVaultKey
-                    ? "Your workspace already has provider keys configured in GCP Secret Manager. Switch this Mac to Organization Vault mode with zero local keys."
-                    : isOrgAdmin
-                      ? "Store your Anthropic, OpenAI, Gemini API, Vertex AI, or Bedrock credentials once in Admin Console (GCP Secret Manager). Every device runs with zero raw keys on disk."
-                      : "Ask your workspace admin to add a provider key in Admin Console, then click Check again: or add a personal key below."}
-                </p>
-                <div className="onboarding-option-actions">
-                  {onboarding.hasOrgVaultKey ? (
-                    <button
-                      type="button"
-                      className="send-btn"
-                      disabled={saving}
-                      onClick={handleUseOrgVault}
-                    >
-                      {saving ? "Switching…" : "Use Organization Vault →"}
-                    </button>
-                  ) : (
-                    <>
+
+                {/* Choice 2: Detected local setup on this Mac */}
+                {onboarding.hasLocalKey && (
+                  <div
+                    role="radio"
+                    aria-checked={selectedSource === "local"}
+                    tabIndex={0}
+                    className={`onboarding-choice ${selectedSource === "local" ? "is-selected" : ""}`}
+                    onClick={() => selectSource("local")}
+                    onKeyDown={(e) => handleChoiceKeyDown(e, "local")}
+                  >
+                    <div className="onboarding-choice-top">
+                      <span
+                        className={`onboarding-radio ${selectedSource === "local" ? "is-selected" : ""}`}
+                        aria-hidden="true"
+                      />
+                      <div className="onboarding-choice-body">
+                        <div className="onboarding-choice-head">
+                          <div>
+                            <div className="onboarding-option-kicker">
+                              <Laptop size={13} />
+                              <span>DETECTED ON THIS MAC</span>
+                            </div>
+                            <h2 className="onboarding-choice-title">Use detected local setup</h2>
+                          </div>
+                          <span className="onboarding-pill-ok">Detected</span>
+                        </div>
+                        <div className="onboarding-choice-detected">
+                          <span>Detected locally:</span>{" "}
+                          <strong>{onboarding.localProviderSummary}</strong>
+                        </div>
+                        <p className="onboarding-option-desc">
+                          Run directly with the local credentials already configured on this Mac
+                          instead of your organization setup.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Choice 3: Enter a personal API key or GCP project */}
+                <div
+                  role="radio"
+                  aria-checked={selectedSource === "manual"}
+                  tabIndex={0}
+                  className={`onboarding-choice ${selectedSource === "manual" ? "is-selected" : ""}`}
+                  onClick={() => selectSource("manual")}
+                  onKeyDown={(e) => handleChoiceKeyDown(e, "manual")}
+                >
+                  <div className="onboarding-choice-top">
+                    <span
+                      className={`onboarding-radio ${selectedSource === "manual" ? "is-selected" : ""}`}
+                      aria-hidden="true"
+                    />
+                    <div className="onboarding-choice-body">
+                      <div className="onboarding-choice-head">
+                        <div>
+                          <div className="onboarding-option-kicker">
+                            <KeyRound size={13} />
+                            <span>PERSONAL BYOK · MACOS KEYCHAIN</span>
+                          </div>
+                          <h2 className="onboarding-choice-title">
+                            Enter a personal API key or GCP project
+                          </h2>
+                        </div>
+                      </div>
+                      <p className="onboarding-option-desc">
+                        Connect your own Anthropic, OpenAI, Gemini API, GCP Vertex AI, or AWS
+                        Bedrock credentials on this Mac.
+                      </p>
+
+                      {selectedSource === "manual" && (
+                        <div
+                          className="onboarding-manual-form"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <div className="onboarding-tabs" role="tablist">
+                            {(
+                              [
+                                ["anthropic", "Anthropic"],
+                                ["openai", "OpenAI"],
+                                ["gemini", "Gemini API Key"],
+                                ["vertex", "GCP Vertex AI"],
+                                ["bedrock", "AWS Bedrock"],
+                              ] as const
+                            ).map(([id, label]) => (
+                              <button
+                                key={id}
+                                type="button"
+                                role="tab"
+                                aria-selected={providerTab === id}
+                                className={`onboarding-tab ${providerTab === id ? "is-active" : ""}`}
+                                onClick={() => {
+                                  setProviderTab(id);
+                                  setApiKey("");
+                                  setProviderError("");
+                                }}
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+
+                          {providerTab === "vertex" ? (
+                            <div className="onboarding-vertex-grid">
+                              <label className="field-label">
+                                <span>GCP Project ID (uses local gcloud ADC)</span>
+                                <input
+                                  className="field-input"
+                                  value={vertexProject}
+                                  onChange={(e) => setVertexProject(e.target.value)}
+                                  placeholder="my-gcp-project"
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") void handleSaveLocalProvider();
+                                  }}
+                                />
+                              </label>
+                              <div className="field-label">
+                                <span>Location</span>
+                                <FlatSelect
+                                  variant="field"
+                                  direction="up"
+                                  align="right"
+                                  minMenuWidth={240}
+                                  value={vertexLocation}
+                                  options={VERTEX_LOCATIONS}
+                                  onChange={setVertexLocation}
+                                />
+                              </div>
+                            </div>
+                          ) : providerTab === "bedrock" ? (
+                            <div className="onboarding-vertex-grid">
+                              <label className="field-label">
+                                <span>Amazon Bedrock API Key</span>
+                                <input
+                                  type="password"
+                                  className="field-input"
+                                  value={apiKey}
+                                  onChange={(e) => setApiKey(e.target.value)}
+                                  placeholder="ABSK…"
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") void handleSaveLocalProvider();
+                                  }}
+                                />
+                              </label>
+                              <div className="field-label">
+                                <span>AWS Region</span>
+                                <FlatSelect
+                                  variant="field"
+                                  direction="up"
+                                  align="right"
+                                  minMenuWidth={220}
+                                  value={bedrockRegion}
+                                  options={BEDROCK_REGIONS}
+                                  onChange={setBedrockRegion}
+                                />
+                              </div>
+                            </div>
+                          ) : (
+                            <label className="field-label">
+                              <span>
+                                {providerTab === "anthropic"
+                                  ? "Anthropic API Key"
+                                  : providerTab === "openai"
+                                    ? "OpenAI API Key"
+                                    : "Google AI Studio Gemini API Key"}
+                              </span>
+                              <input
+                                type="password"
+                                className="field-input"
+                                value={apiKey}
+                                onChange={(e) => setApiKey(e.target.value)}
+                                placeholder={
+                                  providerTab === "anthropic"
+                                    ? "sk-ant-…"
+                                    : providerTab === "openai"
+                                      ? "sk-…"
+                                      : "AIza…"
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") void handleSaveLocalProvider();
+                                }}
+                              />
+                            </label>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Single clear step-level action bar */}
+              <div className="onboarding-submit-bar">
+                <span className="onboarding-submit-note">
+                  {selectedSource === "org"
+                    ? "Zero raw keys stored on this Mac · you can switch anytime in Settings."
+                    : selectedSource === "local"
+                      ? "Uses your existing local setup · switch to organization setup anytime in Settings."
+                      : "Stored encrypted in macOS Keychain · never exposed to sandboxed shell commands."}
+                </span>
+                <div className="onboarding-submit-actions">
+                  {selectedSource === "org" ? (
+                    onboarding.hasOrgVaultKey ? (
                       <button
                         type="button"
                         className="send-btn"
-                        onClick={() => openExternalUrl(adminUrl)}
+                        disabled={saving}
+                        onClick={handleUseOrgVault}
                       >
-                        <ExternalLink size={14} />
-                        <span>Open Admin Vault</span>
+                        {saving ? "Activating…" : "Use organization setup →"}
                       </button>
-                      <button
-                        type="button"
-                        className="ghost-btn"
-                        disabled={checkingVault}
-                        onClick={handleRecheckVault}
-                      >
-                        <RefreshCw size={13} />
-                        <span>{checkingVault ? "Checking…" : "I added a key: Check again"}</span>
-                      </button>
-                    </>
-                  )}
-                </div>
-              </section>
-
-              {/* Option 2: Personal Local BYOK Key (macOS Keychain) */}
-              <section className="onboarding-option">
-                <div className="onboarding-option-head">
-                  <div>
-                    <div className="onboarding-option-kicker">
-                      <KeyRound size={13} />
-                      <span>OPTION B · PERSONAL BYOK · MACOS KEYCHAIN</span>
-                    </div>
-                    <h2 className="onboarding-option-title">Use your own key on this Mac</h2>
-                  </div>
-                </div>
-
-                {onboarding.hasLocalKey && (
-                  <div className="onboarding-local-ready">
-                    <span>
-                      Detected local setup: <strong>{onboarding.localProviderSummary}</strong>
-                    </span>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="ghost-btn"
+                          disabled={checkingVault}
+                          onClick={handleRecheckVault}
+                        >
+                          <RefreshCw size={13} />
+                          <span>{checkingVault ? "Checking…" : "Check again"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="send-btn"
+                          onClick={() => openExternalUrl(adminUrl)}
+                        >
+                          <ExternalLink size={14} />
+                          <span>Open Admin Console</span>
+                        </button>
+                      </>
+                    )
+                  ) : selectedSource === "local" ? (
                     <button
                       type="button"
                       className="send-btn"
                       disabled={saving}
                       onClick={handleUseExistingLocalKey}
                     >
-                      {saving ? "Activating…" : "Use this setup now →"}
+                      {saving ? "Activating…" : "Use local setup →"}
                     </button>
-                  </div>
-                )}
-
-                <div className="onboarding-tabs" role="tablist">
-                  {(
-                    [
-                      ["anthropic", "Anthropic"],
-                      ["openai", "OpenAI"],
-                      ["gemini", "Gemini API Key"],
-                      ["vertex", "GCP Vertex AI"],
-                      ["bedrock", "AWS Bedrock"],
-                    ] as const
-                  ).map(([id, label]) => (
+                  ) : (
                     <button
-                      key={id}
                       type="button"
-                      role="tab"
-                      aria-selected={providerTab === id}
-                      className={`onboarding-tab ${providerTab === id ? "is-active" : ""}`}
-                      onClick={() => {
-                        setProviderTab(id);
-                        setApiKey("");
-                        setProviderError("");
-                      }}
+                      className="send-btn"
+                      disabled={saving}
+                      onClick={handleSaveLocalProvider}
                     >
-                      {label}
+                      {saving ? "Saving…" : "Save key & start →"}
                     </button>
-                  ))}
+                  )}
                 </div>
-
-                {providerTab === "vertex" ? (
-                  <div className="onboarding-vertex-grid">
-                    <label className="field-label">
-                      <span>GCP Project ID (uses local gcloud ADC)</span>
-                      <input
-                        className="field-input"
-                        value={vertexProject}
-                        onChange={(e) => setVertexProject(e.target.value)}
-                        placeholder="my-gcp-project"
-                      />
-                    </label>
-                    <div className="field-label">
-                      <span>Location</span>
-                      <FlatSelect
-                        variant="field"
-                        direction="up"
-                        minMenuWidth={220}
-                        value={vertexLocation}
-                        options={VERTEX_LOCATIONS}
-                        onChange={setVertexLocation}
-                      />
-                    </div>
-                  </div>
-                ) : providerTab === "bedrock" ? (
-                  <div className="onboarding-vertex-grid">
-                    <label className="field-label">
-                      <span>Amazon Bedrock API Key</span>
-                      <input
-                        type="password"
-                        className="field-input"
-                        value={apiKey}
-                        onChange={(e) => setApiKey(e.target.value)}
-                        placeholder="ABSK…"
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") void handleSaveLocalProvider();
-                        }}
-                      />
-                    </label>
-                    <div className="field-label">
-                      <span>AWS Region</span>
-                      <FlatSelect
-                        variant="field"
-                        direction="up"
-                        minMenuWidth={200}
-                        value={bedrockRegion}
-                        options={BEDROCK_REGIONS}
-                        onChange={setBedrockRegion}
-                      />
-                    </div>
-                  </div>
-                ) : (
-                  <label className="field-label">
-                    <span>
-                      {providerTab === "anthropic"
-                        ? "Anthropic API Key"
-                        : providerTab === "openai"
-                          ? "OpenAI API Key"
-                          : "Google AI Studio Gemini API Key"}
-                    </span>
-                    <input
-                      type="password"
-                      className="field-input"
-                      value={apiKey}
-                      onChange={(e) => setApiKey(e.target.value)}
-                      placeholder={
-                        providerTab === "anthropic"
-                          ? "sk-ant-…"
-                          : providerTab === "openai"
-                            ? "sk-…"
-                            : "AIza…"
-                      }
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") void handleSaveLocalProvider();
-                      }}
-                    />
-                  </label>
-                )}
-
-                <div className="onboarding-option-actions" style={{ justifyContent: "space-between" }}>
-                  <span style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
-                    Stored encrypted in macOS Keychain · never exposed to sandboxed shell commands.
-                  </span>
-                  <button
-                    type="button"
-                    className="send-btn"
-                    disabled={saving}
-                    onClick={handleSaveLocalProvider}
-                  >
-                    {saving ? "Saving…" : "Save & start →"}
-                  </button>
-                </div>
-              </section>
+              </div>
             </>
           )}
 
