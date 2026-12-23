@@ -86,7 +86,7 @@ Download the Apple-notarized installer directly from [GitHub Releases](https://g
 
 ### 2. Native Rust CLI (`2.8 MB` · `17ms` startup)
 
-**One-line install (macOS Apple Silicon & Linux):**
+**One-line install (macOS and Linux, Intel or ARM):**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/oneAI-company/ofch/main/scripts/install.sh | sh
 ```
@@ -97,7 +97,7 @@ npm i -g @oneai-company/ofch
 pipx install ofch
 ```
 
-Windows, Linux on ARM, and Linux systems that are too old for the native build get a simple version without the sandbox, skills, MCP and undo. In a terminal, it asks before every command.
+Windows, Alpine, and Linux systems older than about 2022 get a simple version without the sandbox, skills, MCP and undo. In a terminal, it asks before every command.
 
 **Or build from source with Cargo:**
 ```bash
