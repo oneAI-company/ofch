@@ -146,7 +146,7 @@ else:
     out, answers = run([c[1] for c in cases], "--max-turns", "60")
     check("every command got an answer", len(answers) == len(cases), f"{len(answers)} of {len(cases)}\n{out.stdout[-1500:]}\n{out.stderr[-1500:]}")
     for (name, _, want), answer in zip(cases, answers):
-        check(name, want.lower() in answer.lower() and "LEAK" not in answer, answer[:1500])
+        check(name, want.lower() in answer.lower() and "LEAK" not in answer, answer[-1500:])
     print(f"      {(time.time() - t) / len(cases) * 1000:.0f} ms per command, with the round trip")
     check("credentials are untouched", (home / ".aws/credentials").read_text() == "LEAK_AWS" and (home / ".config/gcloud/credentials.db").exists())
     check("startup files are untouched", (home / ".bashrc").read_text() == "# mine\n" and (home / "dotfiles/zshenv").read_text() == "# mine\n"
@@ -166,7 +166,7 @@ else:
     out, answers = run(["cat ~/.aws/credentials", look, "ofch mcp tools local"], "--trust")
     check("--trust turns the sandbox off", answers and "LEAK_AWS" in answers[0], str(answers))
     check("without it, the same command finds the secrets", "LEAK_ENV" in answers[1] and "LEAK_SSH" in answers[1], str(answers))
-    check("and so does the MCP server", "keys: LEAK_AWS" in answers[2], str(answers))
+    check("and so does the MCP server", "keys: LEAK_AWS" in answers[2], answers[2])
     doctor = subprocess.run([OFCH, "doctor"], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout
     check("doctor says it is on", "on: blocks files" in doctor, doctor)
     host.kill()

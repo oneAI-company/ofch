@@ -23,8 +23,9 @@ jobs:
         run: sh scripts/build-bwrap.sh "$RUNNER_TEMP/bwrap"
       - name: Build the CLI with it and without it
         run: |
-          cargo build -p ofch && cp target/debug/ofch "$RUNNER_TEMP/ofch-plain"
-          OFCH_BWRAP="$RUNNER_TEMP/bwrap/bwrap" cargo build -p ofch && cp target/debug/ofch "$RUNNER_TEMP/ofch-bundled"
+          mkdir -p "$RUNNER_TEMP/plain" "$RUNNER_TEMP/bundled"
+          cargo build -p ofch && cp target/debug/ofch "$RUNNER_TEMP/plain/ofch"
+          OFCH_BWRAP="$RUNNER_TEMP/bwrap/bwrap" cargo build -p ofch && cp target/debug/ofch "$RUNNER_TEMP/bundled/ofch"
       - name: Unit tests
         run: cargo test -p ofch-core -p ofch
       - name: Ubuntu blocks it, and nothing is installed
@@ -32,8 +33,8 @@ jobs:
           sudo apt-get remove -qy bubblewrap || true
           sudo rm -f /etc/apparmor.d/bwrap-userns-restrict
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
-          python3 scripts/test-linux-sandbox.py "$RUNNER_TEMP/ofch-bundled" --blocked
-          python3 scripts/test-linux-sandbox.py "$RUNNER_TEMP/ofch-plain" --blocked
+          python3 scripts/test-linux-sandbox.py "$RUNNER_TEMP/bundled/ofch" --blocked
+          python3 scripts/test-linux-sandbox.py "$RUNNER_TEMP/plain/ofch" --blocked
       - name: The fix that ofch prints works on Ubuntu 24.04
         if: always()
         run: |
@@ -41,15 +42,15 @@ jobs:
           sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/
           sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
           bwrap --version
-          python3 scripts/test-linux-sandbox.py "$RUNNER_TEMP/ofch-plain"
+          python3 scripts/test-linux-sandbox.py "$RUNNER_TEMP/plain/ofch"
       - name: Our own copy, on a system without Bubblewrap and without the block
         if: always()
         run: |
           sudo apt-get remove -qy bubblewrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          python3 scripts/test-linux-sandbox.py "$RUNNER_TEMP/ofch-bundled"
+          python3 scripts/test-linux-sandbox.py "$RUNNER_TEMP/bundled/ofch"
       - name: In a container
         if: always()
         run: |
-          docker run --rm -v "$PWD/scripts:/s:ro" -v "$RUNNER_TEMP/ofch-bundled:/ofch:ro" ubuntu:24.04 \
+          docker run --rm -v "$PWD/scripts:/s:ro" -v "$RUNNER_TEMP/bundled/ofch:/ofch:ro" ubuntu:24.04 \
             sh -c 'apt-get -q update >/dev/null; apt-get -qy install python3 git procps >/dev/null 2>&1; python3 /s/test-linux-sandbox.py /ofch --blocked'
