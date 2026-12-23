@@ -14,7 +14,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { spawn, spawnSync } from "node:child_process";
 
-const VERSION = "0.5.0";
+const VERSION = "0.5.1";
 const DEFAULT_API_URL = "https://ofch.oneai.company";
 const DEFAULT_MODEL = "gemini-4-neon";
 const DEFAULT_MAX_TURNS = 40;
@@ -804,11 +804,16 @@ function fetchGcloudAccessToken() {
 function orgVaultSummary(org) {
   const prov = org?.providers || {};
   const active = [];
-  if (prov.vertex?.enabled && prov.vertex?.sa_configured) active.push("vertex");
+  const vtx = prov.vertex;
+  const vtxHasWif = Boolean(vtx?.wif_configured || String(vtx?.wif_provider || "").trim());
+  const vtxProject = String(vtx?.project || "").trim();
+  if (vtx?.enabled && ((vtxHasWif && vtxProject) || vtx?.sa_configured)) active.push("vertex");
   if (prov.gemini?.enabled && prov.gemini?.key_configured) active.push("gemini");
   if (prov.anthropic?.enabled && prov.anthropic?.key_configured) active.push("anthropic");
   if (prov.openai?.enabled && prov.openai?.key_configured) active.push("openai");
-  if (prov.bedrock?.enabled && prov.bedrock?.key_configured) active.push("bedrock");
+  const bdr = prov.bedrock;
+  const bdrHasOidc = Boolean(bdr?.oidc_configured || String(bdr?.role_arn || "").trim());
+  if (bdr?.enabled && (bdrHasOidc || bdr?.key_configured)) active.push("bedrock");
   return active;
 }
 

@@ -156,6 +156,7 @@ export interface CloudStatus {
   cloud_url: string;
   admin_url: string;
   use_managed_llm: boolean;
+  org_error?: string | null;
   user: { email: string; name: string; role: string } | null;
   org: {
     id: string;
@@ -191,10 +192,27 @@ export interface CloudStatus {
     };
     providers?: {
       gemini?: { enabled?: boolean; key_configured?: boolean };
-      vertex?: { enabled?: boolean; sa_configured?: boolean; project?: string; location?: string };
+      vertex?: {
+        enabled?: boolean;
+        auth_mode?: "wif" | "sa_json" | string;
+        sa_configured?: boolean;
+        wif_configured?: boolean;
+        wif_provider?: string;
+        impersonate_sa?: string;
+        project?: string;
+        location?: string;
+      };
       anthropic?: { enabled?: boolean; key_configured?: boolean };
       openai?: { enabled?: boolean; key_configured?: boolean };
-      bedrock?: { enabled?: boolean; key_configured?: boolean; region?: string };
+      bedrock?: {
+        enabled?: boolean;
+        auth_mode?: "oidc" | "api_key" | string;
+        key_configured?: boolean;
+        oidc_configured?: boolean;
+        role_arn?: string;
+        audience?: string;
+        region?: string;
+      };
       allowed_models?: string[];
       voice_addon_enabled?: boolean;
     };
