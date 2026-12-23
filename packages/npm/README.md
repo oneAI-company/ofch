@@ -14,3 +14,5 @@ This package starts the native CLI. Windows, Linux on ARM, and older Linux syste
 At most once an hour, it asks `oneai.company` whether a newer version exists and prints the update command. It sends nothing but its own version, and stays quiet in scripts, CI and `--json` mode. Turn it off with `OFCH_NO_UPDATE_CHECK=1`.
 
 Full Terminal-Bench 2.1 receipts: [oneai.company/benchmark](https://oneai.company/benchmark).
+
+On Linux, the native CLI contains [Bubblewrap](https://github.com/containers/bubblewrap) (LGPL). See the [third-party notices](https://github.com/oneAI-company/ofch/blob/main/THIRD_PARTY_NOTICES.md).

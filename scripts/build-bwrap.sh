@@ -1,0 +1,24 @@
+#!/bin/sh
+# Build the static Bubblewrap that goes into the Linux CLI, for systems without one. Needs Debian or Ubuntu.
+#   sh scripts/build-bwrap.sh <output folder>
+# Leaves `bwrap`, its source and its licence there. The licence (LGPL) asks us to offer the source with every release.
+set -eu
+VERSION=0.13.1
+SHA256=0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d
+mkdir -p "$1"
+OUT="$(cd "$1" && pwd)"
+sudo apt-get update -q
+sudo apt-get install -qy --no-install-recommends meson ninja-build gcc pkg-config libcap-dev
+cd "$OUT"
+curl -fsSL -o "bubblewrap-$VERSION.tar.xz" "https://github.com/containers/bubblewrap/releases/download/v$VERSION/bubblewrap-$VERSION.tar.xz"
+echo "$SHA256  bubblewrap-$VERSION.tar.xz" | sha256sum -c -
+tar -xf "bubblewrap-$VERSION.tar.xz"
+cd "bubblewrap-$VERSION"
+meson setup build --buildtype=release --prefer-static -Dc_link_args=-static -Dman=disabled -Dtests=false -Dselinux=disabled \
+  -Dbash_completion=disabled -Dzsh_completion=disabled
+ninja -C build bwrap
+strip -o "$OUT/bwrap" build/bwrap
+cp COPYING "$OUT/bubblewrap-LICENSE.txt"
+"$OUT/bwrap" --version
+if ldd "$OUT/bwrap" >/dev/null 2>&1; then echo "bwrap is not static" >&2; exit 1; fi
+ls -l "$OUT/bwrap"

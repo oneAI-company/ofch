@@ -1,4 +1,5 @@
-//! macOS sandbox rules and secret redaction, shared by the CLI and the Mac app.
+//! Sandbox rules and secret redaction, shared by the CLI and the Mac app. macOS has a sandbox of its own (Seatbelt),
+//! and on Linux `bubblewrap` puts the same rules into practice.
 //!
 //! The sandbox starts from "everything is allowed" and takes away credentials, so builds and tests keep working.
 
@@ -158,13 +159,55 @@ pub fn build_trust_seatbelt_profile(data_dir: &Path, readonly_dirs: &[PathBuf]) 
     seatbelt_profile(None, data_dir, readonly_dirs, &[])
 }
 
+/// More places on Linux that hold passwords.
+const LINUX_CREDENTIAL_DIRS: &[&str] = &[".local/share/keyrings", ".local/share/kwalletd", ".password-store"];
+
+/// More places on Linux that run programs outside the sandbox at the next login.
+const LINUX_STARTUP_DIRS: &[&str] = &[".config/systemd", ".config/autostart", ".config/fish", ".config/environment.d"];
+const LINUX_STARTUP_FILES: &[&str] = &[".bash_aliases", ".bash_logout", ".xprofile", ".xsessionrc"];
+
+/// The CLI's rules on Linux. All of our own settings are off limits, because the CLI answers `ofch mcp` from outside.
+#[cfg(unix)]
+pub fn linux_paths(home: &Path, data_dir: &Path, config_dir: &Path) -> crate::bubblewrap::Paths {
+    let has = |program: &str| ["/bin", "/usr/bin", "/usr/local/bin"].iter().any(|d| Path::new(d).join(program).exists());
+    let in_home = |rels: &[&str]| rels.iter().map(|r| home.join(r)).collect::<Vec<_>>();
+    // What does not exist gets an empty stand-in while `ofch` runs. Leave out what this system would never read.
+    let existing = |rels: &[&str]| in_home(rels).into_iter().filter(|p| p.symlink_metadata().is_ok());
+    let startup = in_home(HOST_STARTUP_FILES).into_iter().filter(|p| {
+        let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+        p.symlink_metadata().is_ok() || (if name.starts_with(".z") { has("zsh") } else { name != ".bash_login" })
+    });
+    crate::bubblewrap::Paths {
+        hidden_dirs: in_home(&CREDENTIAL_DIRS[..CREDENTIAL_DIRS.len() - 1]) // the last one is the Mac's keychain
+            .into_iter()
+            .chain(existing(LINUX_CREDENTIAL_DIRS))
+            .chain(PRIVATE_DATA_SUBDIRS.iter().map(|d| data_dir.join(d)).filter(|p| p.exists()))
+            .chain([config_dir.to_path_buf()])
+            .collect(),
+        hidden_files: in_home(CREDENTIAL_FILES).into_iter().chain(PRIVATE_DATA_FILES.iter().map(|f| data_dir.join(f)).filter(|p| p.exists())).collect(),
+        read_only_dirs: in_home(LINUX_STARTUP_DIRS).into_iter().chain([data_dir.join("bin")]).collect(),
+        read_only_files: startup.chain(in_home(LINUX_STARTUP_FILES)).collect(),
+    }
+}
+
+/// Why there is no sandbox on this Linux system and what the user can do about it.
+pub fn linux_sandbox_problem() -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    return crate::bubblewrap::program().as_ref().err().map(String::as_str);
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 /// The words to put in front of a command so that it runs under `profile`.
 pub fn sandboxed_argv(profile: &str) -> Vec<String> {
     vec![SANDBOX_EXEC.to_string(), "-p".to_string(), profile.to_string()]
 }
 
-/// False on other systems, and when we already run inside a sandbox, because macOS cannot nest them.
+/// False where the system has none or does not allow it. On a Mac also when we already run inside a sandbox, because macOS cannot nest them.
 pub fn sandbox_available() -> bool {
+    if cfg!(target_os = "linux") {
+        return linux_sandbox_problem().is_none();
+    }
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
         cfg!(target_os = "macos")
@@ -211,7 +254,7 @@ fn has_word(text: &str, needle: &str) -> bool {
     })
 }
 
-/// Detect when a sandboxed bash command failed because macOS Seatbelt blocked access
+/// Detect when a sandboxed bash command failed because the sandbox blocked access
 /// to host developer credentials (`~/.config/gcloud`, `~/.config/gh`, `~/.aws`, `~/.ssh`, etc.).
 /// Returns `(blocked_path, human_reason)` when a one-shot host approval card should be offered.
 pub fn detect_sandbox_credential_denial(cmd: &str, rc: i32, output: &str) -> Option<(String, String)> {
@@ -234,6 +277,11 @@ pub fn detect_sandbox_credential_denial(cmd: &str, rc: i32, output: &str) -> Opt
             || lower_out.contains("unable to locate credentials")
             || lower_out.contains("could not load credentials"));
 
+    if cfg!(target_os = "linux") {
+        if let Some(found) = linux_denial(&lower_out) {
+            return Some(found);
+        }
+    }
     if !has_op_denied && !has_missing_auth {
         return None;
     }
@@ -309,9 +357,42 @@ pub fn detect_sandbox_credential_denial(cmd: &str, rc: i32, output: &str) -> Opt
     None
 }
 
+/// What only happens in the Linux sandbox, by what the programs say then.
+fn linux_denial(lower_out: &str) -> Option<(String, String)> {
+    const SIGNS: &[(&[&str], &str, &str)] = &[
+        (&["no new privileges"], "sudo", "Needs administrator rights, which commands in the sandbox cannot get"),
+        (
+            &["no usable sandbox", "failed to move to new namespace", "unshare failed", "creating new namespace", "cannot clone: no space left"],
+            "its own sandbox",
+            "Starts a sandbox of its own, which cannot run inside ours",
+        ),
+        (
+            &["docker daemon", "docker.sock", "podman.sock", "containerd.sock"],
+            "Docker",
+            "Needs Docker, which can read every file on this computer",
+        ),
+        (&["failed to connect to bus", "failed to connect to user scope bus"], "the session bus", "Needs services of your desktop session"),
+        (&["bad owner or permissions", "host key verification failed", "permission denied (publickey"], "~/.ssh", "Requires host SSH keys (~/.ssh)"),
+        (&["npm error code eneedauth", "npm error code e401"], "~/.npmrc", "Requires host npm credentials (~/.npmrc)"),
+    ];
+    SIGNS
+        .iter()
+        .find(|(signs, ..)| signs.iter().any(|s| lower_out.contains(s)))
+        .map(|(_, path, reason)| (path.to_string(), reason.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_denials_are_recognised() {
+        let path = |out: &str| linux_denial(&out.to_lowercase()).map(|d| d.0);
+        assert_eq!(path("sudo: The \"no new privileges\" flag is set, which prevents sudo from running as root.").as_deref(), Some("sudo"));
+        assert_eq!(path("Cannot connect to the Docker daemon at unix:///var/run/docker.sock.").as_deref(), Some("Docker"));
+        assert_eq!(path("Bad owner or permissions on /etc/ssh/ssh_config.d/20-x.conf").as_deref(), Some("~/.ssh"));
+        assert_eq!(path("1 failed"), None);
+    }
 
     #[test]
     fn denial_names_the_right_credentials() {
