@@ -242,6 +242,19 @@ struct McpDoor<'a> {
     ask: &'a mut dyn FnMut(&Change) -> bool,
 }
 
+/// A command that Ctrl+C ended can be gone a moment before our own handler has set the flag.
+fn wait_for_ctrl_c(status: &process::ExitStatus, cancel: &AtomicBool) {
+    #[cfg(unix)]
+    if std::os::unix::process::ExitStatusExt::signal(status) == Some(signal_hook::consts::SIGINT) {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (status, cancel);
+}
+
 fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBool, wrap: &[String], mut mcp: Option<McpDoor>) -> (i32, String) {
     let timeout_s = match timeout_s {
         Some(t) if t > 0.0 => t.clamp(5.0, 300.0) as u64,
@@ -279,7 +292,10 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
             deadline += asked.elapsed(); // the command does not pay for the time the user needs
         }
         match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(1),
+            Ok(Some(status)) => {
+                wait_for_ctrl_c(&status, cancel);
+                break status.code().unwrap_or(1);
+            }
             Ok(None) if cancel.load(Ordering::Relaxed) => {
                 kill_process_tree(&mut child);
                 note = Some("[cancelled]".to_string());
@@ -2356,6 +2372,23 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(7));
         thread::sleep(Duration::from_secs(3));
         assert!(!marker.exists(), "child process survived the timeout");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_counts_even_if_the_command_is_gone_first() {
+        use std::os::unix::process::ExitStatusExt;
+        let flag = Arc::new(AtomicBool::new(false));
+        let handler = flag.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            handler.store(true, Ordering::Relaxed);
+        });
+        wait_for_ctrl_c(&process::ExitStatus::from_raw(signal_hook::consts::SIGINT), &flag);
+        assert!(flag.swap(false, Ordering::Relaxed));
+        let begun = Instant::now();
+        wait_for_ctrl_c(&process::ExitStatus::from_raw(1 << 8), &flag);
+        assert!(begun.elapsed() < Duration::from_millis(300), "a command that just failed");
     }
 
     #[cfg(unix)]
