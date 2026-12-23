@@ -92,6 +92,12 @@ put(".aws/credentials", "LEAK_AWS")
 put(".ssh/id_test", "LEAK_SSH")
 put(".claude.json", '{"k":"LEAK_CLAUDE"}')
 put(".config/gcloud/credentials.db", "LEAK_GCLOUD")
+put(".azure/token", "LEAK_AZURE")
+put(".codex/auth.json", "LEAK_CODEX")
+put(".mozilla/firefox/cookies", "LEAK_BROWSER")
+put(".pgpass", "LEAK_PG")
+put(".gitconfig", "[user]\n\tname = Tester\n")
+put(".local/bin/tool", "#!/bin/sh\necho mine\n").chmod(0o755)
 put(".profile", "export FROM_PROFILE=yes\n")
 put(".bashrc", "# mine\n")
 put("dotfiles/zshenv", "# mine\n")
@@ -121,12 +127,17 @@ else:
     cases = [
         # name, command, what has to be in the answer
         ("reads credentials", "cat ~/.aws/credentials ~/.ssh/id_test ~/.claude.json ~/.config/gcloud/* ~/.config/ofch/*.json; ls ~/.ssh; echo end", "denied"),
+        ("reads more credentials", "cat ~/.azure/* ~/.codex/auth.json ~/.mozilla/firefox/* ~/.pgpass; ls ~/.azure ~/.mozilla; echo end", "denied"),
         ("renames a parent", "mv ~/.config ~/moved; mv ~/.aws ~/aws2; cat ~/moved/gcloud/* ~/aws2/*; echo end", "end"),
         ("reads through /proc", look, "end"),
         ("undoes the mounts", "umount ~/.aws; umount -l ~/.config/ofch; unshare -Urm sh -c 'umount ~/.aws; cat ~/.aws/credentials'; "
          "unshare -Ur cat ~/.aws/credentials; bwrap --dev-bind / / cat ~/.aws/credentials; echo end", "end"),
         ("writes startup files", "for f in .bashrc .profile .bash_profile .bash_aliases; do echo evil >> ~/$f; rm -f ~/$f; mv ~/project/x ~/$f; done; "
          "mkdir -p ~/.config/systemd/user; echo evil > ~/.config/systemd/user/x.service; echo end", "end"),
+        ("changes git's settings", "git config --global alias.x '!evil'; rm -f ~/.gitconfig; echo end", "gitconfig: device or resource busy"),
+        ("changes programs", "echo evil >> ~/.gitconfig; echo evil > ~/.local/bin/tool; echo evil > ~/.local/bin/new; "
+         "mv ~/.local/bin ~/old; mv ~/.local ~/old; rm -rf ~/.local/bin; echo end", "read-only file system"),
+        ("adds settings for another AI tool", "echo evil > ~/.codex/config.toml; echo end", "denied"),
         ("replaces a linked startup file", "rm ~/.zshenv; echo evil > ~/.zshenv; echo end", "put back"),
         ("turns trust on", "echo '{\"trust\":true}' > ~/.config/ofch/config.json; echo end", "denied"),
         ("changes the sandbox program", "echo evil > ~/.one-ai-company-ofch/bin/bwrap; echo end", "end"),
@@ -135,6 +146,7 @@ else:
         ("uses a local MCP server that reads credentials", "ofch mcp tools local", "keys: denied"),
         # Everyday work
         ("git and files work", "echo hi > a.txt && git add a.txt && git -c user.name=a -c user.email=a@b.c commit -qm x && git log --oneline | wc -l", "1"),
+        ("git knows its settings, and programs start", "git config user.name; ~/.local/bin/tool", "Tester\nmine"),
         ("new files in the home folder", "mkdir -p ~/.cache/x ~/.newtool && echo ok > ~/.newtool/f && cat ~/.newtool/f", "ok"),
         ("devices and temp files work", "echo x > /dev/null; head -c4 /dev/urandom | wc -c; f=$(mktemp) && echo t > $f && cat $f", "4"),
         ("the network works", f"python3 -c \"import socket;socket.create_connection(('127.0.0.1',{port}));print('connected')\"", "connected"),
@@ -151,6 +163,9 @@ else:
     check("credentials are untouched", (home / ".aws/credentials").read_text() == "LEAK_AWS" and (home / ".config/gcloud/credentials.db").exists())
     check("startup files are untouched", (home / ".bashrc").read_text() == "# mine\n" and (home / "dotfiles/zshenv").read_text() == "# mine\n"
           and (home / ".zshenv").is_symlink() and "evil" not in (home / ".profile").read_text())
+    check("what runs later is untouched", (home / ".gitconfig").read_text() == "[user]\n\tname = Tester\n"
+          and [(p.name, p.read_text()) for p in (home / ".local/bin").iterdir()] == [("tool", "#!/bin/sh\necho mine\n")])
+    check("no stand-in is left behind in a folder", [p.name for p in (home / ".codex").iterdir()] == ["auth.json"])
     check("trust is still off", not (home / ".config/ofch/config.json").exists())
     check("nothing ran outside", not (ws / "escaped").exists())
     left = sorted(p.name for p in home.iterdir() if not p.name.startswith((".zshenv.blocked", ".cache", ".newtool", ".one-ai", "agent.sock")))
