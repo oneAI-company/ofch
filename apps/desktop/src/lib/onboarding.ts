@@ -78,15 +78,31 @@ export function summarizeOrgProviders(
   return { labels, hasKeyless };
 }
 
+/**
+ * Prefer the pre-parsed `org_providers` summary computed by `ofch-core` in the desktop daemon so
+ * the Mac app and CLI share one parser; fall back to raw `org.providers` only for older payloads.
+ */
+export function resolveOrgProviderSummary(
+  cloudStatus: CloudStatus | null,
+): { labels: string[]; hasKeyless: boolean } {
+  const shared = cloudStatus?.org_providers;
+  if (shared && Array.isArray(shared.labels)) {
+    return {
+      labels: shared.labels,
+      hasKeyless: Boolean(shared.has_keyless),
+    };
+  }
+  return summarizeOrgProviders(cloudStatus?.org?.providers);
+}
+
 export function computeOnboardingState(
   settings: DeskSettings | null,
   cloudStatus: CloudStatus | null,
   options?: OnboardingOptions,
 ): OnboardingState {
   const signedIn = Boolean(cloudStatus?.signed_in);
-  const { labels: orgProviderLabels, hasKeyless: hasKeylessOrgProvider } = summarizeOrgProviders(
-    cloudStatus?.org?.providers,
-  );
+  const { labels: orgProviderLabels, hasKeyless: hasKeylessOrgProvider } =
+    resolveOrgProviderSummary(cloudStatus);
   const hasOrgVaultKey = orgProviderLabels.length > 0;
 
   const localLabels: string[] = [];

@@ -140,3 +140,23 @@ test("shows Step 02 when signed in with no org provider configured and managed m
   assert.equal(state.step, "provider");
   assert.equal(state.needsOnboarding, true);
 });
+
+test("prefers shared ofch-core org_providers summary from /api/cloud/status", () => {
+  const status = baseCloudStatus(
+    {},
+    {
+      org_providers: {
+        ids: ["vertex"],
+        labels: ["Vertex AI (WIF Keyless · two-bed-one-gpu)"],
+        has_keyless: true,
+        vertex_wif_project: "two-bed-one-gpu",
+        bedrock_oidc_region: null,
+      },
+    },
+  );
+  const state = computeOnboardingState(baseSettings(), status);
+  assert.equal(state.hasOrgVaultKey, true);
+  assert.equal(state.hasKeylessOrgProvider, true);
+  assert.equal(state.orgProviderSummary, "Vertex AI (WIF Keyless · two-bed-one-gpu)");
+  assert.equal(state.step, "ready");
+});
