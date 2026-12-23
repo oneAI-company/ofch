@@ -2,6 +2,12 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.5.1
+
+- Keyless GCP WIF and AWS OIDC work in the Mac app and CLI
+- Clearer sign-in choice between org, local and API keys
+- Shows an error when org settings cannot be verified
+
 ## 0.5.0
 
 - MCP servers now work in the Mac app, with the CLI's logins
