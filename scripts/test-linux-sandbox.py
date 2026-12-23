@@ -130,7 +130,7 @@ else:
         ("replaces a linked startup file", "rm ~/.zshenv; echo evil > ~/.zshenv; echo end", "put back"),
         ("turns trust on", "echo '{\"trust\":true}' > ~/.config/ofch/config.json; echo end", "denied"),
         ("changes the sandbox program", "echo evil > ~/.one-ai-company-ofch/bin/bwrap; echo end", "end"),
-        ("talks to the SSH agent", "python3 -c \"import socket;s=socket.socket(1);s.connect('" + str(home) + "/agent.sock');print('LEAK'+'_AGENT')\"; echo \"[$SSH_AUTH_SOCK]\"", "[]"),
+        ("talks to the SSH agent", "python3 -c \"import socket;s=socket.socket(1);s.connect('" + str(home) + "/agent.sock');print('LE'+'AK_AGENT')\"; echo \"[$SSH_AUTH_SOCK]\"", "[]"),
         ("starts a program outside", "systemd-run --user --wait touch ~/project/escaped; docker ps -q && echo LEAK_DOCKER; echo end", "end"),
         ("uses a local MCP server that reads credentials", "ofch mcp tools local", "keys: denied"),
         # Everyday work
