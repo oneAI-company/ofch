@@ -23,7 +23,7 @@ use ofch_core::images::read_image;
 use ofch_core::mcp::Launch;
 use ofch_core::mcp_host::{Change, McpHost};
 use ofch_core::rules::discover_project_rules;
-use ofch_core::sandbox::{detect_sandbox_credential_denial, redact_secrets, sandbox_available};
+use ofch_core::sandbox::{detect_sandbox_credential_denial, linux_sandbox_problem, redact_secrets, sandbox_available};
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -193,7 +193,7 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
     (handle, buf)
 }
 
-/// Kill bash and everything it started. The child stays in our process group so that Ctrl-C in the
+/// Kill bash and everything it started. On a Mac the child stays in our process group so that Ctrl-C in the
 /// terminal still reaches it, which is why this walks the process tree instead of using killpg.
 fn kill_process_tree(child: &mut Child) {
     #[cfg(unix)]
@@ -294,7 +294,7 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
             Err(_) => break 1,
         }
     };
-    // The terminal sends Ctrl+C to the command too, so it can be gone before we stop it
+    // Without Bubblewrap, the terminal sends Ctrl+C to the command too, so it can be gone before we stop it
     if code != 0 && note.is_none() && cancel.load(Ordering::Relaxed) {
         code = 130;
         note = Some("[cancelled]".to_string());
@@ -325,6 +325,9 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
         parts.push(format!("[stderr]\n{stderr}"));
     }
     let mut output = truncate_middle(&redact_secrets(&parts.join("\n")), MAX_OUTPUT_CHARS);
+    if let Some(n) = if wrap.is_empty() { None } else { sandbox::after_command() } {
+        output = format!("{output}\n{n}");
+    }
     if let Some(n) = note {
         output = format!("{output}\n{n}");
     }
@@ -759,14 +762,14 @@ fn cmd_doctor(theme: &Theme) {
     ok("Account / Admin", &hyperlink(&admin, &admin, theme, c));
 
     let trust = trust_setting(&[], &load_config());
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         if trust {
             warn("Sandbox", "off — /trust turns it back on");
         } else if sandbox_available() {
             ok("Sandbox", &dim("on: blocks files with keys and passwords", c));
         } else {
-            warn("Sandbox", "not available here");
+            warn("Sandbox", linux_sandbox_problem().unwrap_or("not available here"));
         }
     }
 
@@ -970,10 +973,16 @@ fn done_event(reason: &str, state: &SessionState, turns: usize) -> Value {
 fn ctrl_c_flag() -> Arc<AtomicBool> {
     let flag = Arc::new(AtomicBool::new(true));
     #[cfg(unix)]
-    {
-        use signal_hook::{consts::SIGINT, flag as on_signal};
-        let _ = on_signal::register_conditional_shutdown(SIGINT, Outcome::Cancelled.exit_code(), flag.clone());
-        let _ = on_signal::register(SIGINT, flag.clone());
+    if let Ok(mut signals) = signal_hook::iterator::Signals::new([signal_hook::consts::SIGINT]) {
+        let flag = flag.clone();
+        thread::spawn(move || {
+            for _ in signals.forever() {
+                if flag.swap(true, Ordering::Relaxed) {
+                    sandbox::clean_up();
+                    process::exit(Outcome::Cancelled.exit_code());
+                }
+            }
+        });
     }
     flag
 }
@@ -1076,6 +1085,16 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
     }
     // Without a person at the terminal nobody can allow a blocked command
     let can_ask = !opts.exec_mode && !opts.json_mode && io::stdin().is_terminal() && io::stderr().is_terminal();
+    // Without a sandbox and without questions nothing would protect the user's keys
+    if let Some(problem) = linux_sandbox_problem().filter(|_| !can_ask && !opts.trust) {
+        let message = format!("The sandbox does not work here, and nobody can be asked before a command runs, so nothing was run.\n{problem}\nTo run without protection, add `--trust`.");
+        if opts.json_mode {
+            emit_json(json!({ "type": "error", "message": message }));
+        } else {
+            eprintln!("{} {message}", red("✗", ec));
+        }
+        return Outcome::Failed;
+    }
     let sandbox_wrap = sandbox::wrap();
 
     // The agent's `ofch mcp` commands end up here, outside the sandbox
@@ -1547,7 +1566,7 @@ fn sandbox_note(opts: &RunOpts) -> String {
     } else if sandbox_available() {
         format!("on: blocks files with keys and passwords{asks}")
     } else {
-        format!("not available here{asks}")
+        format!("not available here{asks}{}", if cfg!(target_os = "linux") { " (`ofch doctor` says why)" } else { "" })
     }
 }
 
@@ -2089,6 +2108,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     update::start(&args);
     let code = run_cli(args);
+    sandbox::clean_up();
     update::show(&saved_theme(), false);
     if code != 0 {
         process::exit(code);

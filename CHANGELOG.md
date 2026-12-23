@@ -2,6 +2,13 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.0
+
+- On Linux, ofch exec may now stop until you add --trust
+- A Linux sandbox now protects your key files and MCP logins
+- Linux: no more question before every single command
+- ofch doctor says how to allow the sandbox if it is blocked
+
 ## 0.5.1
 
 - Keyless GCP WIF and AWS OIDC work in the Mac app and CLI

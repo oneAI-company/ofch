@@ -59,7 +59,12 @@ impl Setup {
 
     fn ofch(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ofch"));
-        cmd.args(args)
+        // Where Linux does not allow the sandbox, `ofch exec` only runs with this flag
+        let trust = cfg!(target_os = "linux") && args.first() == Some(&"exec") && !ofch_core::sandbox::sandbox_available();
+        let (first, rest) = args.split_at(usize::from(trust));
+        cmd.args(first)
+            .args(trust.then_some("--trust"))
+            .args(rest)
             .current_dir(self.dir.join("project"))
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())

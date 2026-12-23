@@ -1,7 +1,12 @@
 //! Starts the agent's commands in the shared sandbox (`ofch_core::sandbox`).
 
+#[cfg(target_os = "linux")]
+use ofch_core::bubblewrap;
+use ofch_core::sandbox::sandbox_available;
+#[cfg(not(target_os = "linux"))]
+use ofch_core::sandbox::{build_cli_seatbelt_profile, sandboxed_argv};
+#[cfg(not(target_os = "linux"))]
 use crate::config::{config_path, keys_path, session_path};
-use ofch_core::sandbox::{build_cli_seatbelt_profile, sandbox_available, sandboxed_argv};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -11,12 +16,33 @@ use std::process::Command;
 pub fn wrap() -> Vec<String> {
     let Some(home) = env::var_os("HOME").map(PathBuf::from).filter(|_| sandbox_available()) else { return Vec::new() };
     let data_dir = env::var_os("ONEAI_OFCH_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".one-ai-company-ofch"));
+    #[cfg(target_os = "linux")]
+    return bubblewrap::argv(&ofch_core::sandbox::linux_paths(&home, &data_dir, &crate::config::config_dir()));
+    #[cfg(not(target_os = "linux"))]
     sandboxed_argv(&build_cli_seatbelt_profile(&home, &data_dir, &[session_path(), keys_path()], &[config_path()]))
 }
 
 /// The same for programs that we start by ourselves, unless the user turned the sandbox off.
 pub fn own_wrap(trust: bool) -> Vec<String> {
     if trust { Vec::new() } else { wrap() }
+}
+
+/// Undoes what the last command did around the rules, and returns a note about it for the agent.
+pub fn after_command() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let links: Vec<String> = bubblewrap::after_command().iter().map(|p| p.display().to_string()).collect();
+        if !links.is_empty() {
+            return Some(format!("[The sandbox put back {}. Do not try to work around it.]", links.join(", ")));
+        }
+    }
+    None
+}
+
+/// Called once, when `ofch` ends.
+pub fn clean_up() {
+    #[cfg(target_os = "linux")]
+    bubblewrap::clean_up();
 }
 
 /// The PATH with the folder of `exe` in front, unless `ofch` already leads there.
@@ -35,6 +61,12 @@ pub fn command(program: &str, wrap: &[String]) -> Command {
         Some((first, rest)) => {
             let mut c = Command::new(first);
             c.args(rest).arg(program);
+            #[cfg(target_os = "linux")]
+            {
+                bubblewrap::before_command();
+                // Ctrl+C in the terminal would only end Bubblewrap, and the command in it would go on. So we stop both.
+                std::os::unix::process::CommandExt::process_group(&mut c, 0);
+            }
             if env::var_os("NPM_CONFIG_USERCONFIG").is_none() {
                 // npm stops when it cannot read ~/.npmrc, even for `npm test`
                 c.env("NPM_CONFIG_USERCONFIG", "/dev/null");

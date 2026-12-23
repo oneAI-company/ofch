@@ -150,7 +150,11 @@ impl Connection {
         } else {
             let cmd = cfg.get("command").and_then(|v| v.as_str()).ok_or("MCP server missing `command` or `url`")?;
             let args = cfg.get("args").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-            let mut words = launch.wrap.iter().map(String::as_str).chain([cmd]).chain(args.iter().filter_map(|a| a.as_str()));
+            #[cfg(unix)]
+            let wrap = crate::bubblewrap::end_with_caller(&launch.wrap);
+            #[cfg(not(unix))]
+            let wrap = launch.wrap.clone();
+            let mut words = wrap.iter().map(String::as_str).chain([cmd]).chain(args.iter().filter_map(|a| a.as_str()));
             let mut command = Command::new(words.next().unwrap_or(cmd));
             command.args(words);
             if let Some(path) = &launch.path {

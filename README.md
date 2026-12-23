@@ -282,8 +282,10 @@ cd apps/desktop && pnpm install && pnpm tauri dev
 - **Zero Prompt Retention:** Prompts, code diffs, and task titles are never logged or stored in cloud telemetry.
 - **Zero-Secret Agent Shells:** Provider API keys stay in your encrypted BYOK vault (`ofch.oneai.company`) and are never injected into local agent subprocess environments.
 - **Isolated Worktrees & Sandboxing:** Every desktop thread runs in its own Git worktree with macOS Seatbelt path guardrails.
-- **CLI sandbox on macOS:** Commands cannot read files with keys and passwords, such as `~/.ssh`, `~/.aws`, `~/.npmrc` or the settings of other AI tools. If a command needs one, the CLI asks you first. `--trust` or `/trust` turns the sandbox off. Commands can still read other files and environment variables, and use the network. `ofch` calls your MCP servers for the agent, from outside the sandbox. The agent cannot read their settings and logins, or add a server.
-- **CLI on Linux, and the simple version everywhere:** There is no sandbox. In a terminal, the CLI asks before every command until you turn that off with `--trust` or `/confirm`. `ofch exec` and piped runs don't ask. A command could also read your MCP logins there.
+- **CLI sandbox on macOS and Linux:** Commands cannot read files with keys and passwords, such as `~/.ssh`, `~/.aws`, `~/.npmrc`, your MCP logins or the settings of other AI tools. They also cannot change your shell's startup files. If a command needs one of them, the CLI asks you first. `--trust` or `/trust` turns the sandbox off.
+- **Linux uses [Bubblewrap](https://github.com/containers/bubblewrap):** `ofch` takes the one from your system, or its own copy if there is none. Docker, your SSH agent and `sudo` don't work inside the sandbox, so the CLI asks you before it runs such a command without it. While `ofch` runs, you may see a few empty files in your home folder, such as `.bash_profile`. They keep commands from creating these files and go away when `ofch` ends.
+- **If Linux blocks the sandbox,** as Ubuntu 24.04 and many containers do, `ofch doctor` tells you how to allow it. Until then, the CLI asks before every command in a terminal. `ofch exec` and piped runs can't ask, so they stop. In a container that is your protection anyway, use `ofch exec --trust`.
+- **The simple version has no sandbox.** In a terminal, it asks before every command until you turn that off with `--trust` or `/confirm`. `ofch exec` and piped runs don't ask.
 
 ---
 
