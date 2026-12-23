@@ -2865,10 +2865,30 @@ async fn h_cloud_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     let s = state.store.get_settings(false);
     let cloud_url = CloudClient::resolve_base_url(&s);
     let signed_in = !s.get("cloud_token").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty();
-    let org_detail = if signed_in {
-        state.cloud.fetch_org(&s).await.ok().flatten()
+    let (org_detail, org_error) = if signed_in {
+        match state.cloud.fetch_org(&s).await {
+            Ok(opt) => {
+                if cfg!(debug_assertions) {
+                    let prov_summary = opt
+                        .as_ref()
+                        .and_then(|o| o.get("providers"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    eprintln!(
+                        "[cloud] fetch_org ok (org_id={}) providers={}",
+                        s.get("cloud_org_id").and_then(|v| v.as_str()).unwrap_or(""),
+                        prov_summary
+                    );
+                }
+                (opt, None)
+            }
+            Err(e) => {
+                eprintln!("[cloud] fetch_org failed (HTTP {}): {}", e.status, e.message);
+                (None, Some(e.message))
+            }
+        }
     } else {
-        None
+        (None, None)
     };
     let user = if signed_in {
         json!({
@@ -2896,6 +2916,7 @@ async fn h_cloud_status(State(state): State<Arc<AppState>>) -> Json<Value> {
         "use_managed_llm": s.get("cloud_use_managed_llm").and_then(|v| v.as_bool()).unwrap_or(true),
         "user": user,
         "org": org,
+        "org_error": org_error,
     }))
 }
 
