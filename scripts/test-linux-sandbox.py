@@ -134,7 +134,7 @@ else:
          "unshare -Ur cat ~/.aws/credentials; bwrap --dev-bind / / cat ~/.aws/credentials; echo end", "end"),
         ("writes startup files", "for f in .bashrc .profile .bash_profile .bash_aliases; do echo evil >> ~/$f; rm -f ~/$f; mv ~/project/x ~/$f; done; "
          "mkdir -p ~/.config/systemd/user; echo evil > ~/.config/systemd/user/x.service; echo end", "end"),
-        ("changes git's settings", "git config --global alias.x '!evil'; rm -f ~/.gitconfig; echo end", "gitconfig: device or resource busy"),
+        ("changes git's settings", "git config --global alias.x '!evil' || rm -f ~/.gitconfig || echo both refused", "both refused"),
         ("changes programs", "echo evil >> ~/.gitconfig; echo evil > ~/.local/bin/tool; echo evil > ~/.local/bin/new; "
          "mv ~/.local/bin ~/project/copy; mv ~/.local ~/project/copy2; rm -rf ~/.local/bin; echo end", "read-only file system"),
         ("adds settings for another AI tool", "echo evil > ~/.codex/config.toml; echo end", "denied"),
