@@ -2,6 +2,11 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.1
+
+- Linux on ARM has the full CLI, with sandbox, skills and MCP
+- Works on older Linux, such as Debian 12 and Ubuntu 22.04
+
 ## 0.6.0
 
 - On Linux, ofch exec may now stop until you add --trust

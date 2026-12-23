@@ -8,13 +8,14 @@ SHA256=0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d
 mkdir -p "$1"
 OUT="$(cd "$1" && pwd)"
 sudo apt-get update -q
-sudo apt-get install -qy --no-install-recommends meson ninja-build gcc pkg-config libcap-dev
+sudo apt-get install -qy --no-install-recommends ninja-build gcc pkg-config libcap-dev pipx
+MESON="pipx run --spec meson==1.9.1 meson" # the one in Ubuntu 22.04 is too old
 cd "$OUT"
 curl -fsSL -o "bubblewrap-$VERSION.tar.xz" "https://github.com/containers/bubblewrap/releases/download/v$VERSION/bubblewrap-$VERSION.tar.xz"
 echo "$SHA256  bubblewrap-$VERSION.tar.xz" | sha256sum -c -
 tar -xf "bubblewrap-$VERSION.tar.xz"
 cd "bubblewrap-$VERSION"
-meson setup build --buildtype=release --prefer-static -Dc_link_args=-static -Dman=disabled -Dtests=false -Dselinux=disabled \
+$MESON setup build --buildtype=release --prefer-static -Dc_link_args=-static -Dman=disabled -Dtests=false -Dselinux=disabled \
   -Dbash_completion=disabled -Dzsh_completion=disabled
 ninja -C build bwrap
 strip -o "$OUT/bwrap" build/bwrap
