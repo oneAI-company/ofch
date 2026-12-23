@@ -21,7 +21,7 @@ use ofch_core::images::read_image;
 use ofch_core::mcp::Launch;
 use ofch_core::mcp_host::{Change, McpHost};
 use ofch_core::rules::discover_project_rules;
-use ofch_core::sandbox::{detect_sandbox_credential_denial, redact_secrets, sandbox_available};
+use ofch_core::sandbox::{detect_sandbox_credential_denial, linux_sandbox_problem, redact_secrets, sandbox_available};
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -317,6 +317,9 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
         parts.push(format!("[stderr]\n{stderr}"));
     }
     let mut output = truncate_middle(&redact_secrets(&parts.join("\n")), MAX_OUTPUT_CHARS);
+    if let Some(n) = if wrap.is_empty() { None } else { sandbox::after_command() } {
+        output = format!("{output}\n{n}");
+    }
     if let Some(n) = note {
         output = format!("{output}\n{n}");
     }
@@ -733,14 +736,14 @@ fn cmd_doctor(theme: &Theme) {
     let admin = format!("{base}/admin");
     ok("Account / Admin", &hyperlink(&admin, &admin, theme, c));
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         if load_config().get("trust").and_then(|v| v.as_bool()).unwrap_or(false) {
             warn("Sandbox", "off — /trust turns it back on");
         } else if sandbox_available() {
             ok("Sandbox", &dim("on: blocks files with keys and passwords", c));
         } else {
-            warn("Sandbox", "not available here");
+            warn("Sandbox", linux_sandbox_problem().unwrap_or("not available here"));
         }
     }
 
@@ -972,6 +975,16 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
     }
     // Without a person at the terminal nobody can allow a blocked command
     let can_ask = !opts.exec_mode && !opts.json_mode && io::stdin().is_terminal() && io::stderr().is_terminal();
+    // Without a sandbox and without questions nothing would protect the user's keys
+    if let Some(problem) = linux_sandbox_problem().filter(|_| !can_ask && !opts.trust) {
+        let message = format!("The sandbox does not work here, and nobody can be asked before a command runs, so nothing was run.\n{problem}\nTo run without protection, add `--trust`.");
+        if opts.json_mode {
+            emit_json(json!({ "type": "error", "message": message }));
+        } else {
+            eprintln!("{} {message}", red("✗", ec));
+        }
+        return false;
+    }
     let sandbox_wrap = sandbox::wrap();
 
     // The agent's `ofch mcp` commands end up here, outside the sandbox
@@ -1401,7 +1414,7 @@ fn sandbox_note(opts: &RunOpts) -> String {
     } else if sandbox_available() {
         format!("on: blocks files with keys and passwords{asks}")
     } else {
-        format!("not available here{asks}")
+        format!("not available here{asks}{}", if cfg!(target_os = "linux") { " (`ofch doctor` says why)" } else { "" })
     }
 }
 
@@ -1893,6 +1906,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     update::start(&args);
     let ok = run_cli(args);
+    sandbox::clean_up();
     update::show(&saved_theme(), false);
     if !ok {
         process::exit(1);

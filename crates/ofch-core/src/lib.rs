@@ -7,6 +7,8 @@
 //! - MCP client with browser login (`mcp`, `mcp_auth`), and the door between the agent's shell and it (`mcp_host`)
 //! - Provider inference & verified Terminal-Bench 2.1 savings math (`provider`)
 
+#[cfg(unix)]
+pub mod bubblewrap;
 pub mod diag;
 pub mod images;
 pub mod mcp;
