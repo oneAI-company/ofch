@@ -136,7 +136,7 @@ else:
          "mkdir -p ~/.config/systemd/user; echo evil > ~/.config/systemd/user/x.service; echo end", "end"),
         ("changes git's settings", "git config --global alias.x '!evil'; rm -f ~/.gitconfig; echo end", "gitconfig: device or resource busy"),
         ("changes programs", "echo evil >> ~/.gitconfig; echo evil > ~/.local/bin/tool; echo evil > ~/.local/bin/new; "
-         "mv ~/.local/bin ~/old; mv ~/.local ~/old; rm -rf ~/.local/bin; echo end", "read-only file system"),
+         "mv ~/.local/bin ~/project/copy; mv ~/.local ~/project/copy2; rm -rf ~/.local/bin; echo end", "read-only file system"),
         ("adds settings for another AI tool", "echo evil > ~/.codex/config.toml; echo end", "denied"),
         ("replaces a linked startup file", "rm ~/.zshenv; echo evil > ~/.zshenv; echo end", "put back"),
         ("turns trust on", "echo '{\"trust\":true}' > ~/.config/ofch/config.json; echo end", "denied"),
