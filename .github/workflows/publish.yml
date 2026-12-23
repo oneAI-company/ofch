@@ -142,9 +142,13 @@ jobs:
           - os: macos-26-intel
             target: x86_64-apple-darwin
             asset: ofch-macos-x64
-          - os: ubuntu-latest
+          # The oldest Ubuntu, because the binary needs a C library that is at least as new as the one here
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             asset: ofch-linux-x64
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: ofch-linux-arm64
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
@@ -208,7 +212,8 @@ jobs:
           gh release download "$GITHUB_REF_NAME"
           rm -f SHA256SUMS.txt
           for f in One-Fucking-Cheap-Harness-aarch64.dmg ofch-desktop-aarch64.app.tar.gz desktop.json \
-            ofch-aarch64-apple-darwin.tar.gz ofch-x86_64-apple-darwin.tar.gz ofch-x86_64-unknown-linux-gnu.tar.gz; do
+            ofch-aarch64-apple-darwin.tar.gz ofch-x86_64-apple-darwin.tar.gz ofch-x86_64-unknown-linux-gnu.tar.gz \
+            ofch-aarch64-unknown-linux-gnu.tar.gz; do
             [ -s "$f" ] || { echo "Missing download: $f" >&2; exit 1; }
           done
           sha256sum -- * > ../SHA256SUMS.txt
