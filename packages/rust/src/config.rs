@@ -207,72 +207,8 @@ pub fn fetch_gcloud_access_token() -> String {
     String::new()
 }
 
-fn str_non_empty(v: Option<&Value>, key: &str) -> String {
-    v.and_then(|x| x.get(key))
-        .and_then(|s| s.as_str())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string()
-}
-
-fn org_vertex_uses_wif(org: Option<&Value>) -> Option<String> {
-    let vtx = org.and_then(|o| o.pointer("/providers/vertex"))?;
-    if !vtx.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return None;
-    }
-    let project = str_non_empty(Some(vtx), "project");
-    let has_wif = vtx.get("wif_configured").and_then(|v| v.as_bool()).unwrap_or(false)
-        || !str_non_empty(Some(vtx), "wif_provider").is_empty();
-    let has_sa = vtx.get("sa_configured").and_then(|v| v.as_bool()).unwrap_or(false);
-    let mode = str_non_empty(Some(vtx), "auth_mode").to_lowercase();
-    let uses_wif = (mode == "wif" && has_wif)
-        || (mode != "sa_json" && has_wif && !has_sa)
-        || (!has_sa && has_wif);
-    if uses_wif && !project.is_empty() {
-        Some(project)
-    } else {
-        None
-    }
-}
-
-fn org_bedrock_uses_oidc(org: Option<&Value>) -> Option<String> {
-    let bdr = org.and_then(|o| o.pointer("/providers/bedrock"))?;
-    if !bdr.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return None;
-    }
-    let has_oidc = bdr.get("oidc_configured").and_then(|v| v.as_bool()).unwrap_or(false)
-        || !str_non_empty(Some(bdr), "role_arn").is_empty();
-    let has_key = bdr.get("key_configured").and_then(|v| v.as_bool()).unwrap_or(false);
-    let mode = str_non_empty(Some(bdr), "auth_mode").to_lowercase();
-    let uses_oidc = (mode == "oidc" && has_oidc)
-        || (mode != "api_key" && has_oidc && !has_key)
-        || (!has_key && has_oidc);
-    if uses_oidc {
-        Some(str_non_empty(Some(bdr), "region"))
-    } else {
-        None
-    }
-}
-
 pub fn org_vault_summary(org: Option<&Value>) -> Vec<&'static str> {
-    let mut active = Vec::new();
-    let Some(prov) = org.and_then(|o| o.get("providers")) else {
-        return active;
-    };
-    let flag = |p: &str, k: &str| {
-        prov.get(p).and_then(|x| x.get("enabled")).and_then(|v| v.as_bool()).unwrap_or(false)
-            && prov.get(p).and_then(|x| x.get(k)).and_then(|v| v.as_bool()).unwrap_or(false)
-    };
-    if org_vertex_uses_wif(org).is_some() || flag("vertex", "sa_configured") {
-        active.push("vertex");
-    }
-    if flag("gemini", "key_configured") { active.push("gemini"); }
-    if flag("anthropic", "key_configured") { active.push("anthropic"); }
-    if flag("openai", "key_configured") { active.push("openai"); }
-    if org_bedrock_uses_oidc(org).is_some() || flag("bedrock", "key_configured") {
-        active.push("bedrock");
-    }
-    active
+    ofch_core::provider::summarize_org_providers(org).ids
 }
 
 pub fn provider_for_model(model: &str) -> &'static str {
@@ -401,18 +337,18 @@ pub fn summarize_local_providers() -> Vec<String> {
 pub fn active_provider_label(model: &str, org: Option<&Value>, theme: &Theme, c: bool) -> String {
     let keys = load_local_keys();
     let prov = provider_for_model(model);
-    let vault = org_vault_summary(org);
+    let org_summary = ofch_core::provider::summarize_org_providers(org);
     match prov {
         "anthropic" => {
             if !env_non_empty("ANTHROPIC_API_KEY").is_empty() { return format!("{} {}", accent("Anthropic", theme, c), dim("(env ANTHROPIC_API_KEY)", c)); }
             if !key_str(&keys, "anthropic_api_key").is_empty() { return format!("{} {}", accent("Anthropic", theme, c), dim("(local key)", c)); }
-            if vault.contains(&"anthropic") { return format!("{} {}", accent("Anthropic", theme, c), dim("(Org Vault)", c)); }
+            if org_summary.contains("anthropic") { return format!("{} {}", accent("Anthropic", theme, c), dim("(Org Vault)", c)); }
             format!("{} {}", amber("none", c), dim("— run /keys", c))
         }
         "openai" => {
             if !env_non_empty("OPENAI_API_KEY").is_empty() { return format!("{} {}", accent("OpenAI", theme, c), dim("(env OPENAI_API_KEY)", c)); }
             if !key_str(&keys, "openai_api_key").is_empty() { return format!("{} {}", accent("OpenAI", theme, c), dim("(local key)", c)); }
-            if vault.contains(&"openai") { return format!("{} {}", accent("OpenAI", theme, c), dim("(Org Vault)", c)); }
+            if org_summary.contains("openai") { return format!("{} {}", accent("OpenAI", theme, c), dim("(Org Vault)", c)); }
             format!("{} {}", amber("none", c), dim("— run /keys", c))
         }
         "bedrock" => {
@@ -426,8 +362,8 @@ pub fn active_provider_label(model: &str, org: Option<&Value>, theme: &Theme, c:
             if !key_str(&keys, "bedrock_api_key").is_empty() {
                 return format!("{} {}", accent("AWS Bedrock", theme, c), dim(&format!("(local key · {reg})"), c));
             }
-            if vault.contains(&"bedrock") {
-                if let Some(oidc_reg) = org_bedrock_uses_oidc(org) {
+            if org_summary.contains("bedrock") {
+                if let Some(oidc_reg) = &org_summary.bedrock_oidc_region {
                     let meta = if oidc_reg.is_empty() {
                         "(Org IAM OIDC)".to_string()
                     } else {
@@ -446,9 +382,9 @@ pub fn active_provider_label(model: &str, org: Option<&Value>, theme: &Theme, c:
                 let k = key_str(&keys, "vertex_project");
                 if !k.is_empty() { k } else { env_non_empty("VERTEX_PROJECT") }
             };
-            if explicit_proj.is_empty() && (vault.contains(&"vertex") || vault.contains(&"gemini")) {
-                if vault.contains(&"vertex") {
-                    if let Some(wif_proj) = org_vertex_uses_wif(org) {
+            if explicit_proj.is_empty() && (org_summary.contains("vertex") || org_summary.contains("gemini")) {
+                if org_summary.contains("vertex") {
+                    if let Some(wif_proj) = &org_summary.vertex_wif_project {
                         return format!("{} {}", accent("Vertex AI", theme, c), dim(&format!("(Org WIF · {wif_proj})"), c));
                     }
                     return format!("{} {}", accent("Vertex AI", theme, c), dim("(Org Vault)", c));
@@ -961,7 +897,7 @@ mod snapshot_tests {
     }
 
     #[test]
-    fn org_vault_summary_detects_vertex_wif_and_bedrock_oidc() {
+    fn org_vault_summary_uses_shared_ofch_core_parser() {
         let org = serde_json::json!({
             "providers": {
                 "vertex": {
@@ -981,20 +917,5 @@ mod snapshot_tests {
             }
         });
         assert_eq!(org_vault_summary(Some(&org)), vec!["vertex", "bedrock"]);
-        assert_eq!(org_vertex_uses_wif(Some(&org)).as_deref(), Some("two-bed-one-gpu"));
-        assert_eq!(org_bedrock_uses_oidc(Some(&org)).as_deref(), Some("eu-central-1"));
-
-        let missing_project = serde_json::json!({
-            "providers": {
-                "vertex": {
-                    "enabled": true,
-                    "auth_mode": "wif",
-                    "project": "",
-                    "wif_configured": true,
-                    "sa_configured": false
-                }
-            }
-        });
-        assert!(org_vault_summary(Some(&missing_project)).is_empty());
     }
 }

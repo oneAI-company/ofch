@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Palette, Plug, Sliders } from "lucide-react";
 import { openExternalUrl } from "../lib/api";
-import { summarizeOrgProviders } from "../lib/onboarding";
+import { resolveOrgProviderSummary } from "../lib/onboarding";
 import type { CloudStatus, DeskSettings, ModelSpec } from "../lib/types";
 import { FlatSelect } from "./FlatSelect";
 import { McpSettings } from "./McpSettings";
@@ -205,7 +205,7 @@ export function SettingsModal({
             </div>
 
           {cloudStatus?.signed_in && (() => {
-            const { labels: orgProviders } = summarizeOrgProviders(cloudStatus.org?.providers);
+            const { labels: orgProviders } = resolveOrgProviderSummary(cloudStatus);
             return (
               <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, fontSize: 13.5 }}>
                 <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>

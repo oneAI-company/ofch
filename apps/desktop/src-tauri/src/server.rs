@@ -2899,6 +2899,7 @@ async fn h_cloud_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     } else {
         Value::Null
     };
+    let org_providers = ofch_core::provider::summarize_org_providers(org_detail.as_ref()).to_json();
     let org = org_detail.unwrap_or_else(|| {
         if signed_in {
             json!({
@@ -2916,6 +2917,7 @@ async fn h_cloud_status(State(state): State<Arc<AppState>>) -> Json<Value> {
         "use_managed_llm": s.get("cloud_use_managed_llm").and_then(|v| v.as_bool()).unwrap_or(true),
         "user": user,
         "org": org,
+        "org_providers": org_providers,
         "org_error": org_error,
     }))
 }

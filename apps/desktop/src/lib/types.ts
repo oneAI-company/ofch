@@ -151,11 +151,20 @@ export interface Project {
   last_workspace_mode?: "local" | "worktree";
 }
 
+export interface OrgProviderSummary {
+  ids: string[];
+  labels: string[];
+  has_keyless: boolean;
+  vertex_wif_project?: string | null;
+  bedrock_oidc_region?: string | null;
+}
+
 export interface CloudStatus {
   signed_in: boolean;
   cloud_url: string;
   admin_url: string;
   use_managed_llm: boolean;
+  org_providers?: OrgProviderSummary | null;
   org_error?: string | null;
   user: { email: string; name: string; role: string } | null;
   org: {
