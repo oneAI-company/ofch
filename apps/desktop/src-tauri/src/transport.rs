@@ -1130,6 +1130,11 @@ pub(crate) fn is_coding_model_candidate(model_id: &str, provider: &str) -> bool 
             if has_dated_suffix(&low) {
                 return false;
             }
+            if low.starts_with("claude-") {
+                return low.starts_with("claude-opus-")
+                    || low.starts_with("claude-sonnet-")
+                    || low.starts_with("claude-haiku-");
+            }
             low.starts_with("gemini-")
                 && !low.starts_with("gemini-1.")
                 && !low.starts_with("gemini-2.0")
@@ -1149,6 +1154,9 @@ pub(crate) fn human_model_label(model_id: &str, provider: &str, display_name: &s
         return trimmed_dn.to_string();
     }
     let mut clean = model_id.trim().to_string();
+    if let Some(rest) = clean.strip_prefix("vertex/") {
+        clean = rest.to_string();
+    }
     for pfx in ["us.", "eu.", "apac.", "global."] {
         if let Some(rest) = clean.strip_prefix(pfx) {
             clean = rest.to_string();
@@ -1197,7 +1205,9 @@ pub(crate) fn human_model_label(model_id: &str, provider: &str, display_name: &s
         i += 1;
     }
     let pretty = out_parts.join(" ");
-    if provider == "bedrock" {
+    if provider == "vertex" && model_id.to_lowercase().contains("claude") {
+        format!("{pretty} (Vertex)")
+    } else if provider == "bedrock" {
         format!("{pretty} (Bedrock)")
     } else if pretty.is_empty() {
         model_id.to_string()
@@ -1207,7 +1217,8 @@ pub(crate) fn human_model_label(model_id: &str, provider: &str, display_name: &s
 }
 
 fn model_sort_key(model_id: &str) -> (u8, i32, String) {
-    let low = model_id.to_lowercase();
+    let full = model_id.to_lowercase();
+    let low = full.strip_prefix("vertex/").unwrap_or(&full).to_string();
     // Group order: flagship frontier models first, descending by major/minor version
     let family_rank = if low.starts_with("claude-opus") {
         0
@@ -1273,62 +1284,69 @@ async fn discover_local_vertex_models(
         format!("https://{loc}-aiplatform.googleapis.com/v1beta1")
     };
     let mut out: Vec<Value> = Vec::new();
-    let mut page_token = String::new();
     let mut use_quota_header = true;
-    for _ in 0..3 {
-        let url = format!("{base}/publishers/google/models");
-        let mut qparams: Vec<(&str, &str)> = vec![("pageSize", "100")];
-        if !page_token.is_empty() {
-            qparams.push(("pageToken", page_token.as_str()));
-        }
-        let mut req = client.get(&url).query(&qparams).bearer_auth(&tok);
-        if use_quota_header && !project.is_empty() {
-            req = req.header("x-goog-user-project", project);
-        }
-        let resp = match req.send().await {
-            Ok(r) if r.status().is_success() => r,
-            Ok(_) if use_quota_header => {
-                use_quota_header = false;
-                match client.get(&url).query(&qparams).bearer_auth(&tok).send().await {
-                    Ok(r) if r.status().is_success() => r,
-                    _ => break,
+    for publisher in ["google", "anthropic"] {
+        let mut page_token = String::new();
+        for _ in 0..3 {
+            let url = format!("{base}/publishers/{publisher}/models");
+            let mut qparams: Vec<(&str, &str)> = vec![("pageSize", "100")];
+            if !page_token.is_empty() {
+                qparams.push(("pageToken", page_token.as_str()));
+            }
+            let mut req = client.get(&url).query(&qparams).bearer_auth(&tok);
+            if use_quota_header && !project.is_empty() {
+                req = req.header("x-goog-user-project", project);
+            }
+            let resp = match req.send().await {
+                Ok(r) if r.status().is_success() => r,
+                Ok(_) if use_quota_header => {
+                    use_quota_header = false;
+                    match client.get(&url).query(&qparams).bearer_auth(&tok).send().await {
+                        Ok(r) if r.status().is_success() => r,
+                        _ => break,
+                    }
+                }
+                _ => break,
+            };
+            let Ok(data) = resp.json::<Value>().await else {
+                break;
+            };
+            let items = data
+                .get("publisherModels")
+                .or_else(|| data.get("models"))
+                .and_then(|v| v.as_array());
+            if let Some(arr) = items {
+                for item in arr {
+                    let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let mut mid = raw_name.rsplit('/').next().unwrap_or(raw_name);
+                    if let Some((head, _)) = mid.split_once('@') {
+                        mid = head;
+                    }
+                    if is_coding_model_candidate(mid, "vertex") {
+                        let dn = item.get("displayName").and_then(|v| v.as_str()).unwrap_or("");
+                        let full_id = if publisher == "anthropic" {
+                            format!("vertex/{mid}")
+                        } else {
+                            mid.to_string()
+                        };
+                        let label = human_model_label(&full_id, "vertex", dn);
+                        out.push(json!({
+                            "id": full_id,
+                            "label": label,
+                            "provider": "vertex",
+                        }));
+                    }
                 }
             }
-            _ => break,
-        };
-        let Ok(data) = resp.json::<Value>().await else {
-            break;
-        };
-        let items = data
-            .get("publisherModels")
-            .or_else(|| data.get("models"))
-            .and_then(|v| v.as_array());
-        if let Some(arr) = items {
-            for item in arr {
-                let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let mut mid = raw_name.rsplit('/').next().unwrap_or(raw_name);
-                if let Some((head, _)) = mid.split_once('@') {
-                    mid = head;
-                }
-                if is_coding_model_candidate(mid, "vertex") {
-                    let dn = item.get("displayName").and_then(|v| v.as_str()).unwrap_or("");
-                    let label = human_model_label(mid, "vertex", dn);
-                    out.push(json!({
-                        "id": mid,
-                        "label": label,
-                        "provider": "vertex",
-                    }));
-                }
+            page_token = data
+                .get("nextPageToken")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if page_token.is_empty() {
+                break;
             }
-        }
-        page_token = data
-            .get("nextPageToken")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if page_token.is_empty() {
-            break;
         }
     }
     out
