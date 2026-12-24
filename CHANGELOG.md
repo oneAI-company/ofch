@@ -2,6 +2,10 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.4
+
+- Smoothly animate the update banner wave in the Mac app
+
 ## 0.6.3
 
 - Volume seat pricing in onboarding ($69.99 down to $49.99)
