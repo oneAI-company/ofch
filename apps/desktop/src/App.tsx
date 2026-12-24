@@ -2392,7 +2392,7 @@ export default function App() {
                               letterSpacing: "0.04em",
                             }}
                           >
-                            {activeThread.pending_approval.kind === "mcp" ? "MCP CHANGE" : "HOST CREDENTIAL APPROVAL"} ·{" "}
+                            {activeThread.pending_approval.kind === "mcp" ? "MCP CHANGE" : "HOST APPROVAL"} ·{" "}
                             {activeThread.pending_approval.blocked_path}
                           </span>
                         </div>

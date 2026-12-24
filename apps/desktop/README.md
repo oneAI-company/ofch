@@ -30,7 +30,7 @@ This client executes local workspace tools inside a kernel-enforced sandbox, per
 ## Security Model (Auditable by Design)
 
 - **Zero plaintext secrets on disk**: Session JWTs, per-session signing keys, and optional BYOK keys are stored in the OS Keychain (`company.oneai.harness`).
-- **Kernel-enforced bash sandbox**: Every agent command runs inside macOS Seatbelt (`sandbox-exec`) blocking reads/writes to `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.config/gcloud`, `~/.config/gh`, `~/Library/Keychains`, and harness settings, while enforcing read-only access on attached reference folders.
+- **Kernel-enforced bash sandbox**: Every agent command runs inside macOS Seatbelt (`sandbox-exec`) blocking reads/writes to keys and logins (such as `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/Library/Keychains` and browser data) and harness settings, opening other apps, and changes to what runs outside the sandbox later (such as `~/.zshrc` and `~/.gitconfig`), while enforcing read-only access on attached reference folders.
 - **Real-time secret redaction**: Private keys, API keys, GitHub PATs, AWS keys, and JWTs are scrubbed before tool output reaches transcripts or the cloud.
 - **Per-session cryptographic signing**: Authenticated requests to One AI Cloud are signed with a server-issued per-session 256-bit HMAC key (`X-OneAI-Timestamp`, `X-OneAI-Nonce`, `X-OneAI-Signature`) over TLS 1.3 with Google Trust Services SPKI pinning.
 - **Zero open ports for Mobile Remote**: Pairing connects outbound over TLS WebSocket to One AI Remote Relay with a strict allowlist of thread actions and 1-click phone revocation directly from the desktop app.

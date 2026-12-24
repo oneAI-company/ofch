@@ -4,21 +4,22 @@
 use crate::store::atomic_write_bytes;
 use base64::Engine;
 use chrono::Utc;
-use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
-use tokio_tungstenite::tungstenite::Message;
 
 const VIEWPORT_W: i64 = 1280;
 const VIEWPORT_H: i64 = 840;
+/// One answer of Chrome. The largest ones are screenshots.
+const MAX_CDP_MESSAGE: u64 = 64 << 20;
 
 const SNAPSHOT_JS: &str = r#"
 (() => {
@@ -122,9 +123,30 @@ pub fn find_chrome_binary() -> Option<PathBuf> {
     None
 }
 
-fn pick_free_port() -> Result<u16, String> {
-    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    Ok(listener.local_addr().map_err(|e| e.to_string())?.port())
+/// Start Chrome in a process group of its own, with a private connection to it.
+///
+/// With `--remote-debugging-pipe`, Chrome reads commands from file 3 and writes answers to file 4. Nobody else can use
+/// that connection, and Chrome quits when we do.
+fn spawn_with_pipe(cmd: &mut Command) -> std::io::Result<(Child, UnixStream)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let (ours, chromes) = std::os::unix::net::UnixStream::pair()?;
+    let fd = chromes.as_raw_fd();
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::setsid();
+            // `fd` can be 3 or 4 itself, so it moves out of the way first. The copies stay open in Chrome.
+            let copy = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 5);
+            if copy < 0 || libc::dup2(copy, 3) < 0 || libc::dup2(copy, 4) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    ours.set_nonblocking(true)?;
+    let ours = UnixStream::from_std(ours)?;
+    Ok((cmd.spawn()?, ours))
 }
 
 /// Strictly validate and normalize browser navigation targets so the unsandboxed Chrome
@@ -324,6 +346,8 @@ pub struct BrowserSession {
     alive: Arc<AtomicBool>,
     child: Mutex<Option<Child>>,
     cmd_tx: AsyncMutex<Option<mpsc::UnboundedSender<String>>>,
+    /// Chrome's name for our connection to the page
+    page: Mutex<String>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
     cmd_id: AtomicU64,
     ws_tx: broadcast::Sender<Value>,
@@ -358,6 +382,7 @@ impl BrowserSession {
             alive: Arc::new(AtomicBool::new(false)),
             child: Mutex::new(None),
             cmd_tx: AsyncMutex::new(None),
+            page: Mutex::new(String::new()),
             pending: Arc::new(Mutex::new(HashMap::new())),
             cmd_id: AtomicU64::new(1),
             ws_tx,
@@ -433,16 +458,17 @@ impl BrowserSession {
     }
 
     async fn start_unlocked(&self) -> Result<(), String> {
+        // After its page was closed, an old Chrome can still be there and use the profile
+        self.stop_unlocked().await;
         let chrome_bin = find_chrome_binary().ok_or_else(|| {
             "No Chrome or Chromium binary found. Install Google Chrome or set ONEAI_CHROME_BIN.".to_string()
         })?;
         let _ = fs::create_dir_all(&self.profile_dir);
         let _ = fs::create_dir_all(&self.logs_dir);
-        let port = pick_free_port()?;
         let headed = self.state.lock().unwrap().headed;
 
         let mut args: Vec<String> = vec![
-            format!("--remote-debugging-port={port}"),
+            "--remote-debugging-pipe".into(),
             format!("--user-data-dir={}", self.profile_dir.display()),
             format!("--window-size={VIEWPORT_W},{VIEWPORT_H}"),
             "--no-first-run".into(),
@@ -471,66 +497,20 @@ impl BrowserSession {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::setsid();
-                    Ok(())
-                });
-            }
-        }
-        let child = cmd.spawn().map_err(|e| format!("Failed to spawn Chrome: {e}"))?;
+        let (child, pipe) = spawn_with_pipe(&mut cmd).map_err(|e| format!("Failed to spawn Chrome: {e}"))?;
         *self.child.lock().unwrap() = Some(child);
 
-        let http = crate::transport::build_standard_local_client(2);
-        let mut ws_url = String::new();
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline {
-            {
-                let mut cg = self.child.lock().unwrap();
-                if let Some(ref mut ch) = *cg {
-                    if let Ok(Some(_)) = ch.try_wait() {
-                        return Err("Chrome exited unexpectedly during startup.".into());
-                    }
-                }
-            }
-            if let Ok(resp) = http.get(format!("http://127.0.0.1:{port}/json/list")).send().await {
-                if let Ok(targets) = resp.json::<Vec<Value>>().await {
-                    for t in targets {
-                        if t.get("type").and_then(|v| v.as_str()) == Some("page") {
-                            if let Some(u) = t.get("webSocketDebuggerUrl").and_then(|v| v.as_str()) {
-                                ws_url = u.to_string();
-                                break;
-                            }
-                        }
-                    }
-                    if !ws_url.is_empty() {
-                        break;
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(150)).await;
-        }
-
-        if ws_url.is_empty() {
-            self.stop_unlocked().await;
-            return Err("Timed out waiting for Chrome DevTools Protocol endpoint.".into());
-        }
-
-        let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
-            .await
-            .map_err(|e| format!("CDP WebSocket connect failed: {e}"))?;
-        let (mut sink, mut stream) = ws_stream.split();
+        let (from_chrome, mut to_chrome) = pipe.into_split();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         *self.cmd_tx.lock().await = Some(tx.clone());
+        self.page.lock().unwrap().clear();
         self.alive.store(true, Ordering::Relaxed);
 
         let alive_w = self.alive.clone();
         tokio::spawn(async move {
             while let Some(msg) = rx.recv().await {
-                if sink.send(Message::Text(msg)).await.is_err() {
+                // A zero byte ends each message. JSON never contains one.
+                if to_chrome.write_all(&[msg.as_bytes(), &[0]].concat()).await.is_err() {
                     break;
                 }
             }
@@ -544,9 +524,15 @@ impl BrowserSession {
         let ack_tx = tx.clone();
 
         tokio::spawn(async move {
-            while let Some(Ok(msg)) = stream.next().await {
-                let Message::Text(text) = msg else { continue };
-                let Ok(data) = serde_json::from_str::<Value>(&text) else { continue };
+            let mut from_chrome = BufReader::new(from_chrome);
+            let mut msg = Vec::new();
+            loop {
+                msg.clear();
+                let read = (&mut from_chrome).take(MAX_CDP_MESSAGE).read_until(0, &mut msg).await;
+                if read.is_err() || msg.pop() != Some(0) {
+                    break; // Chrome has quit, or the message is far too long
+                }
+                let Ok(data) = serde_json::from_slice::<Value>(&msg) else { continue };
                 if let Some(id) = data.get("id").and_then(|v| v.as_u64()) {
                     if let Some(waiter) = pending_r.lock().unwrap().remove(&id) {
                         if let Some(err) = data.get("error") {
@@ -560,6 +546,8 @@ impl BrowserSession {
                 let method = data.get("method").and_then(|v| v.as_str()).unwrap_or("");
                 let params = data.get("params").cloned().unwrap_or_else(|| json!({}));
                 match method {
+                    // The page was closed
+                    "Target.detachedFromTarget" => break,
                     "Page.screencastFrame" => {
                         let sid = params.get("sessionId").and_then(|v| v.as_i64());
                         let b64 = params.get("data").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -574,6 +562,7 @@ impl BrowserSession {
                         if let Some(s) = sid {
                             let ack = json!({
                                 "id": 900_000_000 + (s.unsigned_abs() % 100_000),
+                                "sessionId": data["sessionId"],
                                 "method": "Page.screencastFrameAck",
                                 "params": { "sessionId": s },
                             });
@@ -709,6 +698,11 @@ impl BrowserSession {
             }
         });
 
+        if let Err(e) = self.attach_to_page().await {
+            let has_quit = !self.is_running();
+            self.stop_unlocked().await;
+            return Err(if has_quit { "Chrome exited unexpectedly during startup.".into() } else { e });
+        }
         self.send_cdp("Page.enable", None, 10).await?;
         self.send_cdp("Runtime.enable", None, 10).await?;
         self.send_cdp("Network.enable", None, 10).await?;
@@ -735,19 +729,43 @@ impl BrowserSession {
         Ok(())
     }
 
+    /// Chrome answers as soon as it is ready, and opens its first page a moment later.
+    async fn attach_to_page(&self) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            let found = self.send_cdp("Target.getTargets", None, 15).await?;
+            let targets = found["targetInfos"].as_array().cloned().unwrap_or_default();
+            let mut pages = targets.iter().filter(|t| t["type"] == "page");
+            let first = pages.clone().next();
+            if let Some(page) = pages.find(|t| t["url"] == "about:blank").or(first) {
+                let to = json!({ "targetId": page["targetId"], "flatten": true });
+                let attached = self.send_cdp("Target.attachToTarget", Some(to), 10).await?;
+                *self.page.lock().unwrap() = attached["sessionId"].as_str().unwrap_or_default().to_string();
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err("Timed out waiting for the first page of Chrome.".into())
+    }
+
+    /// To the page, or to Chrome itself as long as there is no page.
     async fn send_cdp(&self, method: &str, params: Option<Value>, timeout_secs: u64) -> Result<Value, String> {
         let tx = self
             .cmd_tx
             .lock()
             .await
             .clone()
-            .ok_or_else(|| "Browser CDP socket is not connected.".to_string())?;
+            .ok_or_else(|| "Chrome is not connected.".to_string())?;
         let cid = self.cmd_id.fetch_add(1, Ordering::Relaxed);
         let (res_tx, res_rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(cid, res_tx);
         let mut msg = json!({ "id": cid, "method": method });
         if let Some(p) = params {
             msg["params"] = p;
+        }
+        let page = self.page.lock().unwrap().clone();
+        if !page.is_empty() {
+            msg["sessionId"] = page.into();
         }
         tx.send(msg.to_string()).map_err(|_| "CDP send channel closed".to_string())?;
         match tokio::time::timeout(Duration::from_secs(timeout_secs), res_rx).await {
@@ -1497,5 +1515,59 @@ mod tests {
             "https://example.com/"
         );
         assert_eq!(validate_navigation_url("about:blank", Some(4110)).unwrap(), "about:blank");
+    }
+
+    async fn wait_until(done: &dyn Fn() -> bool) {
+        let start = Instant::now();
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// The real Chrome, if there is one. What the agent does in it works, and no other program can connect to it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_chrome_works_for_us_and_opens_no_port() {
+        if find_chrome_binary().is_none() || !cfg!(target_os = "macos") {
+            return;
+        }
+        let page = r#"<title>Shop</title><h1>Welcome</h1><input placeholder="Name">
+            <button onclick="document.title = 'Hi ' + document.querySelector('input').value">Say hi</button>
+            <script>console.error('it broke')</script>"#;
+        let app = axum::Router::new().route("/", axum::routing::get(move || async move { axum::response::Html(page) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let open_ports = |who: &str, id: u32| {
+            let args = ["-nP", "-a", who, &id.to_string(), "-iTCP", "-sTCP:LISTEN"].map(String::from);
+            String::from_utf8(Command::new("/usr/sbin/lsof").args(args).output().unwrap().stdout).unwrap()
+        };
+
+        let tmp = std::env::temp_dir().join(format!("oneai-chrome-{}", crate::store::random_hex(4)));
+        let browser = BrowserSession::new("t".into(), tmp.join("session"), tmp.join("profile"), None, broadcast::channel(8).0);
+        let pid = || browser.child.lock().unwrap().as_ref().unwrap().id();
+        for _ in 0..2 {
+            let opened = browser.execute("open", &json!({ "url": url })).await.unwrap();
+            assert_eq!((&opened["title"], &opened["headings"]), (&json!("Shop"), &json!(["Welcome"])));
+            assert_eq!(opened["console_errors"][0]["text"], "it broke");
+            assert!(fs::read(opened["screenshot_path"].as_str().unwrap()).unwrap().starts_with(b"\x89PNG"));
+            browser.execute("fill", &json!({ "target": "e1", "text": "Ann" })).await.unwrap();
+            assert_eq!(browser.execute("click", &json!({ "target": "e2" })).await.unwrap()["title"], "Hi Ann");
+            let long = browser.execute("eval", &json!({ "expression": "'x'.repeat(5000000)" })).await.unwrap();
+            assert_eq!(long["value"].as_str().unwrap().len(), 5_000_000);
+
+            assert!(open_ports("-p", std::process::id()).contains("LISTEN"), "our own web server shows that the check works");
+            assert_eq!(open_ports("-g", pid()), "", "Chrome and its helpers");
+
+            // Somebody closes the page. The next action starts Chrome again with the same profile.
+            let _ = browser.send_cdp("Page.close", None, 5).await;
+            wait_until(&|| !browser.is_running()).await;
+        }
+        browser.ensure_started(None).await.unwrap();
+        let group = pid() as libc::pid_t;
+        browser.stop().await;
+        assert!(!browser.is_running());
+        wait_until(&|| unsafe { libc::killpg(group, 0) } != 0).await; // no process is left
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
