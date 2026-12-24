@@ -3157,6 +3157,57 @@ button { background: none; border: 0; padding: 0; cursor: pointer; }
   color: var(--ink-secondary);
 }
 
+/* ── Startup loading skeletons (zero empty-state flash) ──────────────────── */
+@keyframes bootSkelPulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 0.72; }
+}
+.boot-skel-bar {
+  border-radius: 6px;
+  background: var(--border-secondary);
+  animation: bootSkelPulse 1.4s ease-in-out infinite;
+}
+.boot-skeleton {
+  max-width: 720px;
+  width: 100%;
+  margin: 40px auto 0;
+  padding: 0 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.boot-skel-kicker {
+  width: 160px;
+  height: 12px;
+}
+.boot-skel-title {
+  width: 320px;
+  max-width: 70%;
+  height: 24px;
+}
+.boot-skel-card {
+  margin-top: 10px;
+  padding: 18px 20px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid var(--border-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.boot-skel-line-lg { width: 88%; height: 13px; }
+.boot-skel-line-md { width: 66%; height: 13px; }
+.boot-skel-line-sm { width: 42%; height: 13px; }
+
+.sb-skeleton {
+  padding: 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.sb-skel-head { width: 58%; height: 11px; }
+.sb-skel-row { width: 92%; height: 24px; border-radius: 7px; }
+.sb-skel-row.is-short { width: 74%; }
+
 .toast {
   position: fixed;
   top: 62px;

@@ -3,6 +3,7 @@ import type {
   ArtifactMeta,
   AutopilotAgent,
   AutopilotPr,
+  BootstrapPayload,
   BrowserStatusPayload,
   CloudStatus,
   DeskSettings,
@@ -88,13 +89,18 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   health: () => req<{ ok: boolean; today_spend_usd: number; cost_caps_enabled?: boolean; daily_cost_cap_usd: number }>("/api/health"),
+  bootstrap: (threadId?: string | null) =>
+    req<BootstrapPayload>(
+      threadId ? `/api/bootstrap?thread_id=${encodeURIComponent(threadId)}` : "/api/bootstrap",
+    ),
   models: () => req<ModelSpec[]>("/api/models"),
   getSettings: () => req<DeskSettings>("/api/settings"),
   patchSettings: (patch: Partial<DeskSettings>) =>
     req<DeskSettings>("/api/settings", { method: "PATCH", body: JSON.stringify(patch) }),
   reloadThemes: () => req<DeskSettings>("/api/themes/reload", { method: "POST" }),
 
-  listProjects: () => req<Project[]>("/api/projects"),
+  listProjects: (opts?: { cached?: boolean }) =>
+    req<Project[]>(opts?.cached ? "/api/projects?cached=1" : "/api/projects"),
   addProject: (path: string, name?: string) =>
     req<Project>("/api/projects", { method: "POST", body: JSON.stringify({ path, name }) }),
   deleteProject: (id: string) => req<{ ok: boolean; removed_threads?: number }>(`/api/projects/${id}`, { method: "DELETE" }),

@@ -26,7 +26,10 @@ use crate::remote::{
     RemoteBridge,
 };
 use crate::skills::discover_skills;
-use crate::store::{atomic_write_json, expand_tilde, open_inside, random_hex, safe_read_json, utc_now_iso, DeskStore};
+use crate::store::{
+    atomic_write_json, detect_gcloud_project_nonblocking, expand_tilde, open_inside, random_hex, safe_read_json,
+    utc_now_iso, DeskStore,
+};
 use crate::transport::{CloudApiError, CloudClient};
 use crate::voice::VoiceRelay;
 use async_stream::stream;
@@ -39,7 +42,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::Engine;
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -49,7 +52,7 @@ use std::convert::Infallible;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -67,6 +70,8 @@ const ALLOWED_ORIGINS: &[&str] = &[
     "https://tauri.localhost",
 ];
 
+const PROJECT_GIT_CACHE_TTL: Duration = Duration::from_secs(30);
+
 pub struct AppState {
     pub store: DeskStore,
     pub cloud: CloudClient,
@@ -77,6 +82,8 @@ pub struct AppState {
     pub active_runs: Mutex<HashMap<String, Arc<RunControl>>>,
     pub followups: Mutex<HashMap<String, VecDeque<String>>>,
     pub cached_models: Mutex<Option<(Instant, Value)>>,
+    pub project_git_cache: Mutex<HashMap<String, (Instant, Value)>>,
+    pub project_git_refresh_in_flight: AtomicBool,
     pub ipc_token: String,
     pub daemon_url: String,
 }
@@ -89,6 +96,12 @@ impl AppState {
             .and_then(|u| u.port_or_known_default());
         let browser_mgr = BrowserManager::new(sse_tx.clone(), daemon_port);
         let store = DeskStore::new(custom_data_dir);
+        if !store.has_saved_vertex_project() {
+            let tx = sse_tx.clone();
+            let _ = detect_gcloud_project_nonblocking(Some(Box::new(move |_| {
+                let _ = tx.send(json!({ "type": "settings_changed" }));
+            })));
+        }
         let host_id = ensure_persistent_host_id(&store);
         let host_name = detect_host_name();
         let remote = RemoteBridge::new(host_id, host_name);
@@ -102,9 +115,104 @@ impl AppState {
             active_runs: Mutex::new(HashMap::new()),
             followups: Mutex::new(HashMap::new()),
             cached_models: Mutex::new(None),
+            project_git_cache: Mutex::new(HashMap::new()),
+            project_git_refresh_in_flight: AtomicBool::new(false),
             ipc_token,
             daemon_url,
         })
+    }
+
+    pub fn health_payload(&self) -> Value {
+        let (caps_on, daily_cap) = self.store.get_cost_cap_settings();
+        json!({
+            "ok": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "runtime": "native-rust",
+            "telemetry": false,
+            "today_spend_usd": self.store.today_spend_usd(),
+            "cost_caps_enabled": caps_on,
+            "daily_cost_cap_usd": daily_cap,
+        })
+    }
+
+    /// Returns cached remote models if still valid, otherwise the built-in catalog immediately (zero network I/O).
+    pub fn cached_models_or_default(&self) -> Value {
+        if let Ok(g) = self.cached_models.lock() {
+            if let Some((exp, ref val)) = *g {
+                if Instant::now() < exp {
+                    if let Some(arr) = val.get("models").and_then(|v| v.as_array()) {
+                        if !arr.is_empty() {
+                            return Value::Array(arr.clone());
+                        }
+                    }
+                }
+            }
+        }
+        json!(model_catalog())
+    }
+
+    fn merge_project_git_info(mut p: Value, info: Option<&Value>) -> Value {
+        if let Some(po) = p.as_object_mut() {
+            if let Some(io) = info.and_then(|v| v.as_object()) {
+                for (k, v) in io {
+                    po.insert(k.clone(), v.clone());
+                }
+            } else {
+                po.entry("is_git".to_string()).or_insert_with(|| json!(false));
+                po.entry("branch".to_string()).or_insert_with(|| json!(""));
+                po.entry("ahead".to_string()).or_insert_with(|| json!(0));
+                po.entry("behind".to_string()).or_insert_with(|| json!(0));
+            }
+            po.entry("readonly_folders".to_string()).or_insert_with(|| json!([]));
+        }
+        p
+    }
+
+    /// Returns projects from state.json immediately merged with any cached git info, plus whether any entry needs a background refresh.
+    pub fn list_projects_fast(&self) -> (Vec<Value>, bool) {
+        let projects = self.store.list_projects();
+        let now = Instant::now();
+        let cache = self.project_git_cache.lock().unwrap();
+        let mut needs_refresh = false;
+        let out = projects
+            .into_iter()
+            .map(|p| {
+                let path_s = p.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                let cached_info = match cache.get(path_s) {
+                    Some((ts, info)) => {
+                        if now.duration_since(*ts) >= PROJECT_GIT_CACHE_TTL {
+                            needs_refresh = true;
+                        }
+                        Some(info)
+                    }
+                    None => {
+                        needs_refresh = true;
+                        None
+                    }
+                };
+                Self::merge_project_git_info(p, cached_info)
+            })
+            .collect();
+        (out, needs_refresh)
+    }
+
+    pub fn list_threads_summary(&self) -> Vec<Value> {
+        let active_ids: HashSet<String> = self.active_runs.lock().unwrap().keys().cloned().collect();
+        let armed_all = self.store.list_armed_timers(None);
+        self.store
+            .list_threads()
+            .into_iter()
+            .map(|mut t| {
+                let tid = t.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let thr_timers: Vec<&ThreadTimer> = armed_all.iter().filter(|tm| tm.thread_id == tid).collect();
+                let eff = self.effective_status(&t, active_ids.contains(tid), !thr_timers.is_empty());
+                let sess = self.store.session_dir_for(tid);
+                t["status"] = Value::String(eff);
+                t["timers"] = json!(thr_timers);
+                t["pending_approval"] = read_pending_host_approval(&sess).unwrap_or(Value::Null);
+                t
+            })
+            .collect()
     }
 
     /// The sandbox for git calls that the app makes on its own.
@@ -475,6 +583,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/api/health", get(h_health))
+        .route("/api/bootstrap", get(h_bootstrap))
         .route("/api/search", get(h_search_sessions))
         .route("/api/models", get(h_models))
         .route("/api/settings", get(h_get_settings).patch(h_patch_settings))
@@ -606,15 +715,53 @@ fn effective_thread_run_cap_usd(thread: &Value, settings: &Map<String, Value>) -
 }
 
 async fn h_health(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let settings = state.store.get_settings(true);
+    Json(state.health_payload())
+}
+
+#[derive(Deserialize, Default)]
+struct BootstrapQuery {
+    thread_id: Option<String>,
+}
+
+/// Single-shot zero-blocking startup payload: returns health, settings, cached/default models,
+/// projects (with cached git info; refreshes git asynchronously), threads, and the initial
+/// active thread (with full chat history) in one localhost round-trip.
+async fn h_bootstrap(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<BootstrapQuery>,
+) -> Json<Value> {
+    let health = state.health_payload();
+    let settings = Value::Object(state.store.get_settings(true));
+    let models = state.cached_models_or_default();
+    let (projects, needs_git_refresh) = state.list_projects_fast();
+    if needs_git_refresh {
+        spawn_project_git_refresh(state.clone());
+    }
+    let threads = state.list_threads_summary();
+    let preferred_id = q
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let chosen_raw = preferred_id
+        .and_then(|pid| threads.iter().find(|t| t.get("id").and_then(|v| v.as_str()) == Some(pid)))
+        .or_else(|| {
+            threads
+                .iter()
+                .find(|t| !t.get("archived").and_then(|v| v.as_bool()).unwrap_or(false))
+        })
+        .or_else(|| threads.first())
+        .cloned();
+    let active_thread = chosen_raw
+        .map(|t| state.enrich_thread(t))
+        .unwrap_or(Value::Null);
     Json(json!({
-        "ok": true,
-        "version": env!("CARGO_PKG_VERSION"),
-        "runtime": "native-rust",
-        "telemetry": false,
-        "today_spend_usd": state.store.today_spend_usd(),
-        "cost_caps_enabled": cost_caps_enabled(&settings),
-        "daily_cost_cap_usd": effective_daily_cap_usd(&settings),
+        "health": health,
+        "settings": settings,
+        "models": models,
+        "projects": projects,
+        "threads": threads,
+        "active_thread": active_thread,
     }))
 }
 
@@ -680,25 +827,120 @@ async fn h_reload_themes(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(Value::Object(fresh))
 }
 
-fn enrich_project_json(mut p: Value, git_wrap: &[String]) -> Value {
+fn enrich_project_json(p: Value, git_wrap: &[String]) -> (Value, String, Value) {
     let path_s = p.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let info = get_repo_info(Path::new(&path_s), git_wrap);
-    if let (Some(po), Some(io)) = (p.as_object_mut(), info.as_object()) {
-        for (k, v) in io {
-            po.insert(k.clone(), v.clone());
-        }
-        po.entry("readonly_folders".to_string()).or_insert_with(|| json!([]));
-    }
-    p
+    let merged = AppState::merge_project_git_info(p, Some(&info));
+    (merged, path_s, info)
 }
 
-async fn h_list_projects(State(state): State<Arc<AppState>>) -> Json<Value> {
+struct ResetBoolOnDrop<'a>(&'a AtomicBool);
+impl Drop for ResetBoolOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn spawn_project_git_refresh(state: Arc<AppState>) {
+    if state
+        .project_git_refresh_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    tokio::spawn(async move {
+        let _guard = ResetBoolOnDrop(&state.project_git_refresh_in_flight);
+        let projects = state.store.list_projects();
+        if projects.is_empty() {
+            return;
+        }
+        let wrap = Arc::new(state.git_wrap());
+        let tasks = projects.into_iter().map(|p| {
+            let wrap = wrap.clone();
+            let path_s = p.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            tokio::task::spawn_blocking(move || {
+                let info = get_repo_info(Path::new(&path_s), &wrap);
+                (path_s, info)
+            })
+        });
+        let results = futures_util::future::join_all(tasks).await;
+        let now = Instant::now();
+        let mut any_changed = false;
+        {
+            let mut cache = state.project_git_cache.lock().unwrap();
+            for res in results {
+                if let Ok((path_s, info)) = res {
+                    if path_s.is_empty() {
+                        continue;
+                    }
+                    let changed = match cache.get(&path_s) {
+                        Some((_, prev)) => prev != &info,
+                        None => true,
+                    };
+                    if changed {
+                        any_changed = true;
+                    }
+                    cache.insert(path_s, (now, info));
+                }
+            }
+        }
+        if any_changed {
+            state.broadcast(json!({ "type": "projects_changed" }));
+        }
+    });
+}
+
+#[derive(Deserialize, Default)]
+struct ProjectsQuery {
+    #[serde(default)]
+    cached: bool,
+}
+
+async fn h_list_projects(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ProjectsQuery>,
+) -> Json<Value> {
+    if q.cached {
+        let (out, needs_refresh) = state.list_projects_fast();
+        if needs_refresh {
+            spawn_project_git_refresh(state.clone());
+        }
+        return Json(Value::Array(out));
+    }
     let projects = state.store.list_projects();
     let wrap = Arc::new(state.git_wrap());
+    let now = Instant::now();
     let tasks = projects.into_iter().map(|p| {
-        let (fallback, wrap) = (p.clone(), wrap.clone());
-        tokio::task::spawn_blocking(move || enrich_project_json(p, &wrap))
-            .map(move |res| res.unwrap_or(fallback))
+        let path_s = p.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let cached = state
+            .project_git_cache
+            .lock()
+            .unwrap()
+            .get(&path_s)
+            .filter(|(ts, _)| now.duration_since(*ts) < PROJECT_GIT_CACHE_TTL)
+            .map(|(_, info)| info.clone());
+        let state_ref = state.clone();
+        let wrap = wrap.clone();
+        async move {
+            if let Some(info) = cached {
+                return AppState::merge_project_git_info(p, Some(&info));
+            }
+            let fallback = p.clone();
+            match tokio::task::spawn_blocking(move || enrich_project_json(p, &wrap)).await {
+                Ok((merged, path_s, info)) => {
+                    if !path_s.is_empty() {
+                        state_ref
+                            .project_git_cache
+                            .lock()
+                            .unwrap()
+                            .insert(path_s, (Instant::now(), info));
+                    }
+                    merged
+                }
+                Err(_) => fallback,
+            }
+        }
     });
     let out: Vec<Value> = futures_util::future::join_all(tasks).await;
     Json(Value::Array(out))
@@ -714,9 +956,19 @@ async fn h_add_project(State(state): State<Arc<AppState>>, Json(req): Json<Proje
     match state.store.add_project(&req.path, req.name.as_deref()) {
         Ok(p) => {
             let (fallback, wrap) = (p.clone(), state.git_wrap());
-            let enriched = tokio::task::spawn_blocking(move || enrich_project_json(p, &wrap))
-                .await
-                .unwrap_or(fallback);
+            let enriched = match tokio::task::spawn_blocking(move || enrich_project_json(p, &wrap)).await {
+                Ok((merged, path_s, info)) => {
+                    if !path_s.is_empty() {
+                        state
+                            .project_git_cache
+                            .lock()
+                            .unwrap()
+                            .insert(path_s, (Instant::now(), info));
+                    }
+                    merged
+                }
+                Err(_) => fallback,
+            };
             Json(enriched).into_response()
         }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
@@ -748,7 +1000,17 @@ async fn h_add_project_readonly_folder(
     Json(req): Json<ReadonlyFolderReq>,
 ) -> Response {
     match state.store.add_project_readonly_folder(&project_id, &req.path) {
-        Ok(p) => Json(enrich_project_json(p, &state.git_wrap())).into_response(),
+        Ok(p) => {
+            let (merged, path_s, info) = enrich_project_json(p, &state.git_wrap());
+            if !path_s.is_empty() {
+                state
+                    .project_git_cache
+                    .lock()
+                    .unwrap()
+                    .insert(path_s, (Instant::now(), info));
+            }
+            Json(merged).into_response()
+        }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -759,7 +1021,17 @@ async fn h_remove_project_readonly_folder(
     Json(req): Json<ReadonlyFolderReq>,
 ) -> Response {
     match state.store.remove_project_readonly_folder(&project_id, &req.path) {
-        Ok(p) => Json(enrich_project_json(p, &state.git_wrap())).into_response(),
+        Ok(p) => {
+            let (merged, path_s, info) = enrich_project_json(p, &state.git_wrap());
+            if !path_s.is_empty() {
+                state
+                    .project_git_cache
+                    .lock()
+                    .unwrap()
+                    .insert(path_s, (Instant::now(), info));
+            }
+            Json(merged).into_response()
+        }
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -1042,24 +1314,7 @@ async fn h_search_sessions(
 }
 
 async fn h_list_threads(State(state): State<Arc<AppState>>) -> Json<Value> {
-    let active_ids: HashSet<String> = state.active_runs.lock().unwrap().keys().cloned().collect();
-    let armed_all = state.store.list_armed_timers(None);
-    let out: Vec<Value> = state
-        .store
-        .list_threads()
-        .into_iter()
-        .map(|mut t| {
-            let tid = t.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            let thr_timers: Vec<&ThreadTimer> = armed_all.iter().filter(|tm| tm.thread_id == tid).collect();
-            let eff = state.effective_status(&t, active_ids.contains(tid), !thr_timers.is_empty());
-            let sess = state.store.session_dir_for(tid);
-            t["status"] = Value::String(eff);
-            t["timers"] = json!(thr_timers);
-            t["pending_approval"] = read_pending_host_approval(&sess).unwrap_or(Value::Null);
-            t
-        })
-        .collect();
-    Json(Value::Array(out))
+    Json(Value::Array(state.list_threads_summary()))
 }
 
 #[derive(Deserialize)]
@@ -5675,6 +5930,81 @@ mod tests {
         }
 
         srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_bootstrap_returns_full_initial_state_and_refreshes_git_async() {
+        let tmp = std::env::temp_dir().join(format!("oneai-boot-{}", random_hex(4)));
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        for args in [&["init", "-q", "-b", "main"][..], &["commit", "-q", "--allow-empty", "-m", "init"]] {
+            let user = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            assert!(std::process::Command::new("git")
+                .args(user)
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let state = AppState::new(Some(tmp.join("desk")), random_hex(32), "http://127.0.0.1:0".into());
+        let proj = state.store.add_project(&repo.to_string_lossy(), Some("demo")).unwrap();
+        state.store.save_thread(json!({
+            "id": "thr-archived",
+            "project_id": proj["id"],
+            "project_name": "demo",
+            "title": "Archived",
+            "archived": true,
+            "pinned": false,
+            "turns": 0
+        }));
+        state.store.save_thread(json!({
+            "id": "thr-active",
+            "project_id": proj["id"],
+            "project_name": "demo",
+            "title": "Active",
+            "archived": false,
+            "pinned": false,
+            "turns": 1
+        }));
+        let sess = state.store.session_dir_for("thr-active");
+        fs::write(sess.join("ui_history.json"), r#"[{"kind":"user","text":"hello"}]"#).unwrap();
+
+        let mut sse_rx = state.sse_tx.subscribe();
+        let Json(boot) = h_bootstrap(State(state.clone()), Query(BootstrapQuery::default())).await;
+        assert_eq!(boot["health"]["ok"], json!(true));
+        assert!(boot["models"].as_array().map(|a| !a.is_empty()).unwrap_or(false));
+        assert_eq!(boot["projects"].as_array().unwrap().len(), 1);
+        assert_eq!(boot["projects"][0]["name"], json!("demo"));
+        assert_eq!(boot["threads"].as_array().unwrap().len(), 2);
+        // Picks non-archived thread by default and includes ui_history
+        assert_eq!(boot["active_thread"]["id"], json!("thr-active"));
+        assert_eq!(boot["active_thread"]["history"].as_array().unwrap().len(), 1);
+
+        // Explicit preferred thread_id is respected
+        let Json(boot_pref) = h_bootstrap(
+            State(state.clone()),
+            Query(BootstrapQuery { thread_id: Some("thr-archived".into()) }),
+        )
+        .await;
+        assert_eq!(boot_pref["active_thread"]["id"], json!("thr-archived"));
+
+        // Background git refresh should broadcast projects_changed and populate the cache
+        let ev = tokio::time::timeout(Duration::from_secs(5), sse_rx.recv())
+            .await
+            .expect("git refresh broadcast within 5s")
+            .expect("sse event");
+        assert_eq!(ev["type"], json!("projects_changed"));
+
+        let Json(cached_projs) = h_list_projects(
+            State(state.clone()),
+            Query(ProjectsQuery { cached: true }),
+        )
+        .await;
+        assert_eq!(cached_projs[0]["is_git"], json!(true));
+        assert_eq!(cached_projs[0]["branch"], json!("main"));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -7,6 +7,7 @@ import type { AutopilotAgent, CloudStatus, Project, SiblingSuggestion, Thread } 
 interface SidebarProps {
   projects: Project[];
   threads: Thread[];
+  loading?: boolean;
   activeThreadId: string | null;
   cloudStatus: CloudStatus | null;
   cloudAgents: AutopilotAgent[];
@@ -50,6 +51,7 @@ const DEFAULT_VISIBLE_THREADS = 3;
 export function Sidebar({
   projects,
   threads,
+  loading = false,
   activeThreadId,
   cloudStatus,
   cloudAgents,
@@ -206,11 +208,12 @@ export function Sidebar({
           <button
             type="button"
             className="sb-new-btn"
+            disabled={loading && projects.length === 0}
             onClick={() => (projects[0] ? onNewThread(projects[0].id) : onAddProject())}
-            title={projects.length ? "New thread (⌘⇧O)" : "Add project folder"}
+            title={projects.length ? "New thread (⌘⇧O)" : loading ? "Loading workspaces…" : "Add project folder"}
           >
             <Plus size={15} />
-            <span>{projects.length ? "New thread" : "Add folder"}</span>
+            <span>{projects.length || loading ? "New thread" : "Add folder"}</span>
           </button>
 
           {projects.length > 0 && (
@@ -254,7 +257,15 @@ export function Sidebar({
       </div>
 
       <div className="sidebar-scroll">
-        {projects.length === 0 ? (
+        {projects.length === 0 && loading ? (
+          <div className="sb-skeleton" aria-busy="true" aria-label="Loading sessions">
+            <div className="boot-skel-bar sb-skel-head" />
+            <div className="boot-skel-bar sb-skel-row" />
+            <div className="boot-skel-bar sb-skel-row is-short" />
+            <div className="boot-skel-bar sb-skel-head" style={{ marginTop: 12 }} />
+            <div className="boot-skel-bar sb-skel-row" />
+          </div>
+        ) : projects.length === 0 ? (
           <div style={{ padding: "12px 10px", display: "flex", flexDirection: "column", gap: 10 }}>
             <div style={{ fontSize: 13.5, color: "var(--ink-muted)", lineHeight: 1.5 }}>
               Add any local folder or Git repository to start running tasks with One Fucking Cheap Harness.

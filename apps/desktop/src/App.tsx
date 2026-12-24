@@ -60,6 +60,7 @@ import {
 } from "./lib/themes";
 import { formatAgentCompletionReport } from "./lib/voiceTools";
 import { visibleText } from "./lib/visibleText";
+import { readStartupCache, writeStartupCache, type StartupShellCache } from "./lib/startupCache";
 
 interface VoiceRequest {
   title: string;
@@ -71,8 +72,10 @@ interface VoiceRequest {
 }
 
 export default function App() {
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [threads, setThreads] = useState<Thread[]>([]);
+  const initialShellRef = useRef<StartupShellCache | null>(readStartupCache());
+  const [projects, setProjects] = useState<Project[]>(() => initialShellRef.current?.projects ?? []);
+  const [threads, setThreads] = useState<Thread[]>(() => initialShellRef.current?.threads ?? []);
+  const [workspaceLoaded, setWorkspaceLoaded] = useState(false);
   const [models, setModels] = useState<ModelSpec[]>([]);
   const [settings, setSettings] = useState<DeskSettings | null>(null);
   const [activeThread, setActiveThread] = useState<Thread | null>(null);
@@ -85,8 +88,8 @@ export default function App() {
   const [shellInput, setShellInput] = useState("");
   const [shellRunning, setShellRunning] = useState(false);
   const termBodyRef = useRef<HTMLDivElement>(null);
-  const [todaySpend, setTodaySpend] = useState(0);
-  const [dailyCap, setDailyCap] = useState(0);
+  const [todaySpend, setTodaySpend] = useState(() => initialShellRef.current?.todaySpend ?? 0);
+  const [dailyCap, setDailyCap] = useState(() => initialShellRef.current?.dailyCap ?? 0);
   const [liveActivity, setLiveActivity] = useState<{
     phase: string;
     summary: string;
@@ -175,6 +178,11 @@ export default function App() {
   const prevThreadIdRef = useRef<string | null>(null);
   // The thread the user last chose to look at. Late responses for any other thread are ignored.
   const wantedThreadRef = useRef<string | null>(null);
+  const seenSseConnectRef = useRef(false);
+  const terminalOpenRef = useRef(false);
+  terminalOpenRef.current = terminalOpen;
+  const termTabRef = useRef(termTab);
+  termTabRef.current = termTab;
   const agentRequestRef = useRef(0);
   // Something voice prepared that leaves this Mac or changes git history: runs only on a click, except in Trust Mode
   const [voiceRequest, setVoiceRequest] = useState<VoiceRequest | null>(null);
@@ -226,25 +234,50 @@ export default function App() {
     window.setTimeout(() => setToast((cur) => (cur === msg ? "" : cur)), 2800);
   }, []);
 
+  const hydrateThreadSidePanes = useCallback((threadId: string) => {
+    api
+      .listArtifacts(threadId)
+      .then((art) => {
+        if (wantedThreadRef.current === threadId) setArtifacts(art.artifacts);
+      })
+      .catch(() => {});
+    api
+      .getSkills(threadId)
+      .then((sk) => {
+        if (wantedThreadRef.current === threadId) setSkills(sk);
+      })
+      .catch(() => {});
+    api
+      .getTranscript(threadId)
+      .then((tr) => {
+        if (wantedThreadRef.current === threadId) setTranscript(tr.entries);
+      })
+      .catch(() => {});
+    if (terminalOpenRef.current) {
+      api
+        .getTerminal(threadId, termTabRef.current)
+        .then((term) => {
+          if (wantedThreadRef.current === threadId) setTerminalText(term.text);
+        })
+        .catch(() => {});
+    }
+  }, []);
+
   const refreshActiveDetails = useCallback(
     async (threadId: string) => {
       try {
-        const [full, tr, art, sk, term, h] = await Promise.all([
-          api.getThread(threadId),
-          api.getTranscript(threadId),
-          api.listArtifacts(threadId),
-          api.getSkills(threadId),
-          api.getTerminal(threadId, termTab),
-          api.health(),
-        ]);
+        // Hydrate secondary panes and daily spend in parallel without blocking the main chat stream
+        hydrateThreadSidePanes(threadId);
+        api
+          .health()
+          .then((h) => {
+            setTodaySpend(h.today_spend_usd);
+            setDailyCap(h.daily_cost_cap_usd);
+          })
+          .catch(() => {});
+        const full = await api.getThread(threadId);
         if (wantedThreadRef.current !== threadId) return;
         setActiveThread(full);
-        setTranscript(tr.entries);
-        setArtifacts(art.artifacts);
-        setSkills(sk);
-        setTerminalText(term.text);
-        setTodaySpend(h.today_spend_usd);
-        setDailyCap(h.daily_cost_cap_usd);
       } catch (err) {
         if (wantedThreadRef.current !== threadId) return;
         // Opening failed: keep following the thread that is still on screen
@@ -252,7 +285,7 @@ export default function App() {
         notify(err instanceof Error ? err.message : "Failed refreshing thread");
       }
     },
-    [termTab, notify],
+    [hydrateThreadSidePanes, notify],
   );
 
   /** Switch to a thread. `refreshActiveDetails` only reloads and never switches. */
@@ -323,23 +356,30 @@ export default function App() {
 
   const bootstrap = useCallback(async () => {
     try {
-      // Load fast core state first so sign-in / onboarding never blocks on slow git scans
-      const [h, m, s] = await Promise.all([
-        api.health(),
-        api.models(),
-        api.getSettings(),
-      ]);
+      const preferredThreadId = activeIdRef.current || initialShellRef.current?.activeThreadId || null;
+      const boot = await api.bootstrap(preferredThreadId);
       setDaemonError("");
-      setTodaySpend(h.today_spend_usd);
-      setDailyCap(h.daily_cost_cap_usd);
-      setModels(m);
-      setSettings(s);
-      applyThemeToDocument(resolveActiveTheme(s.theme, s.custom_themes));
+      setTodaySpend(boot.health.today_spend_usd);
+      setDailyCap(boot.health.daily_cost_cap_usd);
+      setModels(boot.models);
+      setSettings(boot.settings);
+      setProjects(boot.projects);
+      setThreads(boot.threads);
+      if (boot.active_thread && (!wantedThreadRef.current || wantedThreadRef.current === boot.active_thread.id)) {
+        wantedThreadRef.current = boot.active_thread.id;
+        setActiveThread(boot.active_thread);
+        hydrateThreadSidePanes(boot.active_thread.id);
+      } else if (!boot.active_thread && !wantedThreadRef.current) {
+        setActiveThread(null);
+      }
+      setWorkspaceLoaded(true);
+      applyThemeToDocument(resolveActiveTheme(boot.settings.theme, boot.settings.custom_themes));
       applyTypographyAndDensity({
-        fontSans: s.font_sans,
-        fontMono: s.font_mono,
-        density: s.ui_density,
+        fontSans: boot.settings.font_sans,
+        fontMono: boot.settings.font_mono,
+        density: boot.settings.ui_density,
       });
+      // Non-blocking background enrichment (cloud status, remote relay, voice config)
       void refreshCloud();
       api.remoteStatus().then(setRemoteStatus).catch(() => {});
       api
@@ -351,29 +391,34 @@ export default function App() {
           else if (vc.voices[0]) setVoiceName(vc.voices[0]);
         })
         .catch(() => {});
-      api.listProjects().then(setProjects).catch(() => {});
-      api
-        .listThreads()
-        .then(async (t) => {
-          setThreads(t);
-          if (t.length > 0 && !activeIdRef.current) {
-            const firstActive = t.find((x) => !x.archived) || t[0];
-            await openThread(firstActive.id);
-          }
-        })
-        .catch(() => {});
     } catch {
       setDaemonError("Connecting to local harness daemon…");
     }
-  }, [openThread, refreshCloud]);
+  }, [hydrateThreadSidePanes, refreshCloud]);
 
   useEffect(() => {
-    bootstrap();
+    void bootstrap();
+  }, [bootstrap]);
+
+  useEffect(() => {
+    if (!daemonError) return;
     const retry = window.setInterval(() => {
-      if (daemonError) bootstrap();
+      void bootstrap();
     }, 1500);
     return () => window.clearInterval(retry);
   }, [bootstrap, daemonError]);
+
+  // Persist lightweight sidebar shell metadata so subsequent launches paint real sessions on frame 1
+  useEffect(() => {
+    if (!workspaceLoaded) return;
+    writeStartupCache({
+      projects,
+      threads,
+      activeThreadId: activeThread?.id ?? null,
+      todaySpend,
+      dailyCap,
+    });
+  }, [workspaceLoaded, projects, threads, activeThread?.id, todaySpend, dailyCap]);
 
   // Live SSE stream from embedded Rust local executor (authenticated via ephemeral IPC token)
   useEffect(() => {
@@ -481,7 +526,7 @@ export default function App() {
         } else if (data.type === "remote_changed") {
           api.remoteStatus().then(setRemoteStatus).catch(() => {});
         } else if (data.type === "projects_changed") {
-          api.listProjects().then(setProjects).catch(() => {});
+          api.listProjects({ cached: true }).then(setProjects).catch(() => {});
         } else if (data.type === "settings_changed") {
           api.getSettings().then(setSettings).catch(() => {});
         } else if (data.type === "final" || data.type === "aborted") {
@@ -540,6 +585,14 @@ export default function App() {
           })();
         }
 
+        if (data.type === "connected") {
+          if (!seenSseConnectRef.current) {
+            // Initial connect right on startup: bootstrap() already loads threads + active thread
+            seenSseConnectRef.current = true;
+            return;
+          }
+        }
+
         if (
           ["connected", "threads_changed", "thread_updated", "timers_changed", "timer_fired", "turn_end", "final", "error", "aborted"].includes(
             data.type,
@@ -592,12 +645,18 @@ export default function App() {
     [activeThread, notify, refreshActiveDetails]
   );
 
-  // Refresh terminal text when switching drawer tab
+  // Refresh terminal text when drawer is open or switching drawer tab
   useEffect(() => {
-    if (activeThread?.id) {
-      api.getTerminal(activeThread.id, termTab).then((r) => setTerminalText(r.text)).catch(() => {});
+    if (terminalOpen && activeThread?.id) {
+      const tid = activeThread.id;
+      api
+        .getTerminal(tid, termTab)
+        .then((r) => {
+          if (wantedThreadRef.current === tid) setTerminalText(r.text);
+        })
+        .catch(() => {});
     }
-  }, [activeThread?.id, termTab]);
+  }, [activeThread?.id, termTab, terminalOpen]);
 
   // Smart stick-to-bottom auto-scroll when turns or live activity update (never yanks if user scrolled up)
   useEffect(() => {
@@ -1992,7 +2051,12 @@ export default function App() {
           <Sidebar
             projects={projects}
             threads={threads}
-            activeThreadId={activeAgent ? null : activeThread?.id || null}
+            loading={!workspaceLoaded}
+            activeThreadId={
+              activeAgent
+                ? null
+                : activeThread?.id || (!workspaceLoaded ? initialShellRef.current?.activeThreadId ?? null : null)
+            }
             cloudStatus={cloudStatus}
             cloudAgents={cloudAgents}
             activeAgentSlug={activeAgent?.slug || null}
@@ -2118,6 +2182,17 @@ export default function App() {
               onRefresh={() => selectCloudAgent(activeAgent.slug)}
             />
           ) : !activeThread ? (
+            !workspaceLoaded ? (
+              <div className="boot-skeleton" aria-busy="true" aria-label="Loading workspace">
+                <div className="boot-skel-bar boot-skel-kicker" />
+                <div className="boot-skel-bar boot-skel-title" />
+                <div className="boot-skel-card">
+                  <div className="boot-skel-bar boot-skel-line-lg" />
+                  <div className="boot-skel-bar boot-skel-line-md" />
+                  <div className="boot-skel-bar boot-skel-line-sm" />
+                </div>
+              </div>
+            ) : (
             <div className="empty-hero">
               <span
                 style={{
@@ -2145,6 +2220,7 @@ export default function App() {
                 </button>
               </div>
             </div>
+            )
           ) : (
             <>
               <div className="thread-header">
