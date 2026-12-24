@@ -2,6 +2,11 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.14
+
+- New desktop threads now default to Auto effort
+- Migrate saved settings from older versions back to Auto
+
 ## 0.6.13
 
 - Harden CLI, Desktop, MCP and OAuth sandboxes and storage
