@@ -22,9 +22,10 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt;
+use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -566,7 +567,7 @@ impl CloudClient {
                         .trim()
                         .to_string();
                     if !proj.is_empty() {
-                        if let Ok(tok) = fetch_gcloud_access_token(&acct) {
+                        if let Ok(tok) = resolve_local_gcp_access_token(&acct).await {
                             extra_headers.push(("x-oneai-byok-key", tok));
                             extra_headers.push(("x-oneai-byok-project", proj));
                             extra_headers.push(("x-oneai-byok-location", loc));
@@ -802,8 +803,33 @@ impl CloudClient {
     }
 }
 
+fn find_gcloud_cli() -> Option<String> {
+    let candidates = [
+        "gcloud".to_string(),
+        "/opt/homebrew/bin/gcloud".to_string(),
+        "/usr/local/bin/gcloud".to_string(),
+        dirs::home_dir()
+            .map(|h| h.join("google-cloud-sdk/bin/gcloud").to_string_lossy().to_string())
+            .unwrap_or_default(),
+    ];
+    for c in candidates {
+        if c.is_empty() {
+            continue;
+        }
+        if c == "gcloud" {
+            if Command::new("gcloud").arg("--version").output().is_ok() {
+                return Some(c);
+            }
+        } else if std::path::Path::new(&c).is_file() {
+            return Some(c);
+        }
+    }
+    None
+}
+
 fn fetch_gcloud_access_token(account: &str) -> Result<String, String> {
-    let mut cmd = Command::new("gcloud");
+    let bin = find_gcloud_cli().ok_or_else(|| "gcloud CLI not found".to_string())?;
+    let mut cmd = Command::new(bin);
     cmd.args(["auth", "print-access-token"]);
     if !account.is_empty() {
         cmd.arg(format!("--account={account}"));
@@ -812,7 +838,214 @@ fn fetch_gcloud_access_token(account: &str) -> Result<String, String> {
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if tok.is_empty() {
+        return Err("Empty access token returned by gcloud".to_string());
+    }
+    Ok(tok)
+}
+
+fn candidate_gcp_adc_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(env_path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            paths.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        paths.push(home.join(".config/gcloud/application_default_credentials.json"));
+    }
+    if let Some(cfg) = dirs::config_dir() {
+        let p = cfg.join("gcloud/application_default_credentials.json");
+        if !paths.contains(&p) {
+            paths.push(p);
+        }
+    }
+    paths
+}
+
+fn decode_pem_pkcs8_private_key(pem: &str) -> Result<Vec<u8>, String> {
+    let body: String = pem
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("-----"))
+        .collect();
+    if body.is_empty() {
+        return Err("Empty PEM private key".to_string());
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(body.as_bytes())
+        .map_err(|e| format!("Invalid PEM base64: {e}"))
+}
+
+pub(crate) fn build_gcp_service_account_jwt(
+    client_email: &str,
+    private_key_pem: &str,
+    token_uri: &str,
+    now_secs: u64,
+) -> Result<String, String> {
+    let der = decode_pem_pkcs8_private_key(private_key_pem)?;
+    let key_pair = ring::signature::RsaKeyPair::from_pkcs8(&der)
+        .map_err(|_| "Failed to parse PKCS#8 RSA private key from service account JSON".to_string())?;
+    let b64 = &base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let header = b64.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+    let claims = json!({
+        "iss": client_email,
+        "scope": "https://www.googleapis.com/auth/cloud-platform",
+        "aud": token_uri,
+        "iat": now_secs,
+        "exp": now_secs + 3600,
+    });
+    let payload = b64.encode(serde_json::to_vec(&claims).map_err(|e| e.to_string())?);
+    let signing_input = format!("{header}.{payload}");
+    let rng = ring::rand::SystemRandom::new();
+    let mut sig = vec![0u8; key_pair.public().modulus_len()];
+    key_pair
+        .sign(
+            &ring::signature::RSA_PKCS1_SHA256,
+            &rng,
+            signing_input.as_bytes(),
+            &mut sig,
+        )
+        .map_err(|_| "RS256 signing failed for service account JWT".to_string())?;
+    Ok(format!("{signing_input}.{}", b64.encode(&sig)))
+}
+
+async fn exchange_gcp_credentials_json(client: &reqwest::Client, raw_json: &str) -> Result<String, String> {
+    let v: Value = serde_json::from_str(raw_json).map_err(|e| format!("Invalid GCP credentials JSON: {e}"))?;
+    let cred_type = v.get("type").and_then(|x| x.as_str()).unwrap_or("").trim();
+    let token_uri = v
+        .get("token_uri")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("https://oauth2.googleapis.com/token");
+
+    let form_params: Vec<(&str, String)> = match cred_type {
+        "authorized_user" => {
+            let client_id = v.get("client_id").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let client_secret = v.get("client_secret").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let refresh_token = v.get("refresh_token").and_then(|x| x.as_str()).unwrap_or("").trim();
+            if client_id.is_empty() || client_secret.is_empty() || refresh_token.is_empty() {
+                return Err("Incomplete authorized_user ADC JSON".to_string());
+            }
+            vec![
+                ("grant_type", "refresh_token".to_string()),
+                ("client_id", client_id.to_string()),
+                ("client_secret", client_secret.to_string()),
+                ("refresh_token", refresh_token.to_string()),
+            ]
+        }
+        "service_account" => {
+            let client_email = v.get("client_email").and_then(|x| x.as_str()).unwrap_or("").trim();
+            let private_key = v.get("private_key").and_then(|x| x.as_str()).unwrap_or("").trim();
+            if client_email.is_empty() || private_key.is_empty() {
+                return Err("Incomplete service_account JSON".to_string());
+            }
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let assertion = build_gcp_service_account_jwt(client_email, private_key, token_uri, now)?;
+            vec![
+                ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer".to_string()),
+                ("assertion", assertion),
+            ]
+        }
+        other => return Err(format!("Unsupported GCP credential type: {other}")),
+    };
+
+    let resp = client
+        .post(token_uri)
+        .form(&form_params)
+        .send()
+        .await
+        .map_err(|e| format!("GCP OAuth token exchange failed: {e}"))?;
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let txt = resp.text().await.unwrap_or_default();
+        return Err(format!("GCP OAuth HTTP {code}: {}", &txt[..txt.len().min(200)]));
+    }
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid GCP OAuth token response: {e}"))?;
+    let tok = body
+        .get("access_token")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if tok.is_empty() {
+        return Err("GCP OAuth response missing access_token".to_string());
+    }
+    Ok(tok)
+}
+
+static GCP_LOCAL_TOKEN_CACHE: OnceLock<Mutex<Option<(Instant, String, String)>>> = OnceLock::new();
+
+/// Resolve a local GCP OAuth2 access token with a 40-minute in-memory cache.
+/// Works without `gcloud` installed by exchanging `GOOGLE_APPLICATION_CREDENTIALS`
+/// (Service Account JSON or authorized_user ADC) or `~/.config/gcloud/application_default_credentials.json`
+/// directly over HTTPS (`https://oauth2.googleapis.com/token`), falling back to `gcloud` CLI if present.
+pub async fn resolve_local_gcp_access_token(account: &str) -> Result<String, String> {
+    let acct_key = account.trim().to_string();
+    let cache = GCP_LOCAL_TOKEN_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cache.lock() {
+        if let Some((exp, ref cached_acct, ref tok)) = *g {
+            if Instant::now() < exp && *cached_acct == acct_key && !tok.is_empty() {
+                return Ok(tok.clone());
+            }
+        }
+    }
+
+    // 1. If the user explicitly pinned a gcloud account, try gcloud first so we respect that account.
+    if !acct_key.is_empty() {
+        let a = acct_key.clone();
+        if let Ok(Ok(tok)) = tokio::task::spawn_blocking(move || fetch_gcloud_access_token(&a)).await {
+            if let Ok(mut g) = cache.lock() {
+                *g = Some((Instant::now() + Duration::from_secs(40 * 60), acct_key, tok.clone()));
+            }
+            return Ok(tok);
+        }
+    }
+
+    // 2. Pure-HTTPS exchange from GOOGLE_APPLICATION_CREDENTIALS or ADC JSON (no gcloud binary required).
+    let client = build_standard_https_tls13_client(10);
+    let mut last_err = String::new();
+    for path in candidate_gcp_adc_paths() {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            match exchange_gcp_credentials_json(&client, &raw).await {
+                Ok(tok) => {
+                    if let Ok(mut g) = cache.lock() {
+                        *g = Some((Instant::now() + Duration::from_secs(40 * 60), acct_key, tok.clone()));
+                    }
+                    return Ok(tok);
+                }
+                Err(e) => {
+                    last_err = format!("{}: {e}", path.display());
+                }
+            }
+        }
+    }
+
+    // 3. Fallback to `gcloud auth print-access-token` if installed.
+    let a = acct_key.clone();
+    match tokio::task::spawn_blocking(move || fetch_gcloud_access_token(&a)).await {
+        Ok(Ok(tok)) => {
+            if let Ok(mut g) = cache.lock() {
+                *g = Some((Instant::now() + Duration::from_secs(40 * 60), acct_key, tok.clone()));
+            }
+            Ok(tok)
+        }
+        Ok(Err(e)) => Err(if last_err.is_empty() {
+            e
+        } else {
+            format!("Pure-HTTPS ADC failed ({last_err}); gcloud fallback failed ({e})")
+        }),
+        Err(e) => Err(format!("Token task join error: {e}")),
+    }
 }
 
 const EXCLUDED_MODEL_TOKENS: &[&str] = &[
@@ -1025,9 +1258,8 @@ async fn discover_local_vertex_models(
     location: &str,
     account: &str,
 ) -> Vec<Value> {
-    let acct = account.to_string();
-    let tok = match tokio::task::spawn_blocking(move || fetch_gcloud_access_token(&acct)).await {
-        Ok(Ok(t)) if !t.is_empty() => t,
+    let tok = match resolve_local_gcp_access_token(account).await {
+        Ok(t) if !t.is_empty() => t,
         _ => return Vec::new(),
     };
     let loc = if location.trim().is_empty() {
@@ -1431,6 +1663,47 @@ mod tests {
         assert_eq!(human_model_label("gemini-4-neon", "vertex", ""), "Gemini 4 Neon");
         assert_eq!(human_model_label("claude-opus-5-5", "anthropic", ""), "Claude Opus 5.5");
         assert_eq!(human_model_label("gpt-5.4", "openai", ""), "GPT 5.4");
+    }
+
+    #[tokio::test]
+    async fn test_pure_https_authorized_user_adc_token_exchange() {
+        use axum::{routing::post, Json, Router};
+
+        let mock_app = Router::new().route(
+            "/token",
+            post(|body: String| async move {
+                assert!(body.contains("grant_type=refresh_token"));
+                assert!(body.contains("client_id=cid-123"));
+                assert!(body.contains("client_secret=csec-456"));
+                assert!(body.contains("refresh_token=rtok-789"));
+                Json(json!({ "access_token": "ya29.mock-pure-https-token", "expires_in": 3599 }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+
+        let adc_json = json!({
+            "type": "authorized_user",
+            "client_id": "cid-123",
+            "client_secret": "csec-456",
+            "refresh_token": "rtok-789",
+            "token_uri": format!("http://{addr}/token"),
+        })
+        .to_string();
+        let client = build_standard_local_client(5);
+        let tok = exchange_gcp_credentials_json(&client, &adc_json)
+            .await
+            .expect("authorized_user pure-HTTPS exchange must succeed");
+        assert_eq!(tok, "ya29.mock-pure-https-token");
+
+        // Unsupported type fails cleanly
+        let err = exchange_gcp_credentials_json(&client, r#"{"type":"unknown"}"#).await;
+        assert!(err.is_err());
+
+        srv.abort();
     }
 
     #[tokio::test]
