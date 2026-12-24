@@ -10,6 +10,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const SECRET_KEYS: &[&str] = &[
@@ -209,7 +210,10 @@ pub fn safe_read_json(path: &Path, default: Value) -> Value {
         .unwrap_or(default)
 }
 
-fn detect_gcloud_project() -> String {
+static GCLOUD_PROJECT_CACHE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static GCLOUD_PROBE_STARTED: AtomicBool = AtomicBool::new(false);
+
+fn detect_gcloud_project_env() -> String {
     for var in ["GCP_PROJECT", "GOOGLE_CLOUD_PROJECT"] {
         if let Ok(v) = std::env::var(var) {
             let clean = v.trim().to_ascii_lowercase();
@@ -218,26 +222,47 @@ fn detect_gcloud_project() -> String {
             }
         }
     }
-    static CACHED: OnceLock<String> = OnceLock::new();
-    CACHED
-        .get_or_init(|| {
-            if let Ok(out) = Command::new("gcloud")
+    String::new()
+}
+
+fn gcloud_cache() -> &'static Mutex<Option<String>> {
+    GCLOUD_PROJECT_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Non-blocking gcloud project lookup: checks env vars and the in-memory cache immediately.
+/// If not yet probed, starts a single background thread so startup/settings reads never block
+/// on `gcloud config get-value project` (~1s+ on macOS).
+pub fn detect_gcloud_project_nonblocking(on_found: Option<Box<dyn FnOnce(String) + Send>>) -> String {
+    let env_proj = detect_gcloud_project_env();
+    if !env_proj.is_empty() {
+        return env_proj;
+    }
+    if let Some(cached) = gcloud_cache().lock().unwrap().as_ref() {
+        return cached.clone();
+    }
+    if !cfg!(test) && !GCLOUD_PROBE_STARTED.swap(true, Ordering::AcqRel) {
+        std::thread::spawn(move || {
+            let detected = Command::new("gcloud")
                 .args(["config", "get-value", "project"])
                 .output()
-            {
-                if out.status.success() {
-                    let s = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
-                    if !s.is_empty()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase())
+                .filter(|s| {
+                    !s.is_empty()
                         && s != "(unset)"
-                        && ofch_core::validate::validate_gcp_project_id(&s).is_ok()
-                    {
-                        return s;
-                    }
+                        && ofch_core::validate::validate_gcp_project_id(s).is_ok()
+                })
+                .unwrap_or_default();
+            *gcloud_cache().lock().unwrap() = Some(detected.clone());
+            if !detected.is_empty() {
+                if let Some(cb) = on_found {
+                    cb(detected);
                 }
             }
-            String::new()
-        })
-        .clone()
+        });
+    }
+    String::new()
 }
 
 /// Validate security-sensitive settings fields before persisting them to disk.
@@ -291,7 +316,7 @@ pub fn validate_settings_patch(patch: &Map<String, Value>) -> Result<(), String>
 
 pub fn default_settings() -> Map<String, Value> {
     let mut m = Map::new();
-    m.insert("vertex_project".into(), Value::String(detect_gcloud_project()));
+    m.insert("vertex_project".into(), Value::String(detect_gcloud_project_env()));
     m.insert(
         "vertex_location".into(),
         Value::String(
@@ -482,6 +507,37 @@ impl DeskStore {
         data
     }
 
+    /// Fast check for cost cap settings only (reads settings.json without touching Keychain, themes, or gcloud).
+    pub fn get_cost_cap_settings(&self) -> (bool, f64) {
+        let _g = self.lock.lock().unwrap();
+        let saved = safe_read_json(&self.settings_path, Value::Object(Map::new()));
+        let enabled = saved
+            .get("cost_caps_enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !enabled {
+            return (false, 0.0);
+        }
+        let daily = match saved.get("daily_cost_cap_usd") {
+            Some(v) => v
+                .as_f64()
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .unwrap_or(0.0),
+            None => 15.0,
+        };
+        (true, daily)
+    }
+
+    /// True if settings.json already has a non-empty `vertex_project` configured.
+    pub fn has_saved_vertex_project(&self) -> bool {
+        let _g = self.lock.lock().unwrap();
+        safe_read_json(&self.settings_path, Value::Object(Map::new()))
+            .get("vertex_project")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    }
+
     /// Reads non-secret settings from settings.json without touching OS Keychain.
     pub fn get_non_secret_settings(&self) -> Map<String, Value> {
         let _g = self.lock.lock().unwrap();
@@ -499,7 +555,10 @@ impl DeskStore {
             .map(|s| s.trim().is_empty())
             .unwrap_or(true)
         {
-            merged.insert("vertex_project".into(), Value::String(detect_gcloud_project()));
+            merged.insert(
+                "vertex_project".into(),
+                Value::String(detect_gcloud_project_nonblocking(None)),
+            );
         }
         let custom = ofch_core::themes::load_merged_custom_themes(
             &self.themes_dir,
@@ -538,7 +597,10 @@ impl DeskStore {
             .trim()
             .is_empty()
         {
-            merged.insert("vertex_project".into(), Value::String(detect_gcloud_project()));
+            merged.insert(
+                "vertex_project".into(),
+                Value::String(detect_gcloud_project_nonblocking(None)),
+            );
         }
         let custom = ofch_core::themes::load_merged_custom_themes(
             &self.themes_dir,

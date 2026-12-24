@@ -53,6 +53,7 @@ fn run_git_with_timeout(args: &[&str], cwd: &Path, wrap: &[String], timeout: Dur
     });
 
     let start = Instant::now();
+    let mut polls: u32 = 0;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
@@ -62,7 +63,15 @@ fn run_git_with_timeout(args: &[&str], cwd: &Path, wrap: &[String], timeout: Dur
                     let _ = child.wait();
                     break None;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                let sleep_ms = if polls < 5 {
+                    1
+                } else if polls < 15 {
+                    4
+                } else {
+                    15
+                };
+                polls = polls.saturating_add(1);
+                std::thread::sleep(Duration::from_millis(sleep_ms));
             }
             Err(_) => {
                 let _ = child.kill();
@@ -116,10 +125,26 @@ fn parse_github_repo(remote_url: &str) -> String {
 }
 
 pub fn get_git_freshness(path: &Path, wrap: &[String]) -> Value {
-    if !is_git_repo(path) {
+    let git = |args: &[&str]| run_git_sandboxed(args, path, wrap);
+    let (b_rc, branch_raw, _) = git(&["rev-parse", "--abbrev-ref", "HEAD"]);
+    if b_rc != 0 {
+        if !is_git_repo(path) {
+            return json!({
+                "is_git": false,
+                "branch": "",
+                "head_sha": "",
+                "head_date": "",
+                "remote_ref": "",
+                "remote_sha": "",
+                "remote_date": "",
+                "ahead": 0,
+                "behind": 0,
+            });
+        }
+        // Freshly initialized repo with zero commits
         return json!({
-            "is_git": false,
-            "branch": "",
+            "is_git": true,
+            "branch": "main",
             "head_sha": "",
             "head_date": "",
             "remote_ref": "",
@@ -129,13 +154,11 @@ pub fn get_git_freshness(path: &Path, wrap: &[String]) -> Value {
             "behind": 0,
         });
     }
-    let git = |args: &[&str]| run_git_sandboxed(args, path, wrap);
-    let (_, branch_raw, _) = git(&["rev-parse", "--abbrev-ref", "HEAD"]);
-    let (_, head_sha_raw, _) = git(&["rev-parse", "--short", "HEAD"]);
-    let (_, head_date_raw, _) = git(&["log", "-1", "--format=%cs", "HEAD"]);
     let branch = branch_raw.trim().to_string();
-    let head_sha = head_sha_raw.trim().to_string();
-    let head_date = head_date_raw.trim().to_string();
+    let (_, head_meta, _) = git(&["log", "-1", "--format=%h%n%cs", "HEAD"]);
+    let mut head_lines = head_meta.lines();
+    let head_sha = head_lines.next().unwrap_or("").trim().to_string();
+    let head_date = head_lines.next().unwrap_or("").trim().to_string();
 
     // Find upstream tracking ref first; fallback to origin/main or origin/master (important for detached/worktree branches)
     let mut remote_ref = String::new();
@@ -143,11 +166,18 @@ pub fn get_git_freshness(path: &Path, wrap: &[String]) -> Value {
     if u_rc == 0 && !u_out.trim().is_empty() {
         remote_ref = u_out.trim().to_string();
     } else {
-        for cand in ["origin/main", "origin/master"] {
-            let (c_rc, _, _) = git(&["rev-parse", "--verify", "--quiet", cand]);
-            if c_rc == 0 {
-                remote_ref = cand.to_string();
-                break;
+        let (f_rc, f_out, _) = git(&[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/remotes/origin/main",
+            "refs/remotes/origin/master",
+        ]);
+        if f_rc == 0 {
+            let refs: Vec<&str> = f_out.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+            if refs.contains(&"origin/main") {
+                remote_ref = "origin/main".to_string();
+            } else if refs.contains(&"origin/master") {
+                remote_ref = "origin/master".to_string();
             }
         }
     }
@@ -158,13 +188,11 @@ pub fn get_git_freshness(path: &Path, wrap: &[String]) -> Value {
     let mut behind: u64 = 0;
 
     if !remote_ref.is_empty() {
-        let (s_rc, s_out, _) = git(&["rev-parse", "--short", &remote_ref]);
-        if s_rc == 0 {
-            remote_sha = s_out.trim().to_string();
-        }
-        let (d_rc, d_out, _) = git(&["log", "-1", "--format=%cs", &remote_ref]);
-        if d_rc == 0 {
-            remote_date = d_out.trim().to_string();
+        let (r_rc, r_out, _) = git(&["log", "-1", "--format=%h%n%cs", &remote_ref]);
+        if r_rc == 0 {
+            let mut lines = r_out.lines();
+            remote_sha = lines.next().unwrap_or("").trim().to_string();
+            remote_date = lines.next().unwrap_or("").trim().to_string();
         }
         let range = format!("HEAD...{remote_ref}");
         let (ab_rc, ab_out, _) = git(&["rev-list", "--left-right", "--count", &range]);
@@ -260,7 +288,8 @@ pub fn list_sibling_directories(project_dir: &Path) -> Vec<Value> {
 }
 
 pub fn get_repo_info(path: &Path, wrap: &[String]) -> Value {
-    if !is_git_repo(path) {
+    let fresh = get_git_freshness(path, wrap);
+    if fresh.get("is_git").and_then(|v| v.as_bool()) != Some(true) {
         return json!({
             "is_git": false,
             "branch": "",
@@ -274,7 +303,6 @@ pub fn get_repo_info(path: &Path, wrap: &[String]) -> Value {
             "behind": 0,
         });
     }
-    let fresh = get_git_freshness(path, wrap);
     let (_, remote, _) = run_git_sandboxed(&["remote", "get-url", "origin"], path, wrap);
     let rem = remote.trim().to_string();
     json!({

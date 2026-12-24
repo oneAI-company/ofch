@@ -1,3 +1,17 @@
+export interface BootstrapPayload {
+  health: {
+    ok: boolean;
+    today_spend_usd: number;
+    cost_caps_enabled?: boolean;
+    daily_cost_cap_usd: number;
+  };
+  settings: DeskSettings;
+  models: ModelSpec[];
+  projects: Project[];
+  threads: Thread[];
+  active_thread: Thread | null;
+}
+
 export interface ModelSpec {
   id: string;
   label: string;
