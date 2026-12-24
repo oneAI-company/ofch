@@ -2,6 +2,11 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.8
+
+- CLI now asks to update now or later when a release is out
+- Run /update or ofch update anytime to upgrade in place
+
 ## 0.6.7
 
 - Vertex AI works without gcloud via ADC or service account
