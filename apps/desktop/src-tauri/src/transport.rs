@@ -1263,6 +1263,70 @@ fn model_sort_key(model_id: &str) -> (u8, i32, String) {
     (family_rank, -(ver + tier_bonus), low)
 }
 
+fn is_vertex_anthropic_probe_enabled(status: u16, body: &str) -> bool {
+    // 400 = passed Model Garden enablement & quota checks, rejected empty `{}` payload ($0.00).
+    if status == 400 {
+        return true;
+    }
+    // 403 with data-sharing notice = enabled in Model Garden, just awaiting the publisher toggle.
+    if status == 403 {
+        let low = body.to_lowercase();
+        if low.contains("data sharing") || low.contains("data_sharing") {
+            return true;
+        }
+    }
+    // 429 (quota=0, not enabled in Model Garden), 404, or other 403 -> not enabled for this project.
+    false
+}
+
+async fn probe_vertex_anthropic_enabled(
+    client: &reqwest::Client,
+    project: &str,
+    loc: &str,
+    model_id: &str,
+    tok: &str,
+) -> bool {
+    let run_loc = |target_loc: String| {
+        let client = client.clone();
+        let proj = project.to_string();
+        let mid = model_id.to_string();
+        let tok = tok.to_string();
+        async move {
+            let host = if target_loc == "global" {
+                "aiplatform.googleapis.com".to_string()
+            } else {
+                format!("{target_loc}-aiplatform.googleapis.com")
+            };
+            let url = format!(
+                "https://{host}/v1/projects/{proj}/locations/{target_loc}/publishers/anthropic/models/{mid}:rawPredict"
+            );
+            match client
+                .post(&url)
+                .bearer_auth(&tok)
+                .header(CONTENT_TYPE, "application/json")
+                .body("{}")
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    let body = resp.text().await.unwrap_or_default();
+                    (code, body)
+                }
+                Err(_) => (0, String::new()),
+            }
+        }
+    };
+
+    let (mut status, mut body) = run_loc(loc.to_string()).await;
+    if status == 404 && loc == "global" {
+        let (s2, b2) = run_loc("us-east5".to_string()).await;
+        status = s2;
+        body = b2;
+    }
+    is_vertex_anthropic_probe_enabled(status, &body)
+}
+
 async fn discover_local_vertex_models(
     client: &reqwest::Client,
     project: &str,
@@ -1284,6 +1348,7 @@ async fn discover_local_vertex_models(
         format!("https://{loc}-aiplatform.googleapis.com/v1beta1")
     };
     let mut out: Vec<Value> = Vec::new();
+    let mut anthropic_candidates: Vec<(String, String)> = Vec::new();
     let mut use_quota_header = true;
     for publisher in ["google", "anthropic"] {
         let mut page_token = String::new();
@@ -1324,17 +1389,16 @@ async fn discover_local_vertex_models(
                     }
                     if is_coding_model_candidate(mid, "vertex") {
                         let dn = item.get("displayName").and_then(|v| v.as_str()).unwrap_or("");
-                        let full_id = if publisher == "anthropic" {
-                            format!("vertex/{mid}")
+                        if publisher == "anthropic" {
+                            anthropic_candidates.push((mid.to_string(), dn.to_string()));
                         } else {
-                            mid.to_string()
-                        };
-                        let label = human_model_label(&full_id, "vertex", dn);
-                        out.push(json!({
-                            "id": full_id,
-                            "label": label,
-                            "provider": "vertex",
-                        }));
+                            let label = human_model_label(mid, "vertex", dn);
+                            out.push(json!({
+                                "id": mid,
+                                "label": label,
+                                "provider": "vertex",
+                            }));
+                        }
                     }
                 }
             }
@@ -1346,6 +1410,37 @@ async fn discover_local_vertex_models(
                 .to_string();
             if page_token.is_empty() {
                 break;
+            }
+        }
+    }
+
+    // Zero-cost parallel enablement probe for Anthropic Model Garden partner models so only
+    // models actually enabled in this GCP project appear in the dropdown.
+    if !anthropic_candidates.is_empty() && !project.is_empty() {
+        let mut seen_ant = HashSet::new();
+        let dedup_ant: Vec<(String, String)> = anthropic_candidates
+            .into_iter()
+            .filter(|(m, _)| seen_ant.insert(m.clone()))
+            .collect();
+        let probe_futs = dedup_ant.into_iter().map(|(mid, dn)| {
+            let client = client.clone();
+            let proj = project.to_string();
+            let loc_s = loc.clone();
+            let tok_s = tok.clone();
+            async move {
+                let ok = probe_vertex_anthropic_enabled(&client, &proj, &loc_s, &mid, &tok_s).await;
+                (mid, dn, ok)
+            }
+        });
+        for (mid, dn, ok) in futures_util::future::join_all(probe_futs).await {
+            if ok {
+                let full_id = format!("vertex/{mid}");
+                let label = human_model_label(&full_id, "vertex", &dn);
+                out.push(json!({
+                    "id": full_id,
+                    "label": label,
+                    "provider": "vertex",
+                }));
             }
         }
     }

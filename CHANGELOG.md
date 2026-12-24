@@ -2,6 +2,11 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.12
+
+- Only enabled Vertex Claude models appear in the picker
+- Zero-cost probe hides un-enabled Model Garden models
+
 ## 0.6.11
 
 - Revoke sessions on server during ofch logout and /logout
