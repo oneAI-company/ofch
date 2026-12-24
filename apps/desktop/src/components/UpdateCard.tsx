@@ -1,26 +1,114 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import type { Updater } from "../hooks/useUpdater";
 
 const COLS = 46;
 const ROWS = 7;
 const GAP = 8;
+const IDLE_WAVE_SPEED = 1.15;
+const BUSY_WAVE_SPEED = 2.4;
 
-/** Halftone wave in the accent colour. While downloading it fills from left to right. */
-function HalftoneMeter({ progress, busy }: { progress: number | null; busy: boolean }) {
+function waveCrest(col: number, phase: number): number {
+  return ROWS / 2 + Math.sin(col * 0.24 - phase) * 1.7 + Math.sin(col * 0.61 + 1 - phase * 1.45) * 0.7;
+}
+
+function dotRadius(row: number, crest: number): number {
+  return Math.max(0.7, 3.5 - Math.abs(row + 0.5 - crest) * 0.95);
+}
+
+/** Halftone wave in the accent colour. Flows continuously and fills left to right while downloading. */
+function HalftoneMeter({ progress, busy, animate }: { progress: number | null; busy: boolean; animate: boolean }) {
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const phaseRef = useRef(0);
+  const speedRef = useRef(busy ? BUSY_WAVE_SPEED : IDLE_WAVE_SPEED);
+  speedRef.current = busy ? BUSY_WAVE_SPEED : IDLE_WAVE_SPEED;
+
   const dots = useMemo(() => {
     const out: { x: number; y: number; r: number; col: number }[] = [];
     for (let col = 0; col < COLS; col++) {
-      const crest = ROWS / 2 + Math.sin(col * 0.24) * 1.7 + Math.sin(col * 0.61 + 1) * 0.7;
+      const crest = waveCrest(col, 0);
       for (let row = 0; row < ROWS; row++) {
-        const r = Math.max(0.7, 3.5 - Math.abs(row + 0.5 - crest) * 0.95);
-        out.push({ x: col * GAP + GAP / 2, y: row * GAP + GAP / 2, r, col });
+        out.push({ x: col * GAP + GAP / 2, y: row * GAP + GAP / 2, r: dotRadius(row, crest), col });
       }
     }
     return out;
   }, []);
+
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg || !animate) return;
+
+    const circles = Array.from(svg.querySelectorAll("circle"));
+    if (circles.length !== COLS * ROWS) return;
+
+    const motionQuery = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    let rafId = 0;
+    let currentSpeed = speedRef.current;
+    let last = 0;
+
+    const applyWave = (p: number) => {
+      let idx = 0;
+      for (let col = 0; col < COLS; col++) {
+        const crest = waveCrest(col, p);
+        for (let row = 0; row < ROWS; row++) {
+          const el = circles[idx++];
+          const r = dotRadius(row, crest);
+          if (el.r?.baseVal) {
+            el.r.baseVal.value = r;
+          } else {
+            el.setAttribute("r", r.toFixed(2));
+          }
+        }
+      }
+    };
+
+    const stop = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    };
+
+    const frame = (now: number) => {
+      const dt = last ? Math.min(0.05, (now - last) / 1000) : 0;
+      last = now;
+      currentSpeed += (speedRef.current - currentSpeed) * Math.min(1, dt * 6);
+      phaseRef.current += dt * currentSpeed;
+      applyWave(phaseRef.current);
+      rafId = requestAnimationFrame(frame);
+    };
+
+    const sync = () => {
+      if (motionQuery?.matches) {
+        stop();
+        phaseRef.current = 0;
+        applyWave(0);
+        return;
+      }
+      if (document.hidden) {
+        stop();
+        return;
+      }
+      if (!rafId) {
+        last = 0;
+        rafId = requestAnimationFrame(frame);
+      }
+    };
+
+    sync();
+    document.addEventListener("visibilitychange", sync);
+    motionQuery?.addEventListener?.("change", sync);
+
+    return () => {
+      stop();
+      document.removeEventListener("visibilitychange", sync);
+      motionQuery?.removeEventListener?.("change", sync);
+    };
+  }, [animate]);
+
   const filled = progress === null ? 0 : progress * COLS;
   return (
     <svg
+      ref={svgRef}
       className={`update-meter ${busy ? "is-busy" : ""} ${busy && progress === null ? "is-waiting" : ""}`}
       viewBox={`0 0 ${COLS * GAP} ${ROWS * GAP}`}
       aria-hidden="true"
@@ -72,7 +160,7 @@ export function UpdateCard({ updater, runningTasks }: { updater: Updater; runnin
 
   return (
     <section className="update-card" role="status" aria-label="App update">
-      <HalftoneMeter progress={progress} busy={downloading} />
+      <HalftoneMeter progress={progress} busy={downloading} animate={phase !== "failed"} />
       <div className="update-body">
         <div className="update-eyebrow">
           <span>
