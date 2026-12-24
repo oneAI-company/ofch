@@ -19,3 +19,4 @@ pub mod rules;
 pub mod sandbox;
 pub mod signing;
 pub mod themes;
+pub mod validate;

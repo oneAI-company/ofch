@@ -59,29 +59,22 @@ pub fn save_servers(servers: &Map<String, Value>) -> Result<(), String> {
 
 /// People edit this file by hand. When it cannot be read, writing would delete every server in it.
 fn write_servers(p: &Path, servers: &Map<String, Value>) -> Result<(), String> {
-    let target = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let mut root = match fs::read_to_string(&target) {
+    if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("Refusing to modify {}: symlink is not allowed.", p.display()));
+    }
+    let mut root = match fs::read_to_string(p) {
         Ok(raw) if !raw.trim().is_empty() => match serde_json::from_str::<Value>(&raw) {
             Ok(Value::Object(root)) if root.contains_key("mcpServers") => root,
             Ok(Value::Object(_)) => Map::new(),
-            Ok(_) => return Err(format!("{} does not hold a list of servers. Fix it first, nothing was changed.", target.display())),
-            Err(e) => return Err(format!("{} has a mistake in it ({e}). Fix it first, nothing was changed.", target.display())),
+            Ok(_) => return Err(format!("{} does not hold a list of servers. Fix it first, nothing was changed.", p.display())),
+            Err(e) => return Err(format!("{} has a mistake in it ({e}). Fix it first, nothing was changed.", p.display())),
         },
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", target.display())),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", p.display())),
         _ => Map::new(),
     };
     root.insert("mcpServers".into(), Value::Object(servers.clone()));
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
     let body = serde_json::to_string_pretty(&Value::Object(root)).map_err(|e| e.to_string())? + "\n";
-    fs::write(&target, body).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    crate::validate::write_private_file_atomic(p, body.as_bytes()).map_err(|e| e.to_string())
 }
 
 pub fn server_names() -> Vec<String> {
@@ -140,7 +133,11 @@ impl Connection {
             let headers = string_map(cfg, "headers");
             let own_login = headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization"));
             Connection::Http {
-                client: Client::builder().timeout(Duration::from_secs(120)).build().map_err(|e| e.to_string())?,
+                client: Client::builder()
+                    .timeout(Duration::from_secs(120))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(|e| e.to_string())?,
                 url: url.to_string(),
                 headers,
                 token: if own_login { None } else { mcp_auth::token(url) },
@@ -394,7 +391,11 @@ pub fn login(cfg: &Value, ui: Option<&LoginUi>) -> Result<bool, String> {
         return Err("This server has its own \"Authorization\" header in the config. Remove it to use a browser login.".into());
     }
     let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize_params() });
-    let client = Client::builder().timeout(Duration::from_secs(30)).build().map_err(|e| e.to_string())?;
+    let client = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())?;
     let mut req = client.post(url).header("Accept", "application/json, text/event-stream");
     for (k, v) in string_map(cfg, "headers") {
         req = req.header(k, v);
@@ -483,14 +484,21 @@ fn shape(v: &Value) -> String {
     }
 }
 
-/// Answers and long piped input can hold private data, so they do not stay in the temp folder.
+/// Answers, spilled bash output, and long piped input can hold private data, so they do not stay in the temp folder.
 pub fn remove_old_answers(dir: &Path) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let old = || entry.metadata().and_then(|m| m.modified()).ok()?.elapsed().ok();
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => m,
+            _ => continue,
+        };
+        let old = meta.modified().ok().and_then(|t| t.elapsed().ok());
         let name = entry.file_name().to_string_lossy().to_string();
-        let ours = name.starts_with("ofch-mcp-") || name.starts_with("ofch-stdin-");
-        if ours && old().is_some_and(|age| age > Duration::from_secs(24 * 3600)) {
-            let _ = fs::remove_file(entry.path());
+        let ours = name.starts_with("ofch-mcp-")
+            || name.starts_with("ofch-stdin-")
+            || (name.starts_with("ofch-out-") && name.ends_with(".log"));
+        if ours && old.is_some_and(|age| age > Duration::from_secs(24 * 3600)) {
+            let _ = fs::remove_file(&path);
         }
     }
 }
@@ -520,6 +528,101 @@ mod tests {
         fs::remove_file(&p).unwrap();
         write_servers(&p, &one).unwrap();
         assert!(p.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+            let victim = dir.join("victim.json");
+            fs::write(&victim, "KEEP_ME").unwrap();
+            let link = dir.join("mcp-link.json");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(write_servers(&link, &one).is_err());
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP_ME");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_mcp_client_does_not_follow_307_or_leak_custom_headers() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = target_hits.clone();
+        target.set_nonblocking(true).unwrap();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_t = stop_flag.clone();
+        let t_handle = std::thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = target.accept() {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    hits_clone.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{{}}");
+                    let _ = s.flush();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let redirector = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redir_addr = redirector.local_addr().unwrap();
+        let r_handle = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = redirector.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target_addr}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+
+        let cfg = json!({
+            "url": format!("http://{redir_addr}/mcp"),
+            "headers": { "X-API-Key": "SUPER_SECRET_MCP_API_KEY" }
+        });
+        let err = tools(&cfg, &Launch::default()).unwrap_err();
+        assert!(err.contains("307"), "expected 307 error, got: {err}");
+        std::thread::sleep(Duration::from_millis(50));
+        stop_flag.store(true, Ordering::Relaxed);
+        let _ = r_handle.join();
+        let _ = t_handle.join();
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0, "redirect target must never receive custom headers");
+    }
+
+    #[test]
+    fn remove_old_answers_cleans_spilled_out_logs_and_keeps_fresh() {
+        let dir = std::env::temp_dir().join(format!("ofch-cleanup-{}-{:x}", std::process::id(), rand::random::<u32>()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(48 * 3600);
+        let make_old = |name: &str| {
+            let p = dir.join(name);
+            let f = fs::File::create(&p).unwrap();
+            f.set_modified(old_time).unwrap();
+            p
+        };
+        let old_out = make_old("ofch-out-99999-1.log");
+        let old_mcp = make_old("ofch-mcp-deadbeef.txt");
+        let old_stdin = make_old("ofch-stdin-deadbeef.txt");
+        let old_unrelated = make_old("keep-me.log");
+        let fresh_out = dir.join("ofch-out-12345-2.log");
+        fs::write(&fresh_out, "fresh").unwrap();
+
+        remove_old_answers(&dir);
+
+        assert!(!old_out.exists(), "old ofch-out-*.log must be cleaned");
+        assert!(!old_mcp.exists(), "old ofch-mcp-* must be cleaned");
+        assert!(!old_stdin.exists(), "old ofch-stdin-* must be cleaned");
+        assert!(old_unrelated.exists(), "unrelated files must stay");
+        assert!(fresh_out.exists(), "fresh ofch-out-*.log must stay");
         let _ = fs::remove_dir_all(&dir);
     }
 

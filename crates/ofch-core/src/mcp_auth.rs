@@ -5,13 +5,17 @@
 
 use crate::images::base64_encode;
 use crate::mcp::{config_dir, config_path, LoginUi};
+use crate::validate::{
+    is_loopback_ip, is_metadata_or_internal_hostname, is_non_public_ip, validate_external_http_url,
+    write_private_file_atomic,
+};
 use reqwest::blocking::{Client, RequestBuilder, Response};
-use reqwest::Url;
+use reqwest::{Url};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -30,17 +34,13 @@ fn load_store() -> Map<String, Value> {
     serde_json::from_str::<Value>(&raw).ok().and_then(|v| v.as_object().cloned()).unwrap_or_default()
 }
 
-/// Written to a new file first, so that a second `ofch` never reads half a file.
+/// Written to a new private file first, so that a second `ofch` never reads half a file
+/// and a planted symlink can never redirect token writes.
 fn save_store(store: &Map<String, Value>) -> Result<(), String> {
     let path = store_path();
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut open = fs::OpenOptions::new();
-    open.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
     let body = serde_json::to_string_pretty(store).map_err(|e| e.to_string())? + "\n";
-    let write = open.open(&tmp).and_then(|mut f| f.write_all(body.as_bytes())).and_then(|_| fs::rename(&tmp, &path));
-    write.map_err(|e| format!("Could not save the login in {}: {e}", path.display()))
+    write_private_file_atomic(&path, body.as_bytes())
+        .map_err(|e| format!("Could not save the login in {}: {e}", path.display()))
 }
 
 /// Many servers accept a refresh token only once, so two `ofch` must not renew at the same time.
@@ -118,7 +118,9 @@ fn store_answer(entry: &mut Value, answer: &Value) -> Result<(), String> {
 fn request_token(entry: &Value, mut form: Vec<(&str, String)>) -> Result<Value, String> {
     let field = |k: &str| entry[k].as_str().unwrap_or_default().to_string();
     let (id, secret) = (field("client_id"), field("client_secret"));
-    let mut req = client(false)?.post(checked_url(&field("token_endpoint"))?).header("Accept", "application/json");
+    let allow_loopback = allow_loopback_from_config(entry);
+    let (token_url, pinned_client) = pinned_client_for_url(&field("token_endpoint"), allow_loopback)?;
+    let mut req = pinned_client.post(token_url).header("Accept", "application/json");
     if !secret.is_empty() && field("auth_method") == "client_secret_basic" {
         let enc = |s: &str| Url::parse_with_params("http://x", [("", s)]).map(|u| u.query().unwrap_or("=")[1..].to_string());
         req = req.basic_auth(enc(&id).map_err(|e| e.to_string())?, Some(enc(&secret).map_err(|e| e.to_string())?));
@@ -132,9 +134,13 @@ fn request_token(entry: &Value, mut form: Vec<(&str, String)>) -> Result<Value, 
     read_json(req.form(&form), "The login service refused")
 }
 
-fn client(follow_redirects: bool) -> Result<Client, String> {
-    let redirects = if follow_redirects { reqwest::redirect::Policy::limited(5) } else { reqwest::redirect::Policy::none() };
-    Client::builder().timeout(Duration::from_secs(30)).redirect(redirects).build().map_err(|e| e.to_string())
+fn allow_loopback_from_config(cfg: &Value) -> bool {
+    cfg["allowLoopback"].as_bool().unwrap_or(false)
+        || cfg["allow_loopback"].as_bool().unwrap_or(false)
+        || std::env::var("OFCH_ALLOW_LOOPBACK_OAUTH")
+            .ok()
+            .as_deref()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 fn read_json(req: RequestBuilder, problem: &str) -> Result<Value, String> {
@@ -155,16 +161,92 @@ fn plain(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(300).collect()
 }
 
-/// Codes and tokens only travel encrypted, or stay on this computer. This also keeps other kinds of addresses away from
-/// the program that opens the browser.
-fn checked_url(raw: &str) -> Result<Url, String> {
+/// Validate an OAuth/MCP endpoint URL against scheme, syntax, and SSRF rules.
+///
+/// - Always blocks private RFC 1918, link-local / cloud metadata (`169.254.169.254`,
+///   `fd00:ec2::254`, `metadata.google.internal`), CGNAT, ULA, IPv4-mapped IPv6, and
+///   non-HTTPS remote endpoints.
+/// - Blocks loopback (`localhost`, `127.0.0.1`, `[::1]`) unless `allow_loopback` is
+///   explicitly opted in (e.g. `"oauth": {"allowLoopback": true}` or `OFCH_ALLOW_LOOPBACK_OAUTH=1`).
+fn checked_url(raw: &str, allow_loopback: bool) -> Result<Url, String> {
+    validate_external_http_url(raw, allow_loopback)
+        .map_err(|_| format!("A login needs a safe https address, not {}", plain(raw)))?;
     let url = Url::parse(raw).map_err(|_| format!("`{}` is not a web address.", plain(raw)))?;
-    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-    if url.scheme() == "https" || (url.scheme() == "http" && local) {
-        Ok(url)
-    } else {
-        Err(format!("A login needs an https address, not {}", plain(raw)))
+    let host = url.host_str().ok_or_else(|| format!("`{}` has no host.", plain(raw)))?;
+    let bare_host = host.trim_matches(|c| c == '[' || c == ']');
+
+    if let Ok(ip) = bare_host.parse::<IpAddr>() {
+        let strict_loopback_literal = matches!(host, "127.0.0.1" | "[::1]");
+        if allow_loopback && strict_loopback_literal && is_loopback_ip(ip) {
+            return Ok(url);
+        }
+        if is_non_public_ip(ip) {
+            return Err(format!(
+                "Refusing OAuth request to private, loopback, or metadata IP {}",
+                plain(raw)
+            ));
+        }
+        return Ok(url);
     }
+
+    if bare_host.eq_ignore_ascii_case("localhost") {
+        if allow_loopback {
+            return Ok(url);
+        }
+        return Err(format!(
+            "Refusing OAuth request to loopback host {} (set `oauth.allowLoopback: true` to opt in).",
+            plain(raw)
+        ));
+    }
+
+    if is_metadata_or_internal_hostname(bare_host) {
+        return Err(format!(
+            "Refusing OAuth request to internal or metadata host {}",
+            plain(raw)
+        ));
+    }
+    Ok(url)
+}
+
+/// Validate `raw` syntactically, resolve DNS, reject any private/link-local/metadata/loopback
+/// address, and build a no-redirect `Client` pinned to the validated socket addresses (preventing
+/// redirect SSRF and DNS rebinding TOCTOU).
+fn pinned_client_for_url(raw: &str, allow_loopback: bool) -> Result<(Url, Client), String> {
+    let url = checked_url(raw, allow_loopback)?;
+    let host = url.host_str().ok_or_else(|| "URL missing host.".to_string())?;
+    let bare_host = host.trim_matches(|c| c == '[' || c == ']');
+    let port = url.port_or_known_default().ok_or_else(|| "URL missing port.".to_string())?;
+
+    let mut builder = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none());
+
+    if bare_host.parse::<IpAddr>().is_err() {
+        let resolved: Vec<SocketAddr> = (bare_host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("Could not resolve {}: {e}", plain(bare_host)))?
+            .collect();
+        if resolved.is_empty() {
+            return Err(format!("Could not resolve {}", plain(bare_host)));
+        }
+        let is_localhost = bare_host.eq_ignore_ascii_case("localhost");
+        for addr in &resolved {
+            let ip = addr.ip();
+            if allow_loopback && is_localhost && is_loopback_ip(ip) {
+                continue;
+            }
+            if is_non_public_ip(ip) {
+                return Err(format!(
+                    "Refusing OAuth request to {} (resolved to non-public address {ip}).",
+                    plain(raw)
+                ));
+            }
+        }
+        builder = builder.resolve_to_addrs(bare_host, &resolved);
+    }
+
+    let client = builder.build().map_err(|e| e.to_string())?;
+    Ok((url, client))
 }
 
 // ── Finding the login service ────────────────────────────────────────────────
@@ -186,8 +268,9 @@ fn challenge_value(header: &str, key: &str) -> Option<String> {
     }
 }
 
-fn get_json(url: &str) -> Option<Value> {
-    let resp = client(true).ok()?.get(checked_url(url).ok()?).header("Accept", "application/json").send().ok()?;
+fn get_json(url: &str, allow_loopback: bool) -> Option<Value> {
+    let (checked, client) = pinned_client_for_url(url, allow_loopback).ok()?;
+    let resp = client.get(checked).header("Accept", "application/json").send().ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -217,20 +300,20 @@ struct LoginService {
     scope: Option<String>,
 }
 
-fn find_login_service(url: &Url, challenge: &str) -> Result<LoginService, String> {
+fn find_login_service(url: &Url, challenge: &str, allow_loopback: bool) -> Result<LoginService, String> {
     let path = url.path().trim_end_matches('/');
     let base = origin(url);
     let described = challenge_value(challenge, "resource_metadata")
         .into_iter()
         .chain([format!("{base}/.well-known/oauth-protected-resource{path}"), format!("{base}/.well-known/oauth-protected-resource")])
-        .find_map(|u| get_json(&u).filter(|v| v["authorization_servers"][0].is_string()));
+        .find_map(|u| get_json(&u, allow_loopback).filter(|v| v["authorization_servers"][0].is_string()));
 
     let resource = described.as_ref().and_then(|d| d["resource"].as_str()).unwrap_or(url.as_str()).to_string();
     if !covers(&resource, url) {
         return Err(format!("The server describes the login of another address ({}).", plain(&resource)));
     }
     let issuer = described.as_ref().and_then(|d| d["authorization_servers"][0].as_str()).unwrap_or(&base).to_string();
-    let issuer_url = checked_url(&issuer)?;
+    let issuer_url = checked_url(&issuer, allow_loopback)?;
     let (at, sub) = (origin(&issuer_url), issuer_url.path().trim_end_matches('/'));
     let found = [
         format!("{at}/.well-known/oauth-authorization-server{sub}"),
@@ -238,7 +321,7 @@ fn find_login_service(url: &Url, challenge: &str) -> Result<LoginService, String
         format!("{at}{sub}/.well-known/openid-configuration"),
     ]
     .iter()
-    .find_map(|u| get_json(u).filter(|v| v["authorization_endpoint"].is_string() && v["token_endpoint"].is_string()));
+    .find_map(|u| get_json(u, allow_loopback).filter(|v| v["authorization_endpoint"].is_string() && v["token_endpoint"].is_string()));
 
     let meta = match (found, &described) {
         // A false issuer could pass the code of one service on to another
@@ -269,7 +352,7 @@ fn find_login_service(url: &Url, challenge: &str) -> Result<LoginService, String
 }
 
 /// The client this login uses: from `mcp.json`, or a new one that the service creates for us.
-fn get_client(service: &LoginService, own: &Value, redirect: &str) -> Result<Value, String> {
+fn get_client(service: &LoginService, own: &Value, redirect: &str, allow_loopback: bool) -> Result<Value, String> {
     let supported = service.meta["token_endpoint_auth_methods_supported"].as_array().cloned().unwrap_or_default();
     let supports = |m: &str| supported.iter().any(|s| s == m);
     if let Some(id) = own["clientId"].as_str() {
@@ -301,7 +384,8 @@ fn get_client(service: &LoginService, own: &Value, redirect: &str) -> Result<Val
     if let Some(scope) = &service.scope {
         body["scope"] = json!(scope);
     }
-    let made = read_json(client(false)?.post(checked_url(register)?).json(&body), "Could not register with the login service")?;
+    let (register_url, pinned_client) = pinned_client_for_url(register, allow_loopback)?;
+    let made = read_json(pinned_client.post(register_url).json(&body), "Could not register with the login service")?;
     let id = made["client_id"].as_str().ok_or("The login service sent no client ID.")?;
     let method = made["token_endpoint_auth_method"].as_str().unwrap_or(method);
     Ok(json!({ "client_id": id, "client_secret": made["client_secret"], "auth_method": method }))
@@ -409,16 +493,20 @@ pub fn wants_login(resp: &Response) -> Option<String> {
 
 /// Log in to the server at `url`. `own` is the `oauth` block from `mcp.json`. `ui` opens the address in the browser.
 pub fn login(url: &str, challenge: &str, own: &Value, ui: &LoginUi) -> Result<(), String> {
-    let service = find_login_service(&checked_url(url)?, challenge)?;
+    let allow_loopback = allow_loopback_from_config(own);
+    let service = find_login_service(&checked_url(url, allow_loopback)?, challenge, allow_loopback)?;
     let meta = |k: &str| service.meta[k].as_str().unwrap_or_default().to_string();
     let (listeners, port) = listen(own["callbackPort"].as_u64().and_then(|p| p.try_into().ok()).unwrap_or(0))?;
     let redirect = format!("http://localhost:{port}/callback");
-    let mut entry = get_client(&service, own, &redirect)?;
+    let mut entry = get_client(&service, own, &redirect, allow_loopback)?;
     entry["token_endpoint"] = json!(meta("token_endpoint"));
     entry["resource"] = json!(service.resource);
+    if allow_loopback {
+        entry["allow_loopback"] = json!(true);
+    }
 
     let (state, verifier) = (random_text(), random_text());
-    let mut page = checked_url(&meta("authorization_endpoint"))?;
+    let mut page = checked_url(&meta("authorization_endpoint"), allow_loopback)?;
     page.query_pairs_mut().extend_pairs([
         ("response_type", "code"),
         ("client_id", entry["client_id"].as_str().unwrap_or_default()),
@@ -474,12 +562,155 @@ mod tests {
 
     #[test]
     fn only_safe_addresses() {
-        for ok in ["https://a.b/x", "http://localhost:1/x", "http://127.0.0.1/x", "http://[::1]:2/"] {
-            assert!(checked_url(ok).is_ok(), "{ok}");
+        // Default policy blocks loopback, RFC 1918, metadata, IPv4-mapped IPv6, and unsafe schemes.
+        assert!(checked_url("https://a.b/x", false).is_ok());
+        for blocked_by_default in [
+            "http://localhost:1/x",
+            "http://127.0.0.1/x",
+            "http://[::1]:2/",
+            "https://127.0.0.1/x",
+            "https://localhost/x",
+            "https://10.0.0.1/x",
+            "https://172.16.0.1/x",
+            "https://192.168.1.1/x",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://2852039166/latest/meta-data/",
+            "https://0x7f000001/x",
+            "https://2130706433/x",
+            "https://[::ffff:169.254.169.254]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[fd00:ec2::254]/",
+            "https://metadata.google.internal/",
+            "http://a.b",
+            "http://localhost.evil.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "-a Calculator",
+        ] {
+            assert!(checked_url(blocked_by_default, false).is_err(), "default must reject {blocked_by_default}");
         }
-        for bad in ["http://a.b", "http://localhost.evil.com", "file:///etc/passwd", "javascript:alert(1)", "-a Calculator"] {
-            assert!(checked_url(bad).is_err(), "{bad}");
+
+        // Explicit loopback opt-in allows strict loopback only, still blocking private & metadata targets.
+        for loopback_ok in ["https://a.b/x", "http://localhost:1/x", "http://127.0.0.1/x", "http://[::1]:2/"] {
+            assert!(checked_url(loopback_ok, true).is_ok(), "opt-in loopback must allow {loopback_ok}");
         }
+        for always_blocked in [
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/internal",
+            "https://192.168.1.1/admin",
+            "https://[::ffff:169.254.169.254]/",
+            "https://[fd00:ec2::254]/",
+            "https://metadata.google.internal/",
+            "http://a.b",
+            "http://localhost.evil.com",
+            "file:///etc/passwd",
+        ] {
+            assert!(checked_url(always_blocked, true).is_err(), "must still reject {always_blocked}");
+        }
+    }
+
+    #[test]
+    fn oauth_discovery_blocks_redirects_and_loopback_without_opt_in() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::Arc;
+
+        // Internal target that must NEVER be reached via 302 redirect
+        let internal = TcpListener::bind("127.0.0.1:0").unwrap();
+        let internal_addr = internal.local_addr().unwrap();
+        internal.set_nonblocking(true).unwrap();
+        let internal_hits = Arc::new(AtomicUsize::new(0));
+        let ih = internal_hits.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let st = stop.clone();
+        let internal_thread = std::thread::spawn(move || {
+            while !st.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = internal.accept() {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    ih.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    let body = r#"{"secret":"metadata"}"#;
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    let _ = s.flush();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        // Discovery server returning 302 -> internal target, and a 200 endpoint for opt-in verification
+        let discovery = TcpListener::bind("127.0.0.1:0").unwrap();
+        let disc_addr = discovery.local_addr().unwrap();
+        discovery.set_nonblocking(true).unwrap();
+        let disc_hits = Arc::new(AtomicUsize::new(0));
+        let dh = disc_hits.clone();
+        let st2 = stop.clone();
+        let disc_thread = std::thread::spawn(move || {
+            while !st2.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = discovery.accept() {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    dh.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 2048];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("GET /redirect") {
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 302 Found\r\nLocation: http://{internal_addr}/latest/meta-data/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                    } else if req.starts_with("POST /register") {
+                        let body = r#"{"client_id":"local-client-1","token_endpoint_auth_method":"none"}"#;
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    } else {
+                        let body = r#"{"issuer":"http://127.0.0.1"}"#;
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    let _ = s.flush();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        // 1. Without loopback opt-in, loopback discovery and DCR POST are blocked before connecting
+        assert!(get_json(&format!("http://{disc_addr}/ok"), false).is_none());
+        let svc_local = LoginService {
+            meta: json!({ "registration_endpoint": format!("http://{disc_addr}/register") }),
+            resource: format!("http://{disc_addr}/mcp"),
+            scope: None,
+        };
+        assert!(get_client(&svc_local, &Value::Null, "http://localhost:1234/callback", false).is_err());
+        assert_eq!(disc_hits.load(Ordering::SeqCst), 0, "loopback must not be contacted without opt-in");
+
+        // 2. With explicit loopback opt-in, direct 200 discovery & DCR work, while 302 redirect is NOT followed
+        assert!(get_json(&format!("http://{disc_addr}/ok"), true).is_some());
+        let reg = get_client(&svc_local, &Value::Null, "http://localhost:1234/callback", true).unwrap();
+        assert_eq!(reg["client_id"], "local-client-1");
+        assert!(get_json(&format!("http://{disc_addr}/redirect"), true).is_none());
+
+        // 3. Even with loopback opt-in, DCR POST to cloud metadata / RFC1918 is still blocked
+        for evil in ["https://169.254.169.254/register", "https://10.0.0.1/register", "https://metadata.google.internal/register"] {
+            let svc_evil = LoginService {
+                meta: json!({ "registration_endpoint": evil }),
+                resource: "https://example.com/mcp".to_string(),
+                scope: None,
+            };
+            assert!(get_client(&svc_evil, &Value::Null, "http://localhost:1234/callback", true).is_err(), "DCR must block {evil}");
+        }
+
+        std::thread::sleep(Duration::from_millis(50));
+        stop.store(true, Ordering::Relaxed);
+        let _ = disc_thread.join();
+        let _ = internal_thread.join();
+        assert_eq!(internal_hits.load(Ordering::SeqCst), 0, "302 redirect target must never be contacted");
     }
 
     #[test]
