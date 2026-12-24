@@ -462,6 +462,12 @@ impl DeskStore {
                         scrubbed = true;
                     }
                 }
+                if let Some(v) = saved.get("default_effort") {
+                    if v.as_str() != Some("auto") {
+                        saved.insert("default_effort".into(), Value::String("auto".into()));
+                        scrubbed = true;
+                    }
+                }
                 if scrubbed {
                     let _ = atomic_write_json(&self.settings_path, &Value::Object(saved));
                 } else {
@@ -824,7 +830,7 @@ impl DeskStore {
             "readonly_folders": [],
             "created_at": utc_now_iso(),
             "last_model": settings.get("default_model").and_then(|v| v.as_str()).unwrap_or(DEFAULT_FALLBACK_MODEL),
-            "last_effort": settings.get("default_effort").and_then(|v| v.as_str()).unwrap_or("auto"),
+            "last_effort": "auto",
             "last_workspace_mode": "worktree",
         });
         st["projects"].as_array_mut().unwrap().push(proj.clone());

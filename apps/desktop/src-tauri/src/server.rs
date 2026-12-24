@@ -1389,7 +1389,8 @@ async fn h_create_thread(State(state): State<Arc<AppState>>, Json(req): Json<Thr
         .unwrap_or_else(|| DEFAULT_FALLBACK_MODEL.into());
     let effort = req
         .effort
-        .or_else(|| settings.get("default_effort").and_then(|v| v.as_str()).map(String::from))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "auto".into());
     let max_cost = req
         .max_cost_usd
@@ -6004,6 +6005,65 @@ mod tests {
         .await;
         assert_eq!(cached_projs[0]["is_git"], json!(true));
         assert_eq!(cached_projs[0]["branch"], json!("main"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_new_threads_default_to_auto_effort_even_with_legacy_settings() {
+        let tmp = std::env::temp_dir().join(format!("oneai-effort-{}", random_hex(4)));
+        let desk = tmp.join("desk");
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&desk).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+
+        // Simulate a legacy settings.json that had default_effort persisted as "medium"
+        fs::write(
+            desk.join("settings.json"),
+            r#"{"default_effort":"medium","default_model":"gemini-2.5-pro"}"#,
+        )
+        .unwrap();
+
+        let state = AppState::new(Some(desk.clone()), random_hex(32), "http://127.0.0.1:0".into());
+
+        // Startup migration resets stale legacy default_effort back to "auto"
+        assert_eq!(
+            state.store.get_settings(false).get("default_effort").and_then(|v| v.as_str()),
+            Some("auto")
+        );
+
+        let proj = state.store.add_project(&repo.to_string_lossy(), None).unwrap();
+        assert_eq!(proj["last_effort"], json!("auto"));
+
+        // Creating a thread without explicit effort defaults to "auto"
+        let req_default: ThreadCreateReq = serde_json::from_value(json!({
+            "project_id": proj["id"],
+            "workspace_mode": "local",
+        }))
+        .unwrap();
+        assert_eq!(h_create_thread(State(state.clone()), Json(req_default)).await.status(), StatusCode::OK);
+        let default_thr = state.store.list_threads().into_iter().next().unwrap();
+        assert_eq!(default_thr["effort"], json!("auto"));
+
+        // Blank effort also falls back to "auto"
+        let req_blank: ThreadCreateReq = serde_json::from_value(json!({
+            "project_id": proj["id"],
+            "workspace_mode": "local",
+            "effort": "   ",
+        }))
+        .unwrap();
+        assert_eq!(h_create_thread(State(state.clone()), Json(req_blank)).await.status(), StatusCode::OK);
+        assert!(state.store.list_threads().iter().all(|t| t["effort"] == "auto"));
+
+        // Explicit effort override is still respected
+        let req_explicit: ThreadCreateReq = serde_json::from_value(json!({
+            "project_id": proj["id"],
+            "workspace_mode": "local",
+            "effort": "high",
+        }))
+        .unwrap();
+        assert_eq!(h_create_thread(State(state.clone()), Json(req_explicit)).await.status(), StatusCode::OK);
+        assert!(state.store.list_threads().iter().any(|t| t["effort"] == "high"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

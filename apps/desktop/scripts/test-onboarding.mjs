@@ -12,7 +12,7 @@ function baseSettings(overrides = {}) {
     bedrock_api_key_set: false,
     bedrock_region: "us-east-1",
     default_model: "gemini-2.5-pro",
-    default_effort: "high",
+    default_effort: "auto",
     trust_mode: false,
     daily_budget_usd: 25,
     monthly_budget_usd: 500,
