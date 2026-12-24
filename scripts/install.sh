@@ -56,4 +56,4 @@ case ":$PATH:" in
     ;;
 esac
 
-printf "\nNext step:\n  ofch auth login\n\n"
+printf "\nNext step:\n  ofch login\n\n"

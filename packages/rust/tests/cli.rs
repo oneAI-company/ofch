@@ -482,3 +482,179 @@ fn undo_shows_the_files_and_asks_first() {
     assert!(screen.contains("a.txt") && screen.contains("new.txt"), "{screen}");
     assert_eq!((read("a.txt"), read("new.txt")), (Some("agent\n".into()), Some("agent\n".into())));
 }
+
+#[test]
+fn logout_revokes_session_server_side_with_hmac_and_deletes_local_session() {
+    let dir = std::env::temp_dir().join(format!("ofch-logout-{:x}", rand::random::<u64>()));
+    for d in ["config/ofch", "data/cli-sessions", "project", "tmp"] {
+        fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    let dir = dir.canonicalize().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let captured: Arc<Mutex<Vec<(String, Vec<String>, String)>>> = Arc::default();
+    let cap = captured.clone();
+    thread::spawn(move || {
+        if let Some(stream) = listener.incoming().flatten().next() {
+            let mut reader = BufReader::new(&stream);
+            let mut req_line = String::new();
+            let _ = reader.read_line(&mut req_line);
+            let mut headers = Vec::new();
+            let mut length = 0usize;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap_or(0);
+                }
+                headers.push(line.trim().to_string());
+                line.clear();
+            }
+            let mut body = vec![0; length];
+            let _ = reader.read_exact(&mut body);
+            cap.lock().unwrap().push((req_line.trim().to_string(), headers, String::from_utf8_lossy(&body).to_string()));
+            let resp = r#"{"ok":true}"#;
+            let _ = write!(&stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}", resp.len());
+        }
+    });
+
+    let sess_path = dir.join("config/ofch/session.json");
+    fs::write(
+        &sess_path,
+        json!({
+            "api_url": api,
+            "token": "tok-logout-123",
+            "signing_key": "sign-key-xyz",
+            "user": { "email": "member@acme.dev", "role": "member", "org_id": "o1" },
+            "org": { "id": "o1", "name": "Acme" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ofch"))
+        .arg("logout")
+        .current_dir(dir.join("project"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("ONEAI_OFCH_HOME", dir.join("data"))
+        .env("TMPDIR", dir.join("tmp"))
+        .env("OFCH_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert!(!sess_path.exists(), "local session.json should be removed");
+
+    let seen = captured.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1, "expected POST /api/v1/auth/logout call");
+    assert!(seen[0].0.starts_with("POST /api/v1/auth/logout "), "{}", seen[0].0);
+    let hdrs_lower: Vec<String> = seen[0].1.iter().map(|h| h.to_lowercase()).collect();
+    assert!(hdrs_lower.iter().any(|h| h == "authorization: bearer tok-logout-123"), "{hdrs_lower:?}");
+    assert!(hdrs_lower.iter().any(|h| h.starts_with("x-oneai-timestamp:")), "{hdrs_lower:?}");
+    assert!(hdrs_lower.iter().any(|h| h.starts_with("x-oneai-nonce:")), "{hdrs_lower:?}");
+    assert!(hdrs_lower.iter().any(|h| h.starts_with("x-oneai-signature:")), "{hdrs_lower:?}");
+
+    // Offline best-effort logout still removes local session.json and exits 0
+    let dead_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    fs::write(
+        &sess_path,
+        json!({
+            "api_url": format!("http://127.0.0.1:{dead_port}"),
+            "token": "tok-offline",
+            "user": { "email": "member@acme.dev", "role": "member" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out2 = Command::new(env!("CARGO_BIN_EXE_ofch"))
+        .arg("logout")
+        .current_dir(dir.join("project"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("ONEAI_OFCH_HOME", dir.join("data"))
+        .env("TMPDIR", dir.join("tmp"))
+        .env("OFCH_NO_UPDATE_CHECK", "1")
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    assert!(!sess_path.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn role_aware_labels_and_cli_exit_codes() {
+    let s = Setup::new(vec![answer("Done.")]);
+    let sess_path = s.dir.join("config/ofch/session.json");
+
+    // Member role sees Gateway Portal instead of Account / Admin or Account / Billing
+    let member_sess = json!({
+        "api_url": s.api,
+        "token": "t",
+        "user": { "email": "dev@acme.dev", "role": "member", "org_id": "o" },
+        "org": { "id": "o", "name": "Acme", "providers": { "vertex": { "enabled": true, "wif_configured": true } } }
+    });
+    fs::write(&sess_path, member_sess.to_string()).unwrap();
+
+    let acct_member = s.run(&["account"]);
+    let acct_txt = text(&acct_member.stdout);
+    assert!(acct_txt.contains("Gateway Portal"), "{acct_txt}");
+    assert!(!acct_txt.contains("Account / Billing"), "{acct_txt}");
+    assert!(acct_txt.contains("vertex"), "member sanitized WIF must be detected: {acct_txt}");
+
+    let doc_member = s.run(&["doctor"]);
+    let doc_txt = text(&doc_member.stdout);
+    assert!(doc_member.status.success(), "{doc_txt}");
+    assert!(doc_txt.contains("Gateway Portal"), "{doc_txt}");
+    assert!(!doc_txt.contains("Account / Admin"), "{doc_txt}");
+
+    // Admin/Owner role sees Account / Admin and Account / Billing
+    let owner_sess = json!({
+        "api_url": s.api,
+        "token": "t",
+        "user": { "email": "ceo@acme.dev", "role": "owner", "org_id": "o" },
+        "org": { "id": "o", "name": "Acme" }
+    });
+    fs::write(&sess_path, owner_sess.to_string()).unwrap();
+    assert!(text(&s.run(&["account"]).stdout).contains("Account / Billing"));
+    assert!(text(&s.run(&["doctor"]).stdout).contains("Account / Admin"));
+
+    // Unreachable Cloud API makes `ofch doctor` exit non-zero
+    let dead_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let dead_sess = json!({
+        "api_url": format!("http://127.0.0.1:{dead_port}"),
+        "token": "t",
+        "user": { "email": "ceo@acme.dev", "role": "owner" }
+    });
+    fs::write(&sess_path, dead_sess.to_string()).unwrap();
+    let doc_fail = s.run(&["doctor"]);
+    assert!(!doc_fail.status.success(), "doctor should exit non-zero when Cloud API is unreachable");
+    assert!(text(&doc_fail.stdout).contains("Unreachable"), "{}", text(&doc_fail.stdout));
+
+    // `ofch mcp --help` prints MCP help (not root help) and exits 0
+    let mcp_help = s.run(&["mcp", "--help"]);
+    assert!(mcp_help.status.success());
+    let mh = text(&mcp_help.stdout);
+    assert!(mh.contains("Usage: ofch mcp"), "{mh}");
+    assert!(!mh.contains("Start interactive session"), "{mh}");
+
+    // `ofch mcp remove <missing>` exits non-zero
+    let mcp_rm = s.run(&["mcp", "remove", "does-not-exist"]);
+    assert!(!mcp_rm.status.success(), "removing missing MCP server must exit non-zero");
+
+    // `ofch check` avoids false positive on tsconfig without local tsc, catches broken python via py_compile, and exits non-zero
+    fs::write(s.dir.join("project/tsconfig.json"), "{}").unwrap();
+    let check_ts = s.run(&["check"]);
+    assert!(check_ts.status.success(), "tsconfig without local tsc must not fail: {}", text(&check_ts.stdout));
+    assert!(!text(&check_ts.stdout).contains("TypeScript"), "{}", text(&check_ts.stdout));
+
+    if Command::new("python3").arg("--version").status().is_ok_and(|st| st.success()) {
+        fs::write(s.dir.join("project/pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        fs::write(s.dir.join("project/broken.py"), "def nope(:\n    pass\n").unwrap();
+        let check_py = s.run(&["check"]);
+        assert!(!check_py.status.success(), "ofch check must exit non-zero on syntax errors: {}", text(&check_py.stdout));
+        assert!(text(&check_py.stdout).contains("errors found"), "{}", text(&check_py.stdout));
+    }
+}

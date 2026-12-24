@@ -15,7 +15,7 @@ pub struct OrgProviderSummary {
     pub labels: Vec<String>,
     /// True when at least one active org provider uses keyless federation (GCP WIF or AWS IAM OIDC).
     pub has_keyless: bool,
-    /// Active GCP project ID when Vertex AI uses keyless WIF.
+    /// Active GCP project ID (possibly empty when redacted for member role) when Vertex AI uses keyless WIF.
     pub vertex_wif_project: Option<String>,
     /// Active AWS region (possibly empty) when Bedrock uses keyless IAM OIDC.
     pub bedrock_oidc_region: Option<String>,
@@ -65,16 +65,21 @@ pub fn summarize_org_providers(org: Option<&Value>) -> OrgProviderSummary {
 
     if let Some(vtx) = prov.get("vertex").filter(|v| bool_field(v, "enabled")) {
         let project = str_field(vtx, "project");
-        let has_wif = bool_field(vtx, "wif_configured") || !str_field(vtx, "wif_provider").is_empty();
+        let wif_configured = bool_field(vtx, "wif_configured");
+        let has_wif = wif_configured || !str_field(vtx, "wif_provider").is_empty();
         let has_sa = bool_field(vtx, "sa_configured");
         let mode = str_field(vtx, "auth_mode").to_lowercase();
         let uses_wif = (mode == "wif" && has_wif)
             || (mode != "sa_json" && has_wif && !has_sa)
             || (!has_sa && has_wif);
 
-        if uses_wif && !project.is_empty() {
+        if uses_wif && (wif_configured || !project.is_empty()) {
             out.ids.push("vertex");
-            out.labels.push(format!("Vertex AI (WIF Keyless · {project})"));
+            if project.is_empty() {
+                out.labels.push("Vertex AI (WIF Keyless)".into());
+            } else {
+                out.labels.push(format!("Vertex AI (WIF Keyless · {project})"));
+            }
             out.has_keyless = true;
             out.vertex_wif_project = Some(project);
         } else if has_sa {
@@ -202,14 +207,34 @@ mod tests {
     }
 
     #[test]
-    fn vertex_wif_requires_project_id() {
+    fn vertex_wif_detected_when_wif_configured_without_project_for_member_role() {
         let org = json!({
             "providers": {
                 "vertex": {
                     "enabled": true,
                     "auth_mode": "wif",
-                    "project": "   ",
                     "wif_configured": true,
+                    "sa_configured": false
+                }
+            }
+        });
+        let summary = summarize_org_providers(Some(&org));
+        assert_eq!(summary.ids, vec!["vertex"]);
+        assert_eq!(summary.labels, vec!["Vertex AI (WIF Keyless)"]);
+        assert!(summary.has_keyless);
+        assert_eq!(summary.vertex_wif_project.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn vertex_wif_provider_string_alone_without_project_or_flag_is_ignored() {
+        let org = json!({
+            "providers": {
+                "vertex": {
+                    "enabled": true,
+                    "auth_mode": "wif",
+                    "wif_provider": "projects/123/locations/global/workloadIdentityPools/p/providers/q",
+                    "project": "   ",
+                    "wif_configured": false,
                     "sa_configured": false
                 }
             }
@@ -217,6 +242,50 @@ mod tests {
         let summary = summarize_org_providers(Some(&org));
         assert!(summary.is_empty());
         assert!(!summary.has_keyless);
+    }
+
+    #[test]
+    fn summarizes_sanitized_member_org_providers_from_safe_booleans() {
+        let org = json!({
+            "id": "org-demo",
+            "name": "Acme",
+            "providers": {
+                "vertex": { "enabled": true, "wif_configured": true, "sa_configured": false },
+                "bedrock": { "enabled": true, "oidc_configured": true, "key_configured": false },
+                "anthropic": { "enabled": true, "key_configured": true },
+                "openai": { "enabled": true, "key_configured": true },
+                "gemini": { "enabled": true, "key_configured": true }
+            }
+        });
+        let summary = summarize_org_providers(Some(&org));
+        assert_eq!(
+            summary.ids,
+            vec!["vertex", "bedrock", "anthropic", "openai", "gemini"]
+        );
+        assert_eq!(
+            summary.labels,
+            vec![
+                "Vertex AI (WIF Keyless)",
+                "AWS Bedrock (IAM OIDC)",
+                "Anthropic",
+                "OpenAI",
+                "Gemini API",
+            ]
+        );
+        assert!(summary.has_keyless);
+        assert_eq!(summary.vertex_wif_project.as_deref(), Some(""));
+        assert_eq!(summary.bedrock_oidc_region.as_deref(), Some(""));
+
+        let sa_only = json!({
+            "providers": {
+                "vertex": { "enabled": true, "sa_configured": true, "wif_configured": false },
+                "bedrock": { "enabled": true, "key_configured": true, "oidc_configured": false }
+            }
+        });
+        let sa_summary = summarize_org_providers(Some(&sa_only));
+        assert_eq!(sa_summary.ids, vec!["vertex", "bedrock"]);
+        assert_eq!(sa_summary.labels, vec!["Vertex AI (Service Account)", "AWS Bedrock"]);
+        assert!(!sa_summary.has_keyless);
     }
 
     #[test]

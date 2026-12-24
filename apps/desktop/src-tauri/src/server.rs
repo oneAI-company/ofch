@@ -326,6 +326,20 @@ fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
     None
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim();
+    if h.is_empty() {
+        return false;
+    }
+    let (name, port) = match h.rsplit_once(':') {
+        Some((n, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok() => (n, true),
+        Some(_) => return false,
+        None => (h, false),
+    };
+    let _ = port;
+    name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
+}
+
 async fn ipc_auth_middleware(
     State(state): State<Arc<AppState>>,
     req: Request,
@@ -342,6 +356,14 @@ async fn ipc_auth_middleware(
     }
     let path = req.uri().path().to_string();
     if path == "/api/health" {
+        let host_ok = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(is_loopback_host);
+        if !host_ok {
+            return err_resp(StatusCode::FORBIDDEN, "Untrusted Host blocked");
+        }
         return next.run(req).await;
     }
 
@@ -3846,9 +3868,27 @@ mod tests {
         let http = crate::transport::build_standard_local_client(5);
         let base = format!("http://{addr}");
 
-        // 1. /api/health works locally
+        // 1. /api/health works locally with loopback Host and blocks untrusted Host (DNS rebinding)
         let r_h = http.get(format!("{base}/api/health")).send().await.unwrap();
         assert_eq!(r_h.status().as_u16(), 200);
+
+        let r_h_localhost = http
+            .get(format!("{base}/api/health"))
+            .header("host", format!("localhost:{}", addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_h_localhost.status().as_u16(), 200);
+
+        for bad_host in ["evil.example:4188", "127.0.0.1.evil.example:4188", "localhost:evil"] {
+            let r_bad = http
+                .get(format!("{base}/api/health"))
+                .header("host", bad_host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_bad.status().as_u16(), 403, "expected 403 for Host: {bad_host}");
+        }
 
         // 2. Unauthenticated /api/settings rejected with 401
         let r_unauth = http.get(format!("{base}/api/settings")).send().await.unwrap();

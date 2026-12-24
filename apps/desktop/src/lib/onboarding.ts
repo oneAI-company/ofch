@@ -31,7 +31,8 @@ export function summarizeOrgProviders(
   const vtx = prov?.vertex;
   if (vtx?.enabled) {
     const project = (vtx.project || "").trim();
-    const hasWif = Boolean(vtx.wif_configured || (vtx.wif_provider || "").trim());
+    const wifConfigured = Boolean(vtx.wif_configured);
+    const hasWif = wifConfigured || Boolean((vtx.wif_provider || "").trim());
     const hasSa = Boolean(vtx.sa_configured);
     const mode = (vtx.auth_mode || "").trim().toLowerCase();
     const usesWif =
@@ -39,9 +40,9 @@ export function summarizeOrgProviders(
       (mode !== "sa_json" && hasWif && !hasSa) ||
       (!hasSa && hasWif);
 
-    if (usesWif && project) {
+    if (usesWif && (wifConfigured || project)) {
       hasKeyless = true;
-      labels.push(`Vertex AI (WIF Keyless · ${project})`);
+      labels.push(project ? `Vertex AI (WIF Keyless · ${project})` : "Vertex AI (WIF Keyless)");
     } else if (hasSa) {
       labels.push(project ? `Vertex AI (${project})` : "Vertex AI (Service Account)");
     }

@@ -352,21 +352,8 @@ fn sanitize_upload_ext(raw_name: &str) -> String {
 }
 
 fn is_sensitive_source_path(p: &Path, data_dir: &Path) -> bool {
-    let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let canon_data = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
-    for rel in [".secrets.json", "settings.json", "state.json"] {
-        if canon == canon_data.join(rel) || p == data_dir.join(rel) {
-            return true;
-        }
-    }
     let real_home = get_real_home_dir();
-    let canon_home = fs::canonicalize(&real_home).unwrap_or(real_home);
-    for sub in [".ssh", ".aws", ".gnupg", ".kube", ".config/gcloud", ".config/gh", "Library/Keychains"] {
-        if canon.starts_with(canon_home.join(sub)) {
-            return true;
-        }
-    }
-    false
+    ofch_core::sandbox::is_sensitive_path(p, &real_home, data_dir)
 }
 
 /// Save ANY dropped, pasted, or picked attachment (images, PDFs, CSVs, logs, code, ZIPs,
@@ -2671,6 +2658,44 @@ mod tests {
         }
         assert!(position("/usr/bin").is_some(), "{out}");
         let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn test_is_sensitive_source_path_blocks_credentials_and_harness_state() {
+        let tmp = std::env::temp_dir().join(format!("oneai-sens-{}", random_hex(4)));
+        let data = tmp.join("data");
+        let browser_dir = data.join("browser_profile");
+        let work = tmp.join("workspace");
+        fs::create_dir_all(&browser_dir).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let cookies = browser_dir.join("Cookies");
+        let secrets = data.join(".secrets.json");
+        let ok_file = work.join("notes.md");
+        fs::write(&cookies, "cookie").unwrap();
+        fs::write(&secrets, "{}").unwrap();
+        fs::write(&ok_file, "hello").unwrap();
+
+        assert!(is_sensitive_source_path(&cookies, &data));
+        assert!(is_sensitive_source_path(&secrets, &data));
+        assert!(!is_sensitive_source_path(&ok_file, &data));
+
+        let real_home = get_real_home_dir();
+        for rel in [
+            ".config/ofch/session.json",
+            ".config/ofch/keys.json",
+            ".config/ofch/config.json",
+            ".claude.json",
+            ".codex/auth.json",
+            ".netrc",
+            ".npmrc",
+            ".docker/config.json",
+        ] {
+            assert!(
+                is_sensitive_source_path(&real_home.join(rel), &data),
+                "expected {rel} to be blocked as sensitive"
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

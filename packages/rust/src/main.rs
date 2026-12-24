@@ -665,6 +665,47 @@ fn cmd_login(no_browser: bool, theme: &Theme) {
     process::exit(1);
 }
 
+fn revoke_and_clear_session() -> bool {
+    if let Some(s) = load_session() {
+        let token = s.get("token").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !token.is_empty() {
+            let base = s
+                .get("api_url")
+                .and_then(|v| v.as_str())
+                .map(|x| x.trim().trim_end_matches('/').to_string())
+                .filter(|x| !x.is_empty())
+                .unwrap_or_else(api_base_url);
+            let signing_key = s
+                .get("signing_key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let req_path = "/api/v1/auth/logout";
+            let body = b"{}";
+            if let Ok(client) = Client::builder().timeout(Duration::from_secs(5)).build() {
+                let mut req = client
+                    .post(format!("{base}{req_path}"))
+                    .header("Content-Type", "application/json")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .header("X-OneAI-Client-Version", VERSION);
+                if !signing_key.is_empty() {
+                    let (ts, nonce, sig) = sign_request("POST", req_path, body, signing_key);
+                    req = req
+                        .header("X-OneAI-Timestamp", ts)
+                        .header("X-OneAI-Nonce", nonce)
+                        .header("X-OneAI-Signature", sig);
+                }
+                let _ = req.body(body.to_vec()).send();
+            }
+        }
+    }
+    clear_session()
+}
+
+fn is_org_admin_role(role: Option<&str>) -> bool {
+    matches!(role, Some("owner" | "admin"))
+}
+
 fn print_status(theme: &Theme) {
     let c = stdout_color();
     let sess = load_session();
@@ -688,10 +729,13 @@ fn print_status(theme: &Theme) {
     let prov_str = if provs.is_empty() { dim("none (run ofch keys)", c) } else { provs.join(", ") };
     let admin = format!("{base}/admin");
 
+    let role = s.pointer("/user/role").and_then(|v| v.as_str());
+    let link_label = if is_org_admin_role(role) { "Account:  " } else { "Gateway Portal:" };
+
     println!("{} Signed in as {}", accent("●", theme, c), bold(email, c));
     println!("  {} {org_name}", dim("Workspace:", c));
     println!("  {} {prov_str}", dim("Providers:", c));
-    println!("  {}   {}", dim("Account:", c), hyperlink(&admin, &admin, theme, c));
+    println!("  {} {}", dim(link_label, c), hyperlink(&admin, &admin, theme, c));
 }
 
 fn print_account(theme: &Theme) {
@@ -724,7 +768,12 @@ fn print_account(theme: &Theme) {
     println!("  {}  {org_name} {}", dim("Workspace:", c), dim(kind, c));
     println!("  {}  {}", dim("Org Vault:", c), if vault.is_empty() { dim("not configured", c) } else { accent(&vault.join(", "), theme, c) });
     println!("  {} {}", dim("Local Keys:", c), if local.is_empty() { dim("none (run /keys to add)", c) } else { accent(&local.join(", "), theme, c) });
-    println!("  {} {}", dim("Account / Billing:", c), hyperlink(&admin, &admin, theme, c));
+    let portal_label = if is_org_admin_role(Some(role)) {
+        "Account / Billing:"
+    } else {
+        "Gateway Portal:   "
+    };
+    println!("  {} {}", dim(portal_label, c), hyperlink(&admin, &admin, theme, c));
     println!();
 }
 
@@ -743,7 +792,7 @@ fn print_savings(spent_usd: f64, org: Option<&Value>, theme: &Theme) {
     println!();
 }
 
-fn cmd_doctor(theme: &Theme) {
+fn cmd_doctor(theme: &Theme) -> bool {
     let c = stdout_color();
     let sess = load_session();
     let base = sess
@@ -756,6 +805,7 @@ fn cmd_doctor(theme: &Theme) {
     let ok = |lbl: &str, detail: &str| println!("  {} {} {detail}", accent("✓", theme, c), bold(&format!("{lbl:<18}"), c));
     let warn = |lbl: &str, detail: &str| println!("  {} {} {detail}", amber("!", c), bold(&format!("{lbl:<18}"), c));
     let fail = |lbl: &str, detail: &str| println!("  {} {} {detail}", red("✗", c), bold(&format!("{lbl:<18}"), c));
+    let mut healthy = true;
 
     println!("\n{}  {} {}\n", badge1(theme, c), bold("OFCH Doctor", c), dim(&format!("v{VERSION} · native Rust binary"), c));
     ok("Runtime", &format!("Native Rust binary ({}/{})", env::consts::OS, env::consts::ARCH));
@@ -779,7 +829,10 @@ fn cmd_doctor(theme: &Theme) {
                 warn("Cloud API", &format!("{base} returned HTTP {} ({ms}ms)", resp.status().as_u16()));
             }
         }
-        Err(err) => fail("Cloud API", &format!("Unreachable at {base} ({err})")),
+        Err(err) => {
+            healthy = false;
+            fail("Cloud API", &format!("Unreachable at {base} ({err})"));
+        }
     }
 
     if sess.is_some() {
@@ -803,7 +856,11 @@ fn cmd_doctor(theme: &Theme) {
         warn("Local Providers", &format!("None configured — run {} or {}", bold("ofch keys", c), bold("gcloud auth login", c)));
     }
     let admin = format!("{base}/admin");
-    ok("Account / Admin", &hyperlink(&admin, &admin, theme, c));
+    let is_member = sess
+        .as_ref()
+        .is_some_and(|s| !is_org_admin_role(s.pointer("/user/role").and_then(|v| v.as_str())));
+    let portal_label = if is_member { "Gateway Portal" } else { "Account / Admin" };
+    ok(portal_label, &hyperlink(&admin, &admin, theme, c));
 
     let trust = trust_setting(&[], &load_config());
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -827,6 +884,7 @@ fn cmd_doctor(theme: &Theme) {
     let saved = list_cli_sessions(50);
     ok("Saved Sessions", &format!("{} session(s) in {}", saved.len(), dim(&cli_sessions_dir().display().to_string(), c)));
     println!();
+    healthy
 }
 
 struct RunOpts {
@@ -1843,15 +1901,15 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
                 continue;
             }
             "/diff" => { print_git_diff(&opts.workspace, &sandbox::own_wrap(opts.trust), c); continue; }
-            "/check" => { tier3::print_diagnostics(&opts.workspace, &theme); continue; }
+            "/check" => { let _ = tier3::print_diagnostics(&opts.workspace, &theme); continue; }
             "/autocheck" => {
                 opts.auto_check = !opts.auto_check;
                 save_config_key("auto_check", Value::Bool(opts.auto_check));
                 println!("{} Auto-diagnostics after edits {} {}\n", accent("✓", &theme, c), if opts.auto_check { bold("enabled", c) } else { dim("disabled", c) }, dim("(0 tokens when clean)", c));
                 continue;
             }
-            "/mcp" => { tier3::cmd_mcp(&[], &theme); continue; }
-            "/doctor" => { cmd_doctor(&theme); continue; }
+            "/mcp" => { let _ = tier3::cmd_mcp(&[], &theme); continue; }
+            "/doctor" => { let _ = cmd_doctor(&theme); continue; }
             "/update" => { update::run_update_command(&theme, state.total_turns == 0); continue; }
             "/status" => {
                 print_status(&theme);
@@ -1866,7 +1924,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
                 continue;
             }
             "/logout" => {
-                if clear_session() {
+                if revoke_and_clear_session() {
                     println!("{} Logged out.\n", accent("✓", &theme, c));
                 } else {
                     println!("{}", dim("  No active session.\n", c));
@@ -2173,6 +2231,10 @@ fn run_cli(args: Vec<String>) -> i32 {
     // What follows `--` is the prompt
     let flags = args.split(|a| a == "--").next().unwrap_or_default();
 
+    if args.first().map(|s| s.as_str()) == Some("mcp") {
+        return tier3::cmd_mcp(&args[1..], &theme);
+    }
+
     if flags.iter().any(|a| a == "-h" || a == "--help") {
         print_help(&theme);
         return 0;
@@ -2189,23 +2251,18 @@ fn run_cli(args: Vec<String>) -> i32 {
             }
             "logout" => {
                 let c = stdout_color();
-                if clear_session() { println!("{} Logged out.", accent("✓", &theme, c)); }
+                if revoke_and_clear_session() { println!("{} Logged out.", accent("✓", &theme, c)); }
                 else { println!("{}", dim("No active session.", c)); }
                 return 0;
             }
             "status" => { print_status(&theme); return 0; }
-            "doctor" => { cmd_doctor(&theme); return 0; }
+            "doctor" => return if cmd_doctor(&theme) { 0 } else { 1 },
             "update" => return if update::run_update_command(&theme, false) { 0 } else { 1 },
             "keys" => { cmd_keys(&theme); return 0; }
             "account" => { print_account(&theme); return 0; }
             "check" => {
                 let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                tier3::print_diagnostics(&cwd, &theme);
-                return 0;
-            }
-            "mcp" => {
-                tier3::cmd_mcp(&args[1..], &theme);
-                return 0;
+                return if tier3::print_diagnostics(&cwd, &theme) { 0 } else { 1 };
             }
             "acp" => {
                 let mut acp_opts = RunOpts {
