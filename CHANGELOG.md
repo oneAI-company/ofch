@@ -2,6 +2,13 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.9
+
+- Mac app now reopens in front after an in-app update
+- Sessions stay usable after blocked calls or sign-out
+- Incomplete answers now show as unfinished with Continue
+- /undo asks first and -c stays in the current folder
+
 ## 0.6.8
 
 - CLI now asks to update now or later when a release is out
