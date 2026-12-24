@@ -925,13 +925,15 @@ fn login_handles_non_json_start_and_fails_fast_on_poll_500() {
 
 #[test]
 fn interactive_prompt_exits_cleanly_on_pty_master_close_without_spinning() {
-    if !Command::new("python3").args(["-c", "import os, pty, select"]).status().is_ok_and(|s| s.success()) {
+    if !Command::new("python3").args(["-c", "import fcntl, os, pty, select, struct, termios"]).status().is_ok_and(|s| s.success()) {
         return;
     }
     let s = Setup::new(vec![answer("Done.")]);
     let script = r#"
-import os, pty, select, subprocess, sys, time
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
 master, slave = pty.openpty()
+# Fresh Linux PTYs start at 0x0 cols, which truncates the status footer before `$0.0000`
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
 proc = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
 os.close(slave)
 buf = b""
@@ -946,9 +948,9 @@ while time.time() < deadline:
         if not chunk:
             break
         buf += chunk
-        if b"$0.0000" in buf:
+        if b"\x1b[?2004h" in buf and b"$0.0000" in buf:
             break
-assert b"$0.0000" in buf, f"prompt did not render: {buf!r}"
+assert b"\x1b[?2004h" in buf and b"$0.0000" in buf, f"prompt did not render: {buf!r}"
 # Close PTY master FD directly without SIGHUP; process must detect EOF/HUP and exit fast
 os.close(master)
 t0 = time.time()
