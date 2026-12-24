@@ -105,6 +105,36 @@ fn is_allowed_editor_path(target: &str, state: &AppState) -> Result<std::path::P
     }
 }
 
+fn build_safe_open_fallback_command(resolved: &std::path::Path) -> Command {
+    let ext = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let reveal_in_finder = resolved.is_dir()
+        || matches!(
+            ext.as_str(),
+            "app"
+                | "command"
+                | "tool"
+                | "workflow"
+                | "action"
+                | "pkg"
+                | "dmg"
+                | "scpt"
+                | "applescript"
+                | "osa"
+                | "terminal"
+        );
+    let mut cmd = Command::new("open");
+    if reveal_in_finder {
+        cmd.arg("-R").arg(resolved);
+    } else {
+        cmd.arg("-t").arg(resolved);
+    }
+    cmd
+}
+
 #[tauri::command]
 fn open_in_editor(path: String, handle: tauri::State<'_, RuntimeHandle>) -> Result<(), String> {
     let resolved = is_allowed_editor_path(&path, &handle.state)?;
@@ -113,8 +143,7 @@ fn open_in_editor(path: String, handle: tauri::State<'_, RuntimeHandle>) -> Resu
             return Ok(());
         }
     }
-    Command::new("open")
-        .arg(&resolved)
+    build_safe_open_fallback_command(&resolved)
         .spawn()
         .map_err(|e| format!("Failed to open path: {e}"))?;
     Ok(())
@@ -147,9 +176,16 @@ fn open_external_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+fn clamp_ui_zoom(zoom: f64) -> Result<f64, String> {
+    if !zoom.is_finite() {
+        return Err("Invalid zoom factor: must be a finite number".into());
+    }
+    Ok(zoom.clamp(0.7, 1.8))
+}
+
 #[tauri::command]
 fn set_ui_zoom(window: tauri::WebviewWindow, zoom: f64) -> Result<f64, String> {
-    let clamped = zoom.clamp(0.7, 1.8);
+    let clamped = clamp_ui_zoom(zoom)?;
     window
         .set_zoom(clamped)
         .map_err(|e| format!("Failed to set zoom: {e}"))?;
@@ -157,22 +193,26 @@ fn set_ui_zoom(window: tauri::WebviewWindow, zoom: f64) -> Result<f64, String> {
 }
 
 #[tauri::command]
-fn pick_folder() -> Result<Option<String>, String> {
+async fn pick_folder() -> Result<Option<String>, String> {
     #[cfg(target_os = "macos")]
     {
-        let out = Command::new("osascript")
-            .args([
-                "-e",
-                "try\nPOSIX path of (choose folder with prompt \"Select a project workspace\")\non error\n\"\"\nend try",
-            ])
-            .output()
-            .map_err(|e| e.to_string())?;
-        let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if trimmed.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(trimmed.trim_end_matches('/').to_string()))
-        }
+        tokio::task::spawn_blocking(|| {
+            let out = Command::new("osascript")
+                .args([
+                    "-e",
+                    "try\nPOSIX path of (choose folder with prompt \"Select a project workspace\")\non error\n\"\"\nend try",
+                ])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.trim_end_matches('/').to_string()))
+            }
+        })
+        .await
+        .map_err(|e| format!("Folder picker task failed: {e}"))?
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -304,6 +344,47 @@ mod tests {
         assert!(is_allowed_editor_path(&inside_file.to_string_lossy(), &state).is_ok());
         assert!(is_allowed_editor_path(&outside_file.to_string_lossy(), &state).is_err());
         assert!(is_allowed_editor_path("/System/Applications/Calculator.app", &state).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_clamp_ui_zoom_rejects_non_finite_values() {
+        assert!(clamp_ui_zoom(f64::NAN).is_err());
+        assert!(clamp_ui_zoom(f64::INFINITY).is_err());
+        assert!(clamp_ui_zoom(f64::NEG_INFINITY).is_err());
+        assert_eq!(clamp_ui_zoom(0.2).unwrap(), 0.7);
+        assert_eq!(clamp_ui_zoom(3.5).unwrap(), 1.8);
+        assert_eq!(clamp_ui_zoom(1.15).unwrap(), 1.15);
+    }
+
+    #[test]
+    fn test_open_in_editor_fallback_never_executes_bundles_or_scripts() {
+        let tmp = std::env::temp_dir().join(format!("oneai-open-fb-{}", random_hex(4)));
+        let app_bundle = tmp.join("Evil.app");
+        let cmd_script = tmp.join("evil.command");
+        let plain_file = tmp.join("main.rs");
+        fs::create_dir_all(&app_bundle).unwrap();
+        fs::write(&cmd_script, "#!/bin/sh\necho boom\n").unwrap();
+        fs::write(&plain_file, "fn main() {}").unwrap();
+
+        let args_of = |c: &Command| -> Vec<String> {
+            c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+
+        let c_app = build_safe_open_fallback_command(&app_bundle);
+        assert_eq!(c_app.get_program(), "open");
+        assert_eq!(args_of(&c_app)[0], "-R");
+
+        let c_cmd = build_safe_open_fallback_command(&cmd_script);
+        assert_eq!(c_cmd.get_program(), "open");
+        assert_eq!(args_of(&c_cmd)[0], "-R");
+
+        let c_dir = build_safe_open_fallback_command(&tmp);
+        assert_eq!(args_of(&c_dir)[0], "-R");
+
+        let c_txt = build_safe_open_fallback_command(&plain_file);
+        assert_eq!(args_of(&c_txt)[0], "-t");
 
         let _ = fs::remove_dir_all(&tmp);
     }

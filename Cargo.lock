@@ -2458,12 +2458,15 @@ dependencies = [
 name = "ofch"
 version = "0.6.12"
 dependencies = [
+ "base64 0.22.1",
  "crossterm",
  "hex",
  "hmac",
+ "libc",
  "ofch-core",
  "rand 0.8.8",
  "reqwest 0.12.28",
+ "ring",
  "serde_json",
  "sha2 0.10.9",
  "signal-hook",

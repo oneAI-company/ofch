@@ -134,18 +134,23 @@ impl LocalSecretVault {
             if let Some(dir) = data_dir {
                 let path = dir.join(".secrets.json");
                 let mut initial = HashMap::new();
-                if let Ok(raw) = fs::read_to_string(&path) {
-                    if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) {
-                        for (k, v) in map {
-                            if let Some(s) = v.as_str() {
-                                if !s.trim().is_empty() {
-                                    initial.insert(k, s.trim().to_string());
+                let is_symlink = fs::symlink_metadata(&path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if !is_symlink {
+                    if let Ok(raw) = fs::read_to_string(&path) {
+                        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) {
+                            for (k, v) in map {
+                                if let Some(s) = v.as_str() {
+                                    if !s.trim().is_empty() {
+                                        initial.insert(k, s.trim().to_string());
+                                    }
                                 }
                             }
                         }
                     }
+                    enforce_private_file_perms(&path);
                 }
-                enforce_private_file_perms(&path);
                 return Self::PrivateFile {
                     path,
                     cache: Mutex::new(initial),
@@ -156,22 +161,22 @@ impl LocalSecretVault {
         Self::Memory(Mutex::new(HashMap::new()))
     }
 
-    fn persist_private_file(path: &Path, map: &HashMap<String, String>) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-            enforce_private_dir_perms(parent);
+    pub fn is_keychain_protected(&self) -> bool {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Keychain(_) => true,
+            _ => false,
         }
+    }
+
+    fn persist_private_file(path: &Path, map: &HashMap<String, String>) -> std::io::Result<()> {
         let obj: serde_json::Map<String, serde_json::Value> = map
             .iter()
             .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
             .collect();
-        let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj)).unwrap_or_else(|_| b"{}".to_vec());
-        let tmp = path.with_file_name(".secrets.json.tmp");
-        if fs::write(&tmp, &bytes).is_ok() {
-            enforce_private_file_perms(&tmp);
-            let _ = fs::rename(&tmp, path);
-            enforce_private_file_perms(path);
-        }
+        let bytes = serde_json::to_vec_pretty(&serde_json::Value::Object(obj))
+            .unwrap_or_else(|_| b"{}".to_vec());
+        ofch_core::validate::write_private_file_atomic(path, &bytes)
     }
 
     pub fn get(&self, account: &str) -> Option<String> {
@@ -220,7 +225,7 @@ impl LocalSecretVault {
             Self::PrivateFile { path, cache } => {
                 let mut g = cache.lock().unwrap();
                 g.insert(account.to_string(), trimmed.to_string());
-                Self::persist_private_file(path, &g);
+                let _ = Self::persist_private_file(path, &g);
             }
             Self::Memory(m) => {
                 m.lock().unwrap().insert(account.to_string(), trimmed.to_string());
@@ -238,7 +243,7 @@ impl LocalSecretVault {
             Self::PrivateFile { path, cache } => {
                 let mut g = cache.lock().unwrap();
                 g.remove(account);
-                Self::persist_private_file(path, &g);
+                let _ = Self::persist_private_file(path, &g);
             }
             Self::Memory(m) => {
                 m.lock().unwrap().remove(account);
@@ -256,6 +261,58 @@ mod tests {
         if option_env!("ONEAI_CLIENT_INTEGRITY_KEY").is_none() {
             assert!(build_client_integrity_key().is_none());
         }
+    }
+
+    #[test]
+    fn test_persist_private_file_atomic_ignores_tmp_symlink_and_rejects_target_symlink() {
+        let tmp = std::env::temp_dir().join(format!("oneai-vault-atomic-{}", crate::store::random_hex(4)));
+        fs::create_dir_all(&tmp).unwrap();
+        let secrets = tmp.join(".secrets.json");
+        let stolen = tmp.join("stolen_vault.json");
+
+        #[cfg(unix)]
+        {
+            // Plant the legacy predictable temp symlink `.secrets.json.tmp -> stolen_vault.json`
+            std::os::unix::fs::symlink(&stolen, tmp.join(".secrets.json.tmp")).unwrap();
+        }
+
+        let mut map = HashMap::new();
+        map.insert("cloud_token".into(), "CANARY_VAULT_TOKEN_999".into());
+        LocalSecretVault::persist_private_file(&secrets, &map).expect("atomic persist must succeed");
+        assert!(!stolen.exists(), "must never write through pre-planted .secrets.json.tmp symlink");
+        assert!(
+            fs::read_to_string(&secrets).unwrap().contains("CANARY_VAULT_TOKEN_999"),
+            "vault file should hold written secret"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&secrets).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "vault file must be mode 0600");
+        }
+
+        // Now verify writing when `.secrets.json` itself is a symlink is rejected
+        #[cfg(unix)]
+        {
+            let link_vault = tmp.join(".secrets-link.json");
+            std::os::unix::fs::symlink(&stolen, &link_vault).unwrap();
+            assert!(
+                LocalSecretVault::persist_private_file(&link_vault, &map).is_err(),
+                "must refuse to write vault through symlink target"
+            );
+            assert!(!stolen.exists(), "symlink target must remain untouched");
+        }
+
+        // Verify `is_keychain_protected` accurately reports false for PrivateFile & Memory fallbacks
+        let pf = LocalSecretVault::PrivateFile {
+            path: secrets,
+            cache: Mutex::new(HashMap::new()),
+        };
+        assert!(!pf.is_keychain_protected());
+        let mem = LocalSecretVault::Memory(Mutex::new(HashMap::new()));
+        assert!(!mem.is_keychain_protected());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

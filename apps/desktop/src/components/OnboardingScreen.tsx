@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, ExternalLink, KeyRound, Laptop, RefreshCw, ShieldCheck } from "lucide-react";
+import { Check, Copy, ExternalLink, KeyRound, Laptop, RefreshCw, ShieldCheck } from "lucide-react";
 import { api, openExternalUrl } from "../lib/api";
 import { OFFICIAL_CLOUD_URL, type OnboardingState } from "../lib/onboarding";
 import type { CloudStatus, DeskSettings } from "../lib/types";
@@ -63,6 +63,7 @@ export function OnboardingScreen({
   const [deviceCode, setDeviceCode] = useState("");
   const [userCode, setUserCode] = useState("");
   const [verifyUrl, setVerifyUrl] = useState("");
+  const [codeCopied, setCodeCopied] = useState(false);
   const [authError, setAuthError] = useState("");
 
   // Step 2: Provider setup state
@@ -82,9 +83,10 @@ export function OnboardingScreen({
   async function startBrowserSignIn() {
     if (startingAuth) return;
     setAuthError("");
+    setCodeCopied(false);
     setStartingAuth(true);
     try {
-      const res = await api.cloudDeviceStart(OFFICIAL_CLOUD_URL);
+      const res = await api.cloudDeviceStart();
       onSignInStarted?.();
       setDeviceCode(res.device_code);
       setUserCode(res.user_code);
@@ -107,7 +109,7 @@ export function OnboardingScreen({
     let cancelled = false;
     const id = window.setInterval(async () => {
       try {
-        const res = await api.cloudDevicePoll(deviceCode, OFFICIAL_CLOUD_URL);
+        const res = await api.cloudDevicePoll(deviceCode);
         if (cancelled) return;
         if (res.status === "approved") {
           window.clearInterval(id);
@@ -254,11 +256,14 @@ export function OnboardingScreen({
     }
   }
 
-  const adminUrl = cloudStatus?.admin_url || `${OFFICIAL_CLOUD_URL}/admin`;
+  const configuredCloudBase =
+    (settings.cloud_url || cloudStatus?.cloud_url || "").trim().replace(/\/$/, "") || OFFICIAL_CLOUD_URL;
+  const adminUrl = cloudStatus?.admin_url || `${configuredCloudBase}/admin`;
   const orgName = cloudStatus?.org?.name || "your workspace";
   const orgError = (cloudStatus?.org_error || "").trim();
   const userRole = cloudStatus?.user?.role || "member";
   const isOrgAdmin = userRole === "owner" || userRole === "admin";
+  const isProviderStep = onboarding.step === "provider";
 
   return (
     <div
@@ -278,9 +283,9 @@ export function OnboardingScreen({
     >
       <div className="onboarding-dragbar" data-tauri-drag-region />
       <div className="onboarding-split">
-        <div className="onboarding-scroll">
-          <div className="onboarding-col">
-          {/* Brand + 2-step indicator */}
+        <div className={`onboarding-scroll ${isProviderStep ? "is-provider" : ""}`}>
+          <div className={`onboarding-col ${isProviderStep ? "is-provider" : ""}`}>
+          {/* Brand + 3-step indicator */}
           <div className="onboarding-top">
             <div className="onboarding-brand">
               <span className="brand-mark">1</span>
@@ -304,7 +309,7 @@ export function OnboardingScreen({
           {onboarding.step === "signin" ? (
             <>
               <div className="onboarding-header">
-                <div className="onboarding-kicker">STEP 01 OF 02 · FROM $49.99/SEAT/MO · BRING YOUR OWN KEY (BYOK)</div>
+                <div className="onboarding-kicker">STEP 01 OF 03 · FROM $49.99/SEAT/MO · BRING YOUR OWN KEY (BYOK)</div>
                 <h1 className="onboarding-title">Sign in to One AI Company.</h1>
                 <p className="onboarding-sub">
                   Sign in with <strong>GitHub</strong>, <strong>Google</strong>, or{" "}
@@ -323,7 +328,7 @@ export function OnboardingScreen({
                 </div>
                 <div className="onboarding-stat">
                   <span className="onboarding-stat-num">-56%</span>
-                  <span className="onboarding-stat-label">Lower cost on Claude Opus 5.5</span>
+                  <span className="onboarding-stat-label">Lower cost on Claude Opus&nbsp;5.5</span>
                   <span className="onboarding-stat-sub">2.28x cheaper vs Claude Code</span>
                 </div>
                 <div className="onboarding-stat">
@@ -363,7 +368,24 @@ export function OnboardingScreen({
                   {authError && <div className="onboarding-error">{authError}</div>}
                   <div className="onboarding-action-row">
                     <span className="onboarding-wait-status">Waiting for browser approval…</span>
-                    <div style={{ display: "flex", gap: 8 }}>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="ghost-btn"
+                        onClick={() => {
+                          if (!userCode) return;
+                          void navigator.clipboard
+                            ?.writeText(userCode)
+                            .then(() => {
+                              setCodeCopied(true);
+                              window.setTimeout(() => setCodeCopied(false), 1800);
+                            })
+                            .catch(() => {});
+                        }}
+                      >
+                        {codeCopied ? <Check size={13} /> : <Copy size={13} />}
+                        <span>{codeCopied ? "Copied" : "Copy code"}</span>
+                      </button>
                       <button type="button" className="ghost-btn" onClick={() => setAuthPhase("idle")}>
                         Cancel
                       </button>
@@ -456,7 +478,7 @@ export function OnboardingScreen({
                 </div>
                 <div className="onboarding-stat">
                   <span className="onboarding-stat-num">-56%</span>
-                  <span className="onboarding-stat-label">Lower cost on Claude Opus 5.5</span>
+                  <span className="onboarding-stat-label">Lower cost on Claude Opus&nbsp;5.5</span>
                   <span className="onboarding-stat-sub">Breaks even at $89–$125/mo spend</span>
                 </div>
                 <div className="onboarding-stat">
@@ -632,7 +654,7 @@ export function OnboardingScreen({
                               className="onboarding-link-btn"
                               onClick={() => openExternalUrl(adminUrl)}
                             >
-                              Manage in Admin Console ↗
+                              {isOrgAdmin ? "Manage in Admin Console ↗" : "Open Portal ↗"}
                             </button>
                             <button
                               type="button"
@@ -650,7 +672,7 @@ export function OnboardingScreen({
                               className="onboarding-link-btn"
                               onClick={() => openExternalUrl(adminUrl)}
                             >
-                              Open Admin Console ↗
+                              {isOrgAdmin ? "Open Admin Console ↗" : "Open Portal ↗"}
                             </button>
                             <button
                               type="button"
@@ -895,7 +917,7 @@ export function OnboardingScreen({
                           onClick={() => openExternalUrl(adminUrl)}
                         >
                           <ExternalLink size={14} />
-                          <span>Open Admin Console</span>
+                          <span>{isOrgAdmin ? "Open Admin Console" : "Open Portal"}</span>
                         </button>
                       </>
                     )

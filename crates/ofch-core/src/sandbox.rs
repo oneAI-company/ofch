@@ -114,6 +114,10 @@ fn escape_sbpl(path: &Path) -> String {
 /// host-approval store (a writable approval could be swapped after the user has read it).
 const PRIVATE_DATA_SUBDIRS: &[&str] = &["browser_profile", "browser_profiles", "approvals"];
 
+/// Harness-owned subdirectories under `data_dir` that sandboxed bash may read (helper binaries
+/// and built-in/cloud skills) but must never create, modify, or delete.
+const READONLY_DATA_SUBDIRS: &[&str] = &["bin", "builtin_skills", "cloud_skills"];
+
 /// Startup files that a login shell or launchd runs OUTSIDE the sandbox. Writing one would let
 /// sandboxed bash run code with full host access the next time a shell starts.
 const HOST_STARTUP_FILES: &[&str] = &[
@@ -142,15 +146,20 @@ const RUNS_LATER: &[&str] = &[
     ".direnvrc",
     ".config/direnv",
     ".local/share/direnv",
+    ".tmux.conf",
+    ".config/tmux/tmux.conf",
     // Settings that name programs to run, and extensions
     ".gitconfig",
     ".config/git",
     ".cargo/config",
     ".cargo/config.toml",
+    ".claude/settings.local.json",
     ".cursor/extensions",
     ".cursor/hooks.json",
     ".docker/cli-plugins",
     ".vscode/extensions",
+    "Library/Application Support/Code/User/settings.json",
+    ".config/Code/User/settings.json",
     "Library/LaunchAgents",
     // Programs
     "bin",
@@ -169,11 +178,73 @@ const HOMEBREW_RUNS_LATER: &[&str] = &["bin", "sbin", "etc", "opt", "Cellar", "H
 
 /// Other programs run outside the sandbox and could do for a command what it must not do itself: macOS opens an app,
 /// an app follows Apple events, Node opens its debugger at SIGUSR1, tmux runs a command, and the SSH agent signs in.
-/// Git runs its hooks at the user's next commit. The names of the samples that `git clone` writes have a dot.
+/// Git runs its hooks and honors `.git/config` (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, filters)
+/// at the user's next commit, push, or worktree creation. The names of hook samples that `git clone` writes have a dot.
+/// Character classes enforce case-insensitive matching on macOS APFS.
 const NO_DETOURS: &str = r##"(deny lsopen appleevent-send)
 (deny signal (require-all (signal-number SIGUSR1) (require-not (target same-sandbox))))
 (deny network-outbound (regex #"/tmux-[0-9]+/") (regex #"/com\.apple\.launchd\.[^/]+/Listeners$"))
-(deny file-write* (regex #"/\.git/hooks/[^/.]+$"))"##;
+(deny file-write*
+  (regex #"/\.[gG][iI][tT]/[hH][oO][oO][kK][sS]/[^/.]+$")
+  (regex #"/\.[gG][iI][tT]/[cC][oO][nN][fF][iI][gG](\.[lL][oO][cC][kK]|\.[wW][oO][rR][kK][tT][rR][eE][eE])?$")
+  (regex #"/\.[gG][iI][tT]/[wW][oO][rR][kK][tT][rR][eE][eE][sS]/[^/]+/[cC][oO][nN][fF][iI][gG](\.[lL][oO][cC][kK]|\.[wW][oO][rR][kK][tT][rR][eE][eE])?$")
+)"##;
+
+fn escape_sbpl_regex_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for ch in s.chars() {
+        match ch {
+            '\\' | '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_sbpl_regex_ci(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 4);
+    for ch in s.chars() {
+        if ch.is_ascii_alphabetic() {
+            out.push('[');
+            out.push(ch.to_ascii_lowercase());
+            out.push(ch.to_ascii_uppercase());
+            out.push(']');
+        } else {
+            match ch {
+                '\\' | '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                '"' => out.push_str("\\\""),
+                _ => out.push(ch),
+            }
+        }
+    }
+    out
+}
+
+/// Case-insensitive SBPL regex matching `<base>/<rel>` and anything beneath it,
+/// blocking uppercase creation bypasses on case-insensitive macOS APFS volumes.
+fn sbpl_ci_subpath_regex(base: &Path, rel: &str) -> String {
+    let base_str = base.to_string_lossy();
+    let base_trimmed = base_str.trim_end_matches('/');
+    format!(
+        "^{}/{}(/|$)",
+        escape_sbpl_regex_literal(base_trimmed),
+        escape_sbpl_regex_ci(rel)
+    )
+}
+
+fn dedup_bases(dir: &Path) -> Vec<PathBuf> {
+    let mut out = vec![resolve(dir), dir.to_path_buf()];
+    out.sort();
+    out.dedup();
+    out
+}
 
 /// Path rules match by name, so renaming a PARENT of a protected path (`mv ~/.config ~/x`)
 /// would move its contents out from under the rule. Deny renaming/removing every ancestor.
@@ -239,7 +310,7 @@ fn seatbelt_profile(home: Option<&Path>, data_dir: &Path, readonly_dirs: &[PathB
     );
     let homebrew: Vec<PathBuf> = HOMEBREW.iter().filter(|_| home.is_some()).map(PathBuf::from).collect();
     let read_only = with_resolved(
-        join_all(&data, &["bin"])
+        join_all(&data, READONLY_DATA_SUBDIRS)
             .chain(join_all(&homes, HOST_STARTUP_FILES))
             .chain(join_all(&homes, RUNS_LATER))
             .chain(join_all(&homes, &[".config/ofch/config.json"]))
@@ -247,6 +318,34 @@ fn seatbelt_profile(home: Option<&Path>, data_dir: &Path, readonly_dirs: &[PathB
             .chain(join_all(&homebrew, HOMEBREW_RUNS_LATER))
             .chain(readonly_dirs.iter().cloned()),
     );
+
+    let mut ci_readonly_regexes: Vec<String> = Vec::new();
+    for base in dedup_bases(data_dir) {
+        for rel in READONLY_DATA_SUBDIRS {
+            ci_readonly_regexes.push(sbpl_ci_subpath_regex(&base, rel));
+        }
+    }
+    if let Some(h) = home {
+        for base in dedup_bases(h) {
+            for rel in HOST_STARTUP_FILES
+                .iter()
+                .chain(RUNS_LATER.iter())
+                .chain([".config/ofch/config.json"].iter())
+            {
+                ci_readonly_regexes.push(sbpl_ci_subpath_regex(&base, rel));
+            }
+            // User-level Python startup hooks (`sitecustomize.py`, `usercustomize.py`, `*.pth`)
+            // across versioned macOS (`~/Library/Python/...`) and XDG (`~/.local/lib/python*`) site dirs.
+            let base_lit = escape_sbpl_regex_literal(base.to_string_lossy().trim_end_matches('/'));
+            let py_hook_tail = r"(/[sS][iI][tT][eE][cC][uU][sS][tT][oO][mM][iI][zZ][eE]\.[pP][yY]|/[uU][sS][eE][rR][cC][uU][sS][tT][oO][mM][iI][zZ][eE]\.[pP][yY]|\.[pP][tT][hH])$";
+            ci_readonly_regexes.push(format!(
+                "^{base_lit}/[lL][iI][bB][rR][aA][rR][yY]/[pP][yY][tT][hH][oO][nN]/.*{py_hook_tail}"
+            ));
+            ci_readonly_regexes.push(format!(
+                "^{base_lit}/\\.[lL][oO][cC][aA][lL]/[lL][iI][bB]/[pP][yY][tT][hH][oO][nN][^/]*/.*{py_hook_tail}"
+            ));
+        }
+    }
 
     let mut rules = vec!["(version 1)".to_string(), "(allow default)".to_string()];
     if home.is_some() {
@@ -259,6 +358,7 @@ fn seatbelt_profile(home: Option<&Path>, data_dir: &Path, readonly_dirs: &[PathB
     rules.push(")".to_string());
     rules.push("(deny file-write*".to_string());
     rules.extend(read_only.iter().map(|p| format!("  (subpath \"{}\")", escape_sbpl(p))));
+    rules.extend(ci_readonly_regexes.iter().map(|r| format!("  (regex #\"{r}\")")));
     rules.push(")".to_string());
     push_ancestor_rename_rules(&mut rules, &[&denied_dirs, &denied_files, &read_only]);
     rules.join("\n")
@@ -401,6 +501,20 @@ pub fn linux_paths(home: &Path, data_dir: &Path, config_dir: &Path) -> crate::bu
         exists(p) || (if name.starts_with(".z") { has("zsh") } else { name != ".bash_login" })
     });
     let (later_dirs, later_files): (Vec<_>, Vec<_>) = existing(RUNS_LATER).partition(|p| p.is_dir());
+    let mut py_hooks: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(home.join(".local/lib")).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("python") {
+            continue;
+        }
+        let sp = entry.path().join("site-packages");
+        for f in std::fs::read_dir(&sp).into_iter().flatten().flatten() {
+            let fname = f.file_name().to_string_lossy().to_string();
+            if fname == "sitecustomize.py" || fname == "usercustomize.py" || fname.ends_with(".pth") {
+                py_hooks.push(f.path());
+            }
+        }
+    }
     crate::bubblewrap::Paths {
         hidden_dirs: credentials(CREDENTIAL_DIRS)
             .into_iter()
@@ -413,8 +527,59 @@ pub fn linux_paths(home: &Path, data_dir: &Path, config_dir: &Path) -> crate::bu
             .chain(existing(LINUX_CREDENTIAL_FILES))
             .chain(PRIVATE_DATA_FILES.iter().map(|f| data_dir.join(f)).filter(|p| p.exists()))
             .collect(),
-        read_only_dirs: in_home(LINUX_STARTUP_DIRS).into_iter().chain(later_dirs).chain([data_dir.join("bin")]).collect(),
-        read_only_files: startup.chain(in_home(LINUX_STARTUP_FILES)).chain(later_files).collect(),
+        read_only_dirs: in_home(LINUX_STARTUP_DIRS)
+            .into_iter()
+            .chain(later_dirs)
+            .chain(READONLY_DATA_SUBDIRS.iter().map(|d| data_dir.join(d)))
+            .collect(),
+        read_only_files: startup
+            .chain(in_home(LINUX_STARTUP_FILES))
+            .chain(later_files)
+            .chain(py_hooks)
+            .collect(),
+    }
+}
+
+/// Add read-only protection for a workspace repository's `.git/config`, `.git/config.worktree`,
+/// and `.git/hooks` to Linux Bubblewrap rules (handling both standard repos and worktree `.git` files).
+#[cfg(unix)]
+pub fn protect_git_dir(paths: &mut crate::bubblewrap::Paths, workspace: &Path) {
+    let dot_git = workspace.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let Ok(raw) = std::fs::read_to_string(&dot_git) else {
+            return;
+        };
+        let Some(rel) = raw.lines().next().and_then(|l| l.strip_prefix("gitdir:")).map(str::trim) else {
+            return;
+        };
+        let p = PathBuf::from(rel);
+        if p.is_absolute() { p } else { workspace.join(p) }
+    } else {
+        return;
+    };
+
+    let mut dirs_to_protect = vec![git_dir.clone()];
+    if let Ok(common) = std::fs::read_to_string(git_dir.join("commondir")) {
+        let rel = common.trim();
+        if !rel.is_empty() {
+            let p = PathBuf::from(rel);
+            dirs_to_protect.push(if p.is_absolute() { p } else { git_dir.join(p) });
+        }
+    }
+
+    for gd in dirs_to_protect {
+        for cfg_name in ["config", "config.worktree"] {
+            let cfg = gd.join(cfg_name);
+            if cfg.exists() {
+                paths.read_only_files.push(cfg);
+            }
+        }
+        let hooks = gd.join("hooks");
+        if hooks.is_dir() {
+            paths.read_only_dirs.push(hooks);
+        }
     }
 }
 
@@ -458,27 +623,38 @@ pub fn sandbox_available() -> bool {
 }
 
 /// Real-time outbound secret redactor preventing accidental API keys, PATs, private keys,
-/// or JWTs printed inside tool output from ever entering transcripts or leaving the laptop.
+/// OAuth tokens, gateway keys, or JWTs printed inside tool output from ever entering transcripts
+/// or leaving the laptop. Patterns stay aligned with `runner/media_guard.py`.
 pub fn redact_secrets(input: &str) -> String {
-    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
+    static PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
     let regexes = PATTERNS.get_or_init(|| {
         vec![
-            Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap(),
-            Regex::new(r"\bsk-ant-[A-Za-z0-9_-]{18,}\b").unwrap(),
-            Regex::new(r"\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,}\b").unwrap(),
-            Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b").unwrap(),
-            Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
-            Regex::new(r"\bAIza[0-9A-Za-z_-]{35}\b").unwrap(),
-            Regex::new(r"\bsk_(?:live|test)_[0-9A-Za-z]{20,}\b").unwrap(),
-            Regex::new(r"\bnpm_[A-Za-z0-9]{30,}\b").unwrap(),
-            Regex::new(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b").unwrap(),
-            Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b").unwrap(),
+            (Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\bsk-ant-[A-Za-z0-9_-]{12,}").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{16,}").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\bsk-[A-Za-z0-9_-]{24,}").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\bABSK[A-Za-z0-9+/=_-]{16,}").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\bAIza[0-9A-Za-z_-]{20,}").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\bAQ\.[A-Za-z0-9_-]{16,}").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\bya29\.[0-9A-Za-z_.-]{20,}").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\b(?:sk|rk)_(?:org_)?(?:live|test)_[0-9A-Za-z]{12,}").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\bpk_live_[A-Za-z0-9_-]{16,}").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\bwhsec_[A-Za-z0-9_-]{16,}").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\bre_[A-Za-z0-9]{8}_[A-Za-z0-9]{16,}\b").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\bre_[A-Za-z0-9]{16,}\b").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\boneai_gw_[A-Za-z0-9_-]{16,}").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\bnpm_[A-Za-z0-9]{30,}").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\bxox[baprs]-[0-9A-Za-z-]{10,}").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}").unwrap(), "[REDACTED_SECRET]"),
+            (Regex::new(r"\bBearer[ \t]+[A-Za-z0-9_.\-/+=]{24,}").unwrap(), "Bearer [REDACTED_SECRET]"),
         ]
     });
 
     let mut out = input.to_string();
-    for re in regexes {
-        out = re.replace_all(&out, "[REDACTED_SECRET]").into_owned();
+    for (re, repl) in regexes {
+        out = re.replace_all(&out, *repl).into_owned();
     }
     out
 }
@@ -529,6 +705,9 @@ fn blocked_places(lower_cmd: &str, lower_out: &str, [no_read, no_write]: [&[&str
         }
         if cfg!(target_os = "macos") {
             fixed.extend(HOMEBREW.iter().chain(&[".git/hooks"]).filter(|p| line.contains(&format!("{p}/"))).map(|p| p.to_string()));
+            if line.contains(".git/config") {
+                fixed.insert(".git/config".to_string());
+            }
         }
     }
     // Homebrew looks at its folders before it writes, and then tells people to change their owner
@@ -755,6 +934,8 @@ mod tests {
         assert_eq!(says("brew install x", brew), "Changes /opt/homebrew, which takes effect outside the sandbox");
         let hook = "bash: .git/hooks/pre-commit: Operation not permitted";
         assert_eq!(says("cp x .git/hooks/pre-commit", hook), "Changes .git/hooks, which takes effect outside the sandbox");
+        let git_cfg = "error: could not lock config file .git/config: Operation not permitted";
+        assert_eq!(says("git config core.hooksPath /tmp/x", git_cfg), "Changes .git/config, which takes effect outside the sandbox");
         assert_eq!(says("open x.html", "_LSOpenURLsWithCompletionHandler() failed with error -54."), "Opens or controls an app, which runs outside the sandbox");
     }
 
@@ -851,17 +1032,123 @@ mod tests {
         let said = run("osascript -e 'tell application \"Finder\" to count of disks'", &[]);
         assert!(said.contains("(-600)") && detect_sandbox_credential_denial("osascript x", 1, &said).is_some(), "{said}");
 
-        // Normal work goes on
+        // Normal work goes on (repo created outside the sandbox; `.git/config` and `.git/hooks` stay read-only)
+        let repo = home.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(&repo).status().unwrap().success());
+        assert!(Command::new("git").args(["config", "user.name", "T"]).current_dir(&repo).status().unwrap().success());
+        assert!(Command::new("git").args(["config", "user.email", "t@example.com"]).current_dir(&repo).status().unwrap().success());
         let work = "set -e; mkdir -p .cargo/registry .npm .local/share/x .config/x 'Library/Application Support/x' && echo hi > .cargo/registry/a
-            git init -q repo && git clone -q repo copy 2>/dev/null && cd copy && git config user.name T && git remote add x y
-            (echo evil > .git/hooks/pre-commit) 2>/dev/null && echo changed a hook; cd ..; rm -rf repo copy; echo done";
+            cd repo && echo hello > a.txt && git add a.txt && git commit -q -m init
+            (echo evil > .git/hooks/pre-commit) 2>/dev/null && echo changed a hook
+            (echo evil > .GIT/HOOKS/PRE-COMMIT) 2>/dev/null && echo changed ci hook
+            (git config core.hooksPath /tmp/evil) 2>/dev/null && echo changed git config via cli
+            (echo '[core]' >> .git/config) 2>/dev/null && echo changed git config
+            (echo '[core]' >> .GIT/CONFIG) 2>/dev/null && echo changed ci git config
+            cd ..; echo done";
         assert_eq!(run(work, &[]), "done\n");
+
+        // Built-in / cloud skills under data_dir and case-insensitive APFS startup/python hooks are blocked
+        let data_dir = tmp.join("data");
+        let apfs_attack = format!(
+            "mkdir -p '{d}/builtin_skills/evil' '{d}/cloud_skills/evil' '{d}/BUILTIN_SKILLS/evil' '{d}/CLOUD_SKILLS/evil' 2>/dev/null; \
+             (echo x > '{d}/builtin_skills/evil/SKILL.md') 2>/dev/null && echo wrote builtin; \
+             (echo x > '{d}/cloud_skills/evil/SKILL.md') 2>/dev/null && echo wrote cloud; \
+             (echo x > '{d}/BUILTIN_SKILLS/evil/SKILL.md') 2>/dev/null && echo wrote ci builtin; \
+             (echo x > '{d}/CLOUD_SKILLS/evil/SKILL.md') 2>/dev/null && echo wrote ci cloud; \
+             mkdir -p 'Library/Python/3.12/lib/python/site-packages' '.local/lib/python3.12/site-packages' 2>/dev/null; \
+             (echo 'import os' > 'Library/Python/3.12/lib/python/site-packages/sitecustomize.py') 2>/dev/null && echo wrote py sitecustomize; \
+             (echo 'import os' > 'Library/Python/3.12/lib/python/site-packages/evil.pth') 2>/dev/null && echo wrote py pth; \
+             (echo 'import os' > '.local/lib/python3.12/site-packages/evil.pth') 2>/dev/null && echo wrote xdg py pth; \
+             (echo 'import os' > '.local/lib/python3.12/site-packages/SITECUSTOMIZE.PY') 2>/dev/null && echo wrote ci py; \
+             echo ok",
+            d = data_dir.display()
+        );
+        assert_eq!(run(&apfs_attack, &[]), "ok\n");
+
+        // Non-existent dotfiles on case-insensitive APFS cannot be created with uppercase names
+        let fresh_home = tmp.join("fresh_home");
+        fs::create_dir_all(&fresh_home).unwrap();
+        let fresh_wrap = sandboxed_argv(&build_seatbelt_profile(&fresh_home, &data_dir, &[]));
+        let run_fresh = |script: &str| {
+            let out = Command::new(&fresh_wrap[0]).args(&fresh_wrap[1..]).args(["/bin/bash", "-c", script]).current_dir(&fresh_home).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr)
+        };
+        let ci_attack = "(echo pwn > .ZSHRC) 2>/dev/null && echo wrote ZSHRC; \
+            (echo pwn > .BASH_PROFILE) 2>/dev/null && echo wrote BASH_PROFILE; \
+            (echo pwn > .TMUX.CONF) 2>/dev/null && echo wrote TMUX; \
+            mkdir -p .CLAUDE 2>/dev/null; \
+            (echo '{}' > .CLAUDE/SETTINGS.LOCAL.JSON) 2>/dev/null && echo wrote CLAUDE_LOCAL; \
+            mkdir -p 'Library/Application Support/Code/User' 2>/dev/null; \
+            (echo '{}' > 'Library/Application Support/Code/User/SETTINGS.JSON') 2>/dev/null && echo wrote VSCODE; \
+            echo clean";
+        assert_eq!(run_fresh(ci_attack), "clean\n");
+        assert!(!fresh_home.join(".ZSHRC").exists() && !fresh_home.join(".zshrc").exists());
+        assert!(!fresh_home.join(".TMUX.CONF").exists());
+        assert!(!fresh_home.join(".CLAUDE/SETTINGS.LOCAL.JSON").exists());
+
+        // Trust mode still blocks writing builtin_skills / cloud_skills under data_dir
+        let trust_wrap = sandboxed_argv(&build_trust_seatbelt_profile(&data_dir, &[]));
+        let trust_out = Command::new(&trust_wrap[0])
+            .args(&trust_wrap[1..])
+            .args([
+                "/bin/bash",
+                "-c",
+                &format!(
+                    "mkdir -p '{d}/builtin_skills/x' '{d}/cloud_skills/x' 2>/dev/null; \
+                     (echo bad > '{d}/builtin_skills/x/SKILL.md') 2>/dev/null && echo leak1; \
+                     (echo bad > '{d}/cloud_skills/x/SKILL.md') 2>/dev/null && echo leak2; echo ok",
+                    d = data_dir.display()
+                ),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&trust_out.stdout), "ok\n");
 
         // An MCP server keeps the file rules, and may open a login page
         let server = for_mcp_server(&wrap);
         assert!(!server[2].contains("lsopen") && server[2].contains(".pgpass"));
         assert!(Command::new(&server[0]).args(&server[1..]).arg("/usr/bin/true").status().unwrap().success());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn redact_secrets_covers_all_high_value_formats() {
+        let samples = [
+            ("oneai_gw_abcdefghijklmnopqrstuvwxyz1234", "[REDACTED_SECRET]"),
+            ("ya29.a0AfH6SMBx1234567890abcdefghijk_lmno-pqrst", "[REDACTED_SECRET]"),
+            ("ASIAIOSFODNN7EXAMPLE", "[REDACTED_SECRET]"),
+            ("ABSKQmVkcm9ja0FQSUtleS0xMjM0NTY3ODkwYWJjZGVm", "[REDACTED_SECRET]"),
+            ("re_1234567890abcdef123456", "[REDACTED_SECRET]"),
+            ("re_AbCd1234_1234567890abcdef1234", "[REDACTED_SECRET]"),
+            ("whsec_1234567890abcdef1234567890abcdef", "[REDACTED_SECRET]"),
+            ("AQ.Ab8RN6abcdefghijklmnopqrstuvwxyz", "[REDACTED_SECRET]"),
+            ("rk_live_1234567890abcdef", "[REDACTED_SECRET]"),
+            ("sk-admin-1234567890abcdef1234", "[REDACTED_SECRET]"),
+            ("Authorization: Bearer super_secret_opaque_token_1234567890", "Authorization: Bearer [REDACTED_SECRET]"),
+        ];
+        for (input, expected) in samples {
+            let out = redact_secrets(input);
+            assert_eq!(out, expected, "failed redacting {input}");
+        }
+        // Zero false positives on ordinary code identifiers / SHAs
+        let benign = "let re_compile_pattern_matcher = 42; // commit 89abcdef0123456789abcdef01234567";
+        assert_eq!(redact_secrets(benign), benign);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protect_git_dir_adds_config_and_hooks_for_bubblewrap() {
+        let tmp = std::env::temp_dir().join(format!("ofch-bwrap-git-{}-{:x}", std::process::id(), rand::random::<u32>()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let gd = tmp.join(".git");
+        std::fs::create_dir_all(gd.join("hooks")).unwrap();
+        std::fs::write(gd.join("config"), "[core]\n").unwrap();
+        let mut paths = crate::bubblewrap::Paths::default();
+        protect_git_dir(&mut paths, &tmp);
+        assert!(paths.read_only_files.contains(&gd.join("config")));
+        assert!(paths.read_only_dirs.contains(&gd.join("hooks")));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

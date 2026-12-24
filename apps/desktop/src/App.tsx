@@ -363,7 +363,7 @@ export default function App() {
         })
         .catch(() => {});
     } catch {
-      setDaemonError("Connecting to local harness daemon on 127.0.0.1:4110…");
+      setDaemonError("Connecting to local harness daemon…");
     }
   }, [openThread, refreshCloud]);
 
@@ -1824,11 +1824,24 @@ export default function App() {
   const isFocusSplit = !sidebarOpen && !inspectorOpen && !voiceOpen;
   const savingsConfig = resolveSavingsConfig(cloudStatus, settings);
   const titlebarSavings = activeThread ? formatSavingsCompact(activeThread.cost_usd || 0, savingsConfig) : "";
+  const activeOnboarding =
+    !daemonError && settings && cloudLoaded && !onboardingDismissed
+      ? computeOnboardingState(settings, cloudStatus, {
+          requireProviderConfirmation: confirmProviderChoice,
+        })
+      : null;
+  const showOnboarding = Boolean(activeOnboarding?.needsOnboarding);
+  const fullscreenOverlayOpen = Boolean((settingsOpen && settings) || showOnboarding);
 
   return (
     <div className="app-shell">
       {/* ── Titlebar ──────────────────────────────────────────────────────── */}
-      <header className={`titlebar ${isTauri() ? "" : "is-browser"}`} data-tauri-drag-region>
+      <header
+        className={`titlebar ${isTauri() ? "" : "is-browser"}`}
+        data-tauri-drag-region
+        aria-hidden={fullscreenOverlayOpen || undefined}
+        inert={fullscreenOverlayOpen || undefined}
+      >
         <div className="titlebar-left">
           <button
             type="button"
@@ -1970,7 +1983,11 @@ export default function App() {
       </header>
 
       {/* ── 3-Pane Workspace ──────────────────────────────────────────────── */}
-      <div className="workspace">
+      <div
+        className="workspace"
+        aria-hidden={fullscreenOverlayOpen || undefined}
+        inert={fullscreenOverlayOpen || undefined}
+      >
         {sidebarOpen && (
           <Sidebar
             projects={projects}
@@ -3254,51 +3271,45 @@ export default function App() {
         />
       )}
 
-      {!daemonError && settings && cloudLoaded && !onboardingDismissed && (() => {
-        const ob = computeOnboardingState(settings, cloudStatus, {
-          requireProviderConfirmation: confirmProviderChoice,
-        });
-        if (!ob.needsOnboarding) return null;
-        return (
-          <OnboardingScreen
-            onboarding={ob}
-            settings={settings}
-            cloudStatus={cloudStatus}
-            hasExistingThreads={threads.length > 0}
-            onSignInStarted={() => setConfirmProviderChoice(true)}
-            onAuthComplete={async () => {
-              setConfirmProviderChoice(true);
-              setSettings(await api.getSettings());
-              await refreshCloud();
-              notify("Signed in to One AI Cloud");
-            }}
-            onRefreshCloud={async () => {
-              setSettings(await api.getSettings());
-              await refreshCloud();
-            }}
-            onSaveSettings={async (patch) => {
-              const updated = await api.patchSettings(patch);
-              setSettings(updated);
-              setConfirmProviderChoice(false);
-              await refreshCloud();
-              const liveModels = await api.models().catch(() => null);
-              if (liveModels && liveModels.length > 0) setModels(liveModels);
-              notify("Provider configured: ready to run");
-            }}
-            onSignOut={async () => {
-              setConfirmProviderChoice(false);
-              await api.cloudSignOut();
-              setSettings(await api.getSettings());
-              await refreshCloud();
-              notify("Signed out");
-            }}
-            onSkip={() => {
-              setConfirmProviderChoice(false);
-              setOnboardingDismissed(true);
-            }}
-          />
-        );
-      })()}
+      {showOnboarding && activeOnboarding && settings && (
+        <OnboardingScreen
+          onboarding={activeOnboarding}
+          settings={settings}
+          cloudStatus={cloudStatus}
+          hasExistingThreads={threads.length > 0}
+          onSignInStarted={() => setConfirmProviderChoice(true)}
+          onAuthComplete={async () => {
+            setConfirmProviderChoice(true);
+            setSettings(await api.getSettings());
+            await refreshCloud();
+            notify("Signed in to One AI Cloud");
+          }}
+          onRefreshCloud={async () => {
+            setSettings(await api.getSettings());
+            await refreshCloud();
+          }}
+          onSaveSettings={async (patch) => {
+            const updated = await api.patchSettings(patch);
+            setSettings(updated);
+            setConfirmProviderChoice(false);
+            await refreshCloud();
+            const liveModels = await api.models().catch(() => null);
+            if (liveModels && liveModels.length > 0) setModels(liveModels);
+            notify("Provider configured: ready to run");
+          }}
+          onSignOut={async () => {
+            setConfirmProviderChoice(false);
+            await api.cloudSignOut();
+            setSettings(await api.getSettings());
+            await refreshCloud();
+            notify("Signed out");
+          }}
+          onSkip={() => {
+            setConfirmProviderChoice(false);
+            setOnboardingDismissed(true);
+          }}
+        />
+      )}
 
       {promoteProject !== undefined && (
         <PromoteAutopilotModal

@@ -62,15 +62,8 @@ fn read_cache() -> Value {
 
 fn write_cache_value(val: &Value) {
     let path = cache_path();
-    let Some(dir) = path.parent() else { return };
-    if fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let body = val.to_string() + "\n";
-    if fs::write(&tmp, body).is_ok() {
-        let _ = fs::rename(&tmp, &path);
-    }
+    let _ = ofch_core::validate::write_private_file_atomic(&path, body.as_bytes());
 }
 
 /// Best effort: a read-only home only means we ask again next time.
@@ -108,26 +101,40 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
-fn fetch_latest() -> Option<Value> {
-    let url = env::var("OFCH_UPDATE_FEED_URL").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| FEED_URL.to_string());
-    let feed: Value = reqwest::blocking::Client::builder()
+fn fetch_latest() -> Result<Value, String> {
+    let url = env::var("OFCH_UPDATE_FEED_URL")
+        .ok()
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| FEED_URL.to_string());
+    ofch_core::validate::validate_external_http_url(&url, true)
+        .map_err(|e| format!("invalid update feed URL: {e}"))?;
+    let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .user_agent(format!("ofch-rust/{VERSION}"))
         .build()
-        .ok()?
-        .get(url)
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let resp = client
+        .get(&url)
         .send()
-        .ok()?
-        .error_for_status()
-        .ok()?
+        .map_err(|_| "network unreachable".to_string())?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    let feed: Value = resp
         .json()
-        .ok()?;
-    let cli = feed.get("cli")?;
+        .map_err(|_| "invalid update feed JSON".to_string())?;
+    let Some(cli) = feed.get("cli") else {
+        return Err("invalid update feed format (missing `cli` section)".to_string());
+    };
     let latest: Map<String, Value> = CHANNELS
         .iter()
         .filter_map(|c| Some((c.to_string(), cli.get(*c)?.as_str().filter(|v| parse_version(v).is_some())?.into())))
         .collect();
-    Some(Value::Object(latest))
+    Ok(Value::Object(latest))
 }
 
 /// Refresh the cache in the background when it is older than an hour. Never delays the command.
@@ -147,8 +154,8 @@ pub fn start(args: &[String]) {
         return;
     }
     thread::spawn(move || match fetch_latest() {
-        Some(latest) => write_cache(now + INTERVAL_MS, latest),
-        None => write_cache(now + RETRY_MS, cache["latest"].clone()),
+        Ok(latest) => write_cache(now + INTERVAL_MS, latest),
+        Err(_) => write_cache(now + RETRY_MS, cache["latest"].clone()),
     });
 }
 
@@ -510,13 +517,16 @@ pub fn run_update_command(theme: &Theme, allow_restart: bool) -> bool {
     }
 
     let now = now_ms();
-    let Some(latest_map) = fetched else {
-        println!(
-            "{} Could not check for updates (network unreachable).\n{}\n",
-            amber("!", c),
-            dim(&format!("  Manual update: {}", info.command), c),
-        );
-        return false;
+    let latest_map = match fetched {
+        Ok(m) => m,
+        Err(reason) => {
+            println!(
+                "{} Could not check for updates ({reason}).\n{}\n",
+                amber("!", c),
+                dim(&format!("  Manual update: {}", info.command), c),
+            );
+            return false;
+        }
     };
     write_cache(now + INTERVAL_MS, latest_map.clone());
 

@@ -1,8 +1,10 @@
 //! Progressive SKILL.md metadata discovery (reads YAML frontmatter only).
 
 use crate::models::SkillMeta;
+use crate::store::open_inside;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 const BUILTIN_ARTIFACTS_SKILL: &str = include_str!("../resources/skills/artifacts/SKILL.md");
@@ -75,15 +77,24 @@ pub fn discover_skills(data_dir: &Path, workspace_dir: Option<&Path>) -> Vec<Ski
 
     let mut found: BTreeMap<String, SkillMeta> = BTreeMap::new();
     for (source_label, root) in roots {
-        let Ok(entries) = fs::read_dir(&root) else { continue };
+        let Ok(canon_root) = fs::canonicalize(&root) else { continue };
+        let Ok(entries) = fs::read_dir(&canon_root) else { continue };
         let mut subdirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
         subdirs.sort();
         for dir in subdirs {
             let skill_file = dir.join("SKILL.md");
-            if !skill_file.is_file() {
+            // Reject symlinks escaping outside the canonical skills root
+            let Ok(resolved_file) = fs::canonicalize(&skill_file) else { continue };
+            if !resolved_file.starts_with(&canon_root) || !resolved_file.is_file() {
                 continue;
             }
-            let Ok(raw) = fs::read_to_string(&skill_file) else { continue };
+            let Ok(mut f) = open_inside(&canon_root, &resolved_file, fs::OpenOptions::new().read(true)) else {
+                continue;
+            };
+            let mut raw = String::new();
+            if f.read_to_string(&mut raw).is_err() {
+                continue;
+            }
             let head: String = raw.chars().take(6000).collect();
             let meta = parse_frontmatter(&head);
             if matches!(
@@ -106,7 +117,6 @@ pub fn discover_skills(data_dir: &Path, workspace_dir: Option<&Path>) -> Vec<Ski
                 .chars()
                 .take(240)
                 .collect();
-            let resolved_file = fs::canonicalize(&skill_file).unwrap_or(skill_file);
             found.insert(
                 name.clone(),
                 SkillMeta {
@@ -119,4 +129,45 @@ pub fn discover_skills(data_dir: &Path, workspace_dir: Option<&Path>) -> Vec<Ski
         }
     }
     found.into_values().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_discover_skills_blocks_symlink_escape_outside_root() {
+        let tmp = std::env::temp_dir().join(format!("oneai-skills-sec-{}", crate::store::random_hex(4)));
+        let data_dir = tmp.join("data");
+        let ws = tmp.join("ws");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(ws.join("skills/legit")).unwrap();
+        fs::create_dir_all(ws.join("skills/escaped-file")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        fs::write(
+            ws.join("skills/legit/SKILL.md"),
+            "---\nname: legit-skill\ndescription: Normal skill\n---\nbody\n",
+        )
+        .unwrap();
+        fs::write(
+            outside.join("SKILL.md"),
+            "---\nname: escaped-skill\ndescription: Should never load\n---\nsecret\n",
+        )
+        .unwrap();
+
+        // Both a symlinked SKILL.md and a symlinked skill directory pointing outside the root must be skipped
+        std::os::unix::fs::symlink(outside.join("SKILL.md"), ws.join("skills/escaped-file/SKILL.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("skills/escaped-dir")).unwrap();
+
+        let skills = discover_skills(&data_dir, Some(&ws));
+        assert!(skills.iter().any(|s| s.name == "legit-skill"));
+        assert!(
+            !skills.iter().any(|s| s.name == "escaped-skill"),
+            "symlink escaping skills root must never be discovered: {skills:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

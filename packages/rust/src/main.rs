@@ -9,22 +9,28 @@ mod ui;
 mod update;
 
 use config::{
-    active_provider_label, api_base_url, base64_encode, changed_names, clear_local_keys,
-    clear_session, cli_sessions_dir, detect_gcloud_project, discover_skills,
+    active_provider_label, api_base_url, base64_encode, build_http_client, changed_names,
+    clear_local_keys, clear_session, cli_sessions_dir, detect_gcloud_project,
+    discover_local_byok_models, discover_skills, effective_api_base_url,
     extract_meaningful_commands, fetch_gcloud_access_token, fmt_usd_short, format_savings_compact,
-    get_git_info, index_workspace_files, last_session_in, list_cli_sessions, load_config, load_local_keys,
-    load_session, make_session_id, mime_for_path, notify_completion, org_vault_summary,
-    persist_cli_session, plan_undo, print_git_diff, resolve_byok_headers, resolve_savings_policy,
-    save_config_key, save_local_keys, save_piped_text, save_session, summarize_local_providers,
-    undo_files, GitSnapshot, Snapshots, DEFAULT_API_URL, DEFAULT_MODEL,
+    get_git_info, index_workspace_files, last_session_in, list_cli_sessions, load_config,
+    load_local_keys, load_session, local_provider_ids, make_session_id, mime_for_path,
+    model_sort_key, notify_completion, persist_cli_session, plan_undo,
+    print_git_diff, resolve_byok_headers, resolve_savings_policy, save_config_key,
+    save_local_keys, save_piped_text, save_session, summarize_local_providers, undo_files,
+    validate_api_url, GitSnapshot, Snapshots, DEFAULT_API_URL, DEFAULT_MODEL,
 };
 use history::{add_missing_answers, answer, blocked_output, call_name, calls_to_answer};
 use ofch_core::images::read_image;
 use ofch_core::mcp::Launch;
 use ofch_core::mcp_host::{Change, McpHost};
+use ofch_core::provider::summarize_org_providers;
 use ofch_core::rules::discover_project_rules;
 use ofch_core::sandbox::{detect_sandbox_credential_denial, linux_sandbox_problem, redact_secrets, sandbox_available};
-use reqwest::blocking::Client;
+use ofch_core::validate::{
+    validate_aws_region, validate_external_http_url, validate_gcp_project_id,
+    validate_vertex_location,
+};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -33,7 +39,7 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -54,8 +60,6 @@ const MAX_BASH_OUTPUT_CHARS: usize = 128_000;
 /// Spill full redacted bash output to a local temp file above this size so the agent can `sed`/`rg` omitted lines.
 const SPILL_OUTPUT_THRESHOLD_CHARS: usize = 16_000;
 
-static SPILL_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 struct SlashCmd {
     cmd: &'static str,
     desc: &'static str,
@@ -75,7 +79,7 @@ const SLASH_COMMANDS: &[SlashCmd] = &[
     SlashCmd { cmd: "/autocheck", desc: "Toggle auto-diagnostics after edits (0 tokens when clean)", takes_arg: false },
     SlashCmd { cmd: "/mcp", desc: "List configured zero-bloat MCP servers", takes_arg: false },
     SlashCmd { cmd: "/resume", desc: "Resume a previous saved OFCH session", takes_arg: false },
-    SlashCmd { cmd: "/theme", desc: "Switch halftone theme (pine | ice | amber | wine)", takes_arg: true },
+    SlashCmd { cmd: "/theme", desc: "Switch theme (12 presets: light, dark, dracula, tokyo-night, … + custom)", takes_arg: true },
     SlashCmd { cmd: "/notify", desc: "Toggle completion sound/bell on runs > 15s", takes_arg: false },
     SlashCmd { cmd: "/confirm", desc: "Ask before every command (saved)", takes_arg: false },
     SlashCmd { cmd: "/trust", desc: "Turn the sandbox around commands off or on (saved)", takes_arg: false },
@@ -114,46 +118,145 @@ fn fallback_models() -> Vec<ModelItem> {
     ]
 }
 
+fn extract_http_error_detail(body: &str) -> String {
+    let trimmed = body.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(d) = v.get("detail").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            return d.to_string();
+        }
+        if let Some(m) = v.pointer("/error/message").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            return m.to_string();
+        }
+        if let Some(m) = v.get("message").and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            return m.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
 fn fetch_allowed_models(sess: Option<&Value>, strict: bool) -> Option<Vec<ModelItem>> {
-    let Some(s) = sess else { return if strict { None } else { Some(fallback_models()) }; };
+    let local_provs = local_provider_ids();
+    let org = sess.and_then(|s| s.get("org"));
+    let allowed_policy: Option<HashSet<String>> = org
+        .and_then(|o| o.pointer("/providers/allowed_models"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+                .collect::<HashSet<_>>()
+        })
+        .filter(|s| !s.is_empty());
+
+    let local_live: Vec<ModelItem> = if !local_provs.is_empty() && !strict {
+        discover_local_byok_models()
+            .into_iter()
+            .filter(|m| allowed_policy.as_ref().is_none_or(|pol| pol.contains(&m.id)))
+            .map(|m| ModelItem { id: m.id, label: m.label, provider: m.provider })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let Some(s) = sess else {
+        return if strict {
+            None
+        } else if !local_live.is_empty() {
+            Some(local_live)
+        } else {
+            Some(fallback_models())
+        };
+    };
     let token = s.get("token").and_then(|v| v.as_str()).unwrap_or("");
     if token.is_empty() {
-        return if strict { None } else { Some(fallback_models()) };
+        return if strict {
+            None
+        } else if !local_live.is_empty() {
+            Some(local_live)
+        } else {
+            Some(fallback_models())
+        };
     }
-    let base = s.get("api_url").and_then(|v| v.as_str()).map(|x| x.trim_end_matches('/').to_string()).unwrap_or_else(api_base_url);
+    let base = effective_api_base_url(Some(s));
+    if validate_api_url(&base).is_err() {
+        return if strict {
+            None
+        } else if !local_live.is_empty() {
+            Some(local_live)
+        } else {
+            Some(fallback_models())
+        };
+    }
     let org_id = s.pointer("/user/org_id").or_else(|| s.pointer("/org/id")).and_then(|v| v.as_str()).unwrap_or("");
-    let url = if org_id.is_empty() {
+    let mut qs: Vec<String> = Vec::new();
+    if !org_id.is_empty() {
+        qs.push(format!("org_id={org_id}"));
+    }
+    if !local_provs.is_empty() {
+        qs.push(format!("providers={}", local_provs.join(",")));
+    }
+    let url = if qs.is_empty() {
         format!("{base}/api/v1/models")
     } else {
-        format!("{base}/api/v1/models?org_id={org_id}")
+        format!("{base}/api/v1/models?{}", qs.join("&"))
     };
-    let client = Client::builder().timeout(Duration::from_secs(10)).build().ok()?;
-    let resp = client
+    let client = match build_http_client(Duration::from_secs(10)) {
+        Ok(c) => c,
+        Err(_) => {
+            return if strict {
+                None
+            } else if !local_live.is_empty() {
+                Some(local_live)
+            } else {
+                Some(fallback_models())
+            };
+        }
+    };
+    let server_parsed: Option<Vec<ModelItem>> = client
         .get(&url)
         .header("Authorization", format!("Bearer {token}"))
         .header("X-OneAI-Client-Version", VERSION)
         .send()
-        .ok()?;
-    if !resp.status().is_success() {
-        return if strict { None } else { Some(fallback_models()) };
+        .ok()
+        .filter(|r| r.status().is_success())
+        .and_then(|r| r.json::<Value>().ok())
+        .and_then(|data| {
+            let models = data.get("models")?.as_array()?;
+            let parsed: Vec<ModelItem> = models
+                .iter()
+                .filter_map(|m| {
+                    let id = m.get("id")?.as_str()?.trim().to_string();
+                    if id.is_empty() { return None; }
+                    let label = m.get("label").and_then(|v| v.as_str()).unwrap_or(&id).to_string();
+                    let provider = m.get("provider").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    Some(ModelItem { id, label, provider })
+                })
+                .collect();
+            Some(parsed)
+        });
+
+    if strict && server_parsed.is_none() {
+        return None;
     }
-    let data: Value = resp.json().ok()?;
-    let models = data.get("models").and_then(|v| v.as_array())?;
-    let parsed: Vec<ModelItem> = models
-        .iter()
-        .filter_map(|m| {
-            let id = m.get("id")?.as_str()?.trim().to_string();
-            if id.is_empty() { return None; }
-            let label = m.get("label").and_then(|v| v.as_str()).unwrap_or(&id).to_string();
-            let provider = m.get("provider").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            Some(ModelItem { id, label, provider })
-        })
-        .collect();
-    if parsed.is_empty() {
-        if strict { None } else { Some(fallback_models()) }
-    } else {
-        Some(parsed)
+
+    let mut combined: Vec<ModelItem> = Vec::new();
+    let mut seen = HashSet::new();
+    for item in local_live {
+        if seen.insert(item.id.clone()) {
+            combined.push(item);
+        }
     }
+    if let Some(srv) = server_parsed {
+        for item in srv {
+            if seen.insert(item.id.clone()) {
+                combined.push(item);
+            }
+        }
+    }
+    if !combined.is_empty() {
+        combined.sort_by(|a, b| model_sort_key(&a.id).cmp(&model_sort_key(&b.id)));
+        return Some(combined);
+    }
+    if strict { None } else { Some(fallback_models()) }
 }
 
 pub fn sign_request(method: &str, req_path: &str, body: &[u8], signing_key: &str) -> (String, String, String) {
@@ -164,18 +267,47 @@ fn spill_long_output(redacted: &str) -> Option<String> {
     if redacted.chars().count() <= SPILL_OUTPUT_THRESHOLD_CHARS {
         return None;
     }
-    let seq = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = env::temp_dir().join(format!("ofch-out-{}-{seq}.log", process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    for _ in 0..8 {
+        let path = env::temp_dir().join(format!("ofch-out-{:016x}.log", rand::random::<u64>()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut f) => {
+                if f.write_all(redacted.as_bytes()).is_ok() {
+                    return Some(path.to_string_lossy().into_owned());
+                }
+                let _ = std::fs::remove_file(&path);
+                return None;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
     }
-    let mut f = opts.open(&path).ok()?;
-    f.write_all(redacted.as_bytes()).ok()?;
-    Some(path.to_string_lossy().into_owned())
+    None
+}
+
+fn remove_old_bash_spills(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("ofch-out-") || !name.ends_with(".log") {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .and_then(|t| t.elapsed().map_err(|_| io::Error::other("")))
+            .is_ok_and(|age| age > Duration::from_secs(24 * 3600));
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn truncate_middle(text: &str, max_chars: usize) -> String {
@@ -391,10 +523,13 @@ fn was_shown(command: &str, change: &Change) -> bool {
 }
 
 fn open_browser(url: &str) -> bool {
+    if validate_external_http_url(url, true).is_err() {
+        return false;
+    }
     #[cfg(target_os = "macos")]
     let res = Command::new("open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     #[cfg(target_os = "windows")]
-    let res = Command::new("cmd").args(["/c", "start", "", url]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    let res = Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
     let res = Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     res.is_ok()
@@ -452,13 +587,13 @@ fn print_tool_error_preview(output: &str) {
 fn cmd_keys(theme: &Theme) {
     let c = stdout_color();
     let sess = load_session();
-    let vault = org_vault_summary(sess.as_ref().and_then(|s| s.get("org")));
+    let vault_labels = summarize_org_providers(sess.as_ref().and_then(|s| s.get("org"))).labels;
     let local = summarize_local_providers();
     let keys = load_local_keys();
 
     println!();
     println!("  {} {}", bold("Model Provider Keys", c), dim("(stored locally in ~/.config/ofch/keys.json with 0600 perms)", c));
-    println!("  {}       {}", dim("Org Vault:", c), if vault.is_empty() { dim("none configured", c) } else { accent(&vault.join(", "), theme, c) });
+    println!("  {}       {}", dim("Org Vault:", c), if vault_labels.is_empty() { dim("none configured", c) } else { accent(&vault_labels.join(", "), theme, c) });
     println!("  {}  {}", dim("Local / gcloud:", c), if local.is_empty() { amber("none detected", c) } else { accent(&local.join(", "), theme, c) });
     println!();
 
@@ -507,9 +642,19 @@ fn cmd_keys(theme: &Theme) {
         }
         "vertex" => {
             let Some(proj) = read_line_masked("GCP Project ID: ", false, &gc_proj) else { return; };
+            if !proj.is_empty() {
+                if let Err(e) = validate_gcp_project_id(&proj) {
+                    eprintln!("  {} {e}\n", red("✗", c));
+                    return;
+                }
+            }
             let cur_loc = keys.get("vertex_location").and_then(|v| v.as_str()).unwrap_or("global");
             let Some(loc) = read_line_masked("Vertex Location (default: global): ", false, cur_loc) else { return; };
-            let loc = if loc.is_empty() { "global".to_string() } else { loc };
+            let loc = if loc.is_empty() { "global".to_string() } else { loc.to_ascii_lowercase() };
+            if let Err(e) = validate_vertex_location(&loc) {
+                eprintln!("  {} {e}\n", red("✗", c));
+                return;
+            }
             save_local_keys(&[("vertex_project", &proj), ("vertex_location", &loc)]);
             if !fetch_gcloud_access_token().is_empty() {
                 println!("  {} Vertex AI configured ({} / {loc}) — local gcloud auth verified!\n", accent("✓", theme, c), bold(&proj, c));
@@ -546,7 +691,11 @@ fn cmd_keys(theme: &Theme) {
                 if !val.is_empty() {
                     let cur_reg = keys.get("bedrock_region").and_then(|v| v.as_str()).unwrap_or("us-east-1");
                     let reg = read_line_masked("AWS Region (default: us-east-1): ", false, cur_reg).unwrap_or_else(|| "us-east-1".into());
-                    let reg = if reg.is_empty() { "us-east-1".to_string() } else { reg };
+                    let reg = if reg.is_empty() { "us-east-1".to_string() } else { reg.to_ascii_lowercase() };
+                    if let Err(e) = validate_aws_region(&reg) {
+                        eprintln!("  {} {e}\n", red("✗", c));
+                        return;
+                    }
                     save_local_keys(&[("bedrock_api_key", &val), ("bedrock_region", &reg)]);
                     println!("  {} Saved AWS Bedrock key locally ({reg}).\n", accent("✓", theme, c));
                 }
@@ -560,7 +709,17 @@ fn cmd_login(no_browser: bool, theme: &Theme) {
     let base = api_base_url();
     let c = stdout_color();
     let ec = stderr_color();
-    let client = Client::builder().timeout(Duration::from_secs(30)).build().expect("http client");
+    if let Err(e) = validate_api_url(&base) {
+        eprintln!("{} Refusing insecure OFCH API URL `{base}`: {e}", red("✗", ec));
+        process::exit(1);
+    }
+    let client = match build_http_client(Duration::from_secs(30)) {
+        Ok(cl) => cl,
+        Err(e) => {
+            eprintln!("{} {e}", red("✗", ec));
+            process::exit(1);
+        }
+    };
 
     let spin = Spinner::start(format!("Connecting to {}…", dim(&base, ec)), theme, false);
     let resp = client
@@ -577,13 +736,25 @@ fn cmd_login(no_browser: bool, theme: &Theme) {
         }
     };
     if !resp.status().is_success() {
-        eprintln!("{} Device login start failed (HTTP {}): {}", red("✗", ec), resp.status(), resp.text().unwrap_or_default());
+        let code = resp.status().as_u16();
+        let detail = extract_http_error_detail(&resp.text().unwrap_or_default());
+        eprintln!("{} Device login start failed (HTTP {code}): {detail}", red("✗", ec));
         process::exit(1);
     }
-    let start: Value = resp.json().expect("device start json");
-    let device_code = start["device_code"].as_str().unwrap_or("").to_string();
-    let user_code = start["user_code"].as_str().unwrap_or("").to_string();
-    let verify_url = start["verification_uri"].as_str().unwrap_or("").to_string();
+    let start: Value = match resp.json() {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("{} Invalid response from {base}/api/v1/auth/device/start ({err}).", red("✗", ec));
+            process::exit(1);
+        }
+    };
+    let device_code = start["device_code"].as_str().unwrap_or("").trim().to_string();
+    let user_code = start["user_code"].as_str().unwrap_or("").trim().to_string();
+    let verify_url = start["verification_uri"].as_str().unwrap_or("").trim().to_string();
+    if device_code.is_empty() || user_code.is_empty() {
+        eprintln!("{} Invalid response from {base}/api/v1/auth/device/start (missing device_code or user_code).", red("✗", ec));
+        process::exit(1);
+    }
     let interval = start["interval"].as_u64().unwrap_or(2).max(2);
     let expires_in = start["expires_in"].as_u64().unwrap_or(900);
 
@@ -621,7 +792,11 @@ fn cmd_login(no_browser: bool, theme: &Theme) {
             continue;
         };
         if !poll_resp.status().is_success() {
-            continue;
+            let code = poll_resp.status().as_u16();
+            let detail = extract_http_error_detail(&poll_resp.text().unwrap_or_default());
+            let suffix = if detail.is_empty() { String::new() } else { format!(": {detail}") };
+            poll_spin.stop(Some(&format!("{} Device login failed (HTTP {code}){suffix}.", red("✗", ec))));
+            process::exit(1);
         }
         let Ok(poll) = poll_resp.json::<Value>() else { continue; };
         match poll["status"].as_str().unwrap_or("") {
@@ -642,10 +817,10 @@ fn cmd_login(no_browser: bool, theme: &Theme) {
                 let org_name = poll.pointer("/org/name").and_then(|v| v.as_str()).unwrap_or("workspace");
                 poll_spin.stop(Some(&format!("{} Signed in as {} {}", accent("✓", theme, ec), bold(email, ec), dim(&format!("({org_name})"), ec))));
 
-                let vault = org_vault_summary(poll.get("org"));
+                let vault_labels = summarize_org_providers(poll.get("org")).labels;
                 let local = summarize_local_providers();
-                if !vault.is_empty() {
-                    eprintln!("  {} {}", accent("●", theme, ec), dim(&format!("Org Vault active ({}) — ready to run.", vault.join(", ")), ec));
+                if !vault_labels.is_empty() {
+                    eprintln!("  {} {}", accent("●", theme, ec), dim(&format!("Org Vault active ({}) — ready to run.", vault_labels.join(", ")), ec));
                 } else if !local.is_empty() {
                     eprintln!("  {} {}", accent("●", theme, ec), dim(&format!("Using local provider: {} — ready to run.", local.join(", ")), ec));
                 } else if io::stdin().is_terminal() {
@@ -669,12 +844,7 @@ fn revoke_and_clear_session() -> bool {
     if let Some(s) = load_session() {
         let token = s.get("token").and_then(|v| v.as_str()).unwrap_or("").trim();
         if !token.is_empty() {
-            let base = s
-                .get("api_url")
-                .and_then(|v| v.as_str())
-                .map(|x| x.trim().trim_end_matches('/').to_string())
-                .filter(|x| !x.is_empty())
-                .unwrap_or_else(api_base_url);
+            let base = effective_api_base_url(Some(&s));
             let signing_key = s
                 .get("signing_key")
                 .and_then(|v| v.as_str())
@@ -682,20 +852,22 @@ fn revoke_and_clear_session() -> bool {
                 .trim();
             let req_path = "/api/v1/auth/logout";
             let body = b"{}";
-            if let Ok(client) = Client::builder().timeout(Duration::from_secs(5)).build() {
-                let mut req = client
-                    .post(format!("{base}{req_path}"))
-                    .header("Content-Type", "application/json")
-                    .header("Authorization", format!("Bearer {token}"))
-                    .header("X-OneAI-Client-Version", VERSION);
-                if !signing_key.is_empty() {
-                    let (ts, nonce, sig) = sign_request("POST", req_path, body, signing_key);
-                    req = req
-                        .header("X-OneAI-Timestamp", ts)
-                        .header("X-OneAI-Nonce", nonce)
-                        .header("X-OneAI-Signature", sig);
+            if validate_api_url(&base).is_ok() {
+                if let Ok(client) = build_http_client(Duration::from_secs(5)) {
+                    let mut req = client
+                        .post(format!("{base}{req_path}"))
+                        .header("Content-Type", "application/json")
+                        .header("Authorization", format!("Bearer {token}"))
+                        .header("X-OneAI-Client-Version", VERSION);
+                    if !signing_key.is_empty() {
+                        let (ts, nonce, sig) = sign_request("POST", req_path, body, signing_key);
+                        req = req
+                            .header("X-OneAI-Timestamp", ts)
+                            .header("X-OneAI-Nonce", nonce)
+                            .header("X-OneAI-Signature", sig);
+                    }
+                    let _ = req.body(body.to_vec()).send();
                 }
-                let _ = req.body(body.to_vec()).send();
             }
         }
     }
@@ -709,12 +881,7 @@ fn is_org_admin_role(role: Option<&str>) -> bool {
 fn print_status(theme: &Theme) {
     let c = stdout_color();
     let sess = load_session();
-    let base = sess
-        .as_ref()
-        .and_then(|s| s.get("api_url"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim_end_matches('/').to_string())
-        .unwrap_or_else(api_base_url);
+    let base = effective_api_base_url(sess.as_ref());
     let Some(s) = sess else {
         println!("{} Not signed in {}", amber("○", c), dim(&format!("(API: {base})"), c));
         println!("{}", dim("  Run `ofch login` to authenticate.", c));
@@ -722,9 +889,9 @@ fn print_status(theme: &Theme) {
     };
     let email = s.pointer("/user/email").and_then(|v| v.as_str()).unwrap_or("unknown");
     let org_name = s.pointer("/org/name").or_else(|| s.pointer("/user/org_id")).and_then(|v| v.as_str()).unwrap_or("-");
-    let vault = org_vault_summary(s.get("org"));
+    let vault_labels = summarize_org_providers(s.get("org")).labels;
     let local = summarize_local_providers();
-    let mut provs: Vec<String> = vault.into_iter().map(|v| format!("vault:{v}")).collect();
+    let mut provs: Vec<String> = vault_labels.into_iter().map(|v| format!("Org Vault: {v}")).collect();
     provs.extend(local);
     let prov_str = if provs.is_empty() { dim("none (run ofch keys)", c) } else { provs.join(", ") };
     let admin = format!("{base}/admin");
@@ -741,12 +908,7 @@ fn print_status(theme: &Theme) {
 fn print_account(theme: &Theme) {
     let c = stdout_color();
     let sess = load_session();
-    let base = sess
-        .as_ref()
-        .and_then(|s| s.get("api_url"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim_end_matches('/').to_string())
-        .unwrap_or_else(api_base_url);
+    let base = effective_api_base_url(sess.as_ref());
     let admin = format!("{base}/admin");
     let Some(s) = sess else {
         println!("{} Not signed in.", amber("○", c));
@@ -760,13 +922,13 @@ fn print_account(theme: &Theme) {
     let seats = org.and_then(|o| o.pointer("/billing/seat_limit")).and_then(|v| v.as_u64()).unwrap_or(1);
     let sso = org.and_then(|o| o.pointer("/sso/enabled")).and_then(|v| v.as_bool()).unwrap_or(false);
     let kind = if seats > 1 || sso { "· Team / Org" } else { "· Personal" };
-    let vault = org_vault_summary(org);
+    let vault_labels = summarize_org_providers(org).labels;
     let local = summarize_local_providers();
 
     println!();
     println!("  {} {} {}", accent("●", theme, c), bold(email, c), dim(&format!("({role})"), c));
     println!("  {}  {org_name} {}", dim("Workspace:", c), dim(kind, c));
-    println!("  {}  {}", dim("Org Vault:", c), if vault.is_empty() { dim("not configured", c) } else { accent(&vault.join(", "), theme, c) });
+    println!("  {}  {}", dim("Org Vault:", c), if vault_labels.is_empty() { dim("not configured", c) } else { accent(&vault_labels.join(", "), theme, c) });
     println!("  {} {}", dim("Local Keys:", c), if local.is_empty() { dim("none (run /keys to add)", c) } else { accent(&local.join(", "), theme, c) });
     let portal_label = if is_org_admin_role(Some(role)) {
         "Account / Billing:"
@@ -795,12 +957,7 @@ fn print_savings(spent_usd: f64, org: Option<&Value>, theme: &Theme) {
 fn cmd_doctor(theme: &Theme) -> bool {
     let c = stdout_color();
     let sess = load_session();
-    let base = sess
-        .as_ref()
-        .and_then(|s| s.get("api_url"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim_end_matches('/').to_string())
-        .unwrap_or_else(api_base_url);
+    let base = effective_api_base_url(sess.as_ref());
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let ok = |lbl: &str, detail: &str| println!("  {} {} {detail}", accent("✓", theme, c), bold(&format!("{lbl:<18}"), c));
     let warn = |lbl: &str, detail: &str| println!("  {} {} {detail}", amber("!", c), bold(&format!("{lbl:<18}"), c));
@@ -819,20 +976,28 @@ fn cmd_doctor(theme: &Theme) -> bool {
     }
 
     let t0 = Instant::now();
-    let client = Client::builder().timeout(Duration::from_secs(10)).build().expect("http client");
-    match client.get(format!("{base}/health")).send() {
-        Ok(resp) => {
-            let ms = t0.elapsed().as_millis();
-            if resp.status().is_success() {
-                ok("Cloud API", &format!("{base} {}", dim(&format!("(HTTP {}, {ms}ms)", resp.status().as_u16()), c)));
-            } else {
-                warn("Cloud API", &format!("{base} returned HTTP {} ({ms}ms)", resp.status().as_u16()));
+    if let Err(e) = validate_api_url(&base) {
+        healthy = false;
+        fail("Cloud API", &format!("Insecure API URL `{base}` ({e})"));
+    } else if let Ok(client) = build_http_client(Duration::from_secs(10)) {
+        match client.get(format!("{base}/health")).send() {
+            Ok(resp) => {
+                let ms = t0.elapsed().as_millis();
+                if resp.status().is_success() {
+                    ok("Cloud API", &format!("{base} {}", dim(&format!("(HTTP {}, {ms}ms)", resp.status().as_u16()), c)));
+                } else {
+                    healthy = false;
+                    fail("Cloud API", &format!("{base} returned HTTP {} ({ms}ms)", resp.status().as_u16()));
+                }
+            }
+            Err(err) => {
+                healthy = false;
+                fail("Cloud API", &format!("Unreachable at {base} ({err})"));
             }
         }
-        Err(err) => {
-            healthy = false;
-            fail("Cloud API", &format!("Unreachable at {base} ({err})"));
-        }
+    } else {
+        healthy = false;
+        fail("Cloud API", "Could not initialize HTTP client");
     }
 
     if sess.is_some() {
@@ -841,18 +1006,19 @@ fn cmd_doctor(theme: &Theme) -> bool {
             let ell = if models.len() > 3 { "…" } else { "" };
             ok("Model Catalog", &format!("{} allowed models ({}{ell})", models.len(), preview.join(", ")));
         } else {
-            warn("Model Catalog", "Could not fetch /api/v1/models (re-run `ofch login`)");
+            healthy = false;
+            fail("Model Catalog", "Could not fetch /api/v1/models (re-run `ofch login`)");
         }
     }
 
-    let vault = org_vault_summary(sess.as_ref().and_then(|s| s.get("org")));
+    let vault_labels = summarize_org_providers(sess.as_ref().and_then(|s| s.get("org"))).labels;
     let local = summarize_local_providers();
-    if !vault.is_empty() {
-        ok("Org Vault", &vault.join(", "));
+    if !vault_labels.is_empty() {
+        ok("Org Vault", &vault_labels.join(", "));
     }
     if !local.is_empty() {
         ok("Local Providers", &local.join(", "));
-    } else if vault.is_empty() {
+    } else if vault_labels.is_empty() {
         warn("Local Providers", &format!("None configured — run {} or {}", bold("ofch keys", c), bold("gcloud auth login", c)));
     }
     let admin = format!("{base}/admin");
@@ -1170,11 +1336,24 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
     };
     let token = sess["token"].as_str().unwrap_or("");
     if token.is_empty() {
-        eprintln!("{} Not signed in. Run {} first.", red("✗", ec), bold("ofch login", ec));
+        if opts.json_mode {
+            emit_json(json!({ "type": "error", "message": "Not signed in. Run `ofch login` first." }));
+        } else {
+            eprintln!("{} Not signed in. Run {} first.", red("✗", ec), bold("ofch login", ec));
+        }
         return Outcome::Failed;
     }
     let signing_key = sess["signing_key"].as_str().unwrap_or("");
-    let base = sess["api_url"].as_str().map(|s| s.trim_end_matches('/').to_string()).unwrap_or_else(api_base_url);
+    let base = effective_api_base_url(Some(&sess));
+    if let Err(e) = validate_api_url(&base) {
+        let msg = format!("Refusing insecure OFCH API URL `{base}`: {e}");
+        if opts.json_mode {
+            emit_json(json!({ "type": "error", "message": msg }));
+        } else {
+            eprintln!("{} {msg}", red("✗", ec));
+        }
+        return Outcome::Failed;
+    }
     let org_id = sess.pointer("/user/org_id").or_else(|| sess.pointer("/org/id")).and_then(|v| v.as_str()).unwrap_or("");
     let byok = resolve_byok_headers(&opts.model, sess.get("org"));
     let mut workspace_meta = json!({
@@ -1201,6 +1380,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
 
     // The agent's `ofch mcp` commands end up here, outside the sandbox
     ofch_core::mcp::remove_old_answers(&env::temp_dir());
+    remove_old_bash_spills(&env::temp_dir());
     let (question_tx, questions) = mpsc::channel::<McpQuestion>();
     let question_tx = Mutex::new(question_tx);
     let trusted = Arc::new(AtomicBool::new(opts.trust));
@@ -1248,7 +1428,17 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
     state.contents.push(json!({ "role": "user", "parts": user_parts }));
     let mut last_tool = Value::Null;
     let t0 = Instant::now();
-    let client = Client::builder().timeout(Duration::from_secs(360)).build().expect("http client");
+    let client = match build_http_client(Duration::from_secs(360)) {
+        Ok(cl) => cl,
+        Err(e) => {
+            if opts.json_mode {
+                emit_json(json!({ "type": "error", "message": e }));
+            } else {
+                eprintln!("{} {e}", red("✗", ec));
+            }
+            return Outcome::Failed;
+        }
+    };
 
     for turn in 1..=opts.max_turns {
         if cancel.load(Ordering::Relaxed) {
@@ -1341,7 +1531,8 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
 
         if !resp.status().is_success() {
             let code = resp.status().as_u16();
-            let err_text = resp.text().unwrap_or_default();
+            let err_raw = resp.text().unwrap_or_default();
+            let err_text = extract_http_error_detail(&err_raw);
             if opts.json_mode {
                 emit_json(json!({ "type": "error", "status": code, "message": err_text }));
             } else {
@@ -1359,7 +1550,11 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         let step: Value = match resp.json() {
             Ok(v) => v,
             Err(err) => {
-                eprintln!("{} Invalid JSON from server: {err}", red("✗", ec));
+                if opts.json_mode {
+                    emit_json(json!({ "type": "error", "message": format!("Invalid JSON from server: {err}") }));
+                } else {
+                    eprintln!("{} Invalid JSON from server: {err}", red("✗", ec));
+                }
                 return Outcome::Failed;
             }
         };
@@ -2078,20 +2273,27 @@ fn print_help(theme: &Theme) {
   {}                        Check for updates and upgrade OFCH\n\
   {}                          Configure local API keys / GCP Vertex\n\
   {}                       Show account, workspace & Admin link\n\
+  {}                         Run zero-config stack diagnostics\n\
+  {}                           Manage zero-bloat MCP servers\n\
+  {}                           Run ACP stdio JSON-RPC bridge (IDE/Zed)\n\
   {} {}          Run a one-shot task (also reads piped stdin)\n\
   {} {}       Headless NDJSON event stream (CI / T3 Code)\n\n\
 {}\n\
   {}                   Model ID {}\n\
   {}               auto | low | medium | high | xhigh {}\n\
   {}              Workspace directory {}\n\
+  {}                   Attach a file (text, image, or PDF; repeatable)\n\
   {}                     Continue the last session in this folder\n\
   {}                           Choose a saved session interactively\n\
   {}                             Emit newline-delimited JSON events\n\
-  {}                     Theme ID (synced with Desktop: light, dark, dracula, catppuccin-mocha, one-dark-pro, tokyo-night, gruvbox-dark, or custom)\n\
+  {}                     Theme ID (12 presets: light, dark, dracula, catppuccin-mocha, one-dark-pro, tokyo-night, gruvbox-dark, … or custom)\n\
   {}                    Maximum turns {}\n\
   {}                   Optional hard USD spend ceiling\n\
   {}                          Ask before every command\n\
   {}                            Run commands without the sandbox {}\n\
+  {}                           Play completion sound/bell on runs > 15s\n\
+  {}                       Show [HH:MM:SS] timestamps on turn HUD\n\
+  {}                       Run zero-config diagnostics after edits\n\
   {}                       Don't auto-open browser during login\n\
   {}                      Print version\n\
   {}                         Show this help\n\n\
@@ -2114,6 +2316,9 @@ fn print_help(theme: &Theme) {
         accent("ofch update", theme, c),
         accent("ofch keys", theme, c),
         accent("ofch account", theme, c),
+        accent("ofch check", theme, c),
+        accent("ofch mcp", theme, c),
+        accent("ofch acp", theme, c),
         accent("ofch", theme, c),
         dim("[options] \"<prompt>\"", c),
         accent("ofch exec --json", theme, c),
@@ -2125,6 +2330,7 @@ fn print_help(theme: &Theme) {
         dim("(default: auto)", c),
         dim("-w, --workspace <dir>", c),
         dim("(default: cwd)", c),
+        dim("-f, --file <path>", c),
         dim("-c, --continue", c),
         dim("--resume", c),
         dim("--json", c),
@@ -2135,6 +2341,9 @@ fn print_help(theme: &Theme) {
         dim("--confirm", c),
         dim("--trust", c),
         dim("(--sandbox turns it back on)", c),
+        dim("--notify", c),
+        dim("--timestamps", c),
+        dim("--auto-check", c),
         dim("--no-browser", c),
         dim("-v, --version", c),
         dim("-h, --help", c),
@@ -2144,6 +2353,38 @@ fn print_help(theme: &Theme) {
         dim("OFCH_NO_UPDATE_CHECK=1", c),
         dim("ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY", c),
     );
+}
+
+fn print_subcommand_help(sub: &str, theme: &Theme) {
+    let c = stdout_color();
+    let (usage, desc) = match sub {
+        "login" => ("ofch login [--no-browser]", "Sign in to One AI Cloud via device flow (pass --no-browser to print the link without opening a browser)."),
+        "logout" => ("ofch logout", "Revoke the active session on One AI Cloud and delete local credentials."),
+        "status" => ("ofch status", "Show active account, workspace, configured providers, and API endpoint."),
+        "doctor" => ("ofch doctor", "Check runtime, auth session, Cloud API health, model catalog, providers, sandbox, and git status."),
+        "update" => ("ofch update", "Check for newer releases of OFCH and run the channel-appropriate updater."),
+        "keys" => ("ofch keys", "Interactively configure local BYOK API keys or GCP Vertex AI project/location."),
+        "account" => ("ofch account", "Show signed-in email, role, workspace, providers, and Account/Gateway Portal link."),
+        "check" => ("ofch check", "Run zero-config stack diagnostics (tsc, cargo, go, ruff/py_compile, etc.) in the current workspace."),
+        "exec" => ("ofch exec [options] \"<prompt>\"", "Run a non-interactive one-shot task. Supports -m/--model, -e/--effort, -w/--workspace, -f/--file, -c/--continue, --json, --max-turns, --max-cost, --trust, --sandbox, --theme, --notify, --timestamps, --auto-check."),
+        "acp" => ("ofch acp [options]", "Run the ACP stdio JSON-RPC 2.0 bridge for IDEs (Zed, VS Code, Neovim). Supports -m/--model, -e/--effort, -w/--workspace, --max-turns, --max-cost, --trust, --sandbox, --theme, --auto-check."),
+        _ => ("ofch [options] [prompt]", "Run OFCH interactively or with a prompt."),
+    };
+    println!("{} {}\n  {}\n", bold("Usage:", c), accent(usage, theme, c), dim(desc, c));
+}
+
+/// Validates flags for a simple subcommand. Returns `Ok(true)` if `--help`/`-h` was requested.
+fn validate_simple_subcommand_args(sub: &str, rest: &[String], allowed_flags: &[&str]) -> Result<bool, String> {
+    if rest.iter().any(|a| a == "-h" || a == "--help") {
+        return Ok(true);
+    }
+    for arg in rest {
+        if allowed_flags.contains(&arg.as_str()) {
+            continue;
+        }
+        return Err(format!("Unknown option or argument `{arg}` for `ofch {sub}`. Run `ofch {sub} --help` for usage."));
+    }
+    Ok(false)
 }
 
 /// Reads the flags into `opts` and returns the prompt. Everything after `--` belongs to the prompt.
@@ -2170,10 +2411,27 @@ fn read_flags(args: &[String], opts: &mut RunOpts, theme: &mut Theme) -> Result<
         };
         match (name, attached) {
             ("-m" | "--model", _) => opts.model = value()?.to_string(),
-            ("-e" | "--effort", _) => opts.effort = value()?.to_string(),
+            ("-e" | "--effort", _) => {
+                let raw = value()?.trim().to_lowercase();
+                if !EFFORT_OPTIONS.iter().any(|(v, _)| *v == raw) {
+                    return Err(format!(
+                        "--effort must be one of auto, low, medium, high, xhigh, not \"{raw}\"."
+                    ));
+                }
+                opts.effort = raw;
+            }
             ("-w" | "--workspace", _) => opts.workspace = PathBuf::from(value()?),
             ("-f" | "--file", _) => opts.files.push(PathBuf::from(value()?)),
-            ("--theme", _) => *theme = find_theme(value()?),
+            ("--theme", _) => {
+                let name_val = value()?;
+                if !has_theme(name_val) {
+                    eprintln!(
+                        "{} Unknown theme \"{name_val}\" — falling back to dark. Run `/theme` to browse presets.",
+                        amber("!", stderr_color())
+                    );
+                }
+                *theme = find_theme(name_val);
+            }
             ("--max-turns", _) => {
                 let v = value()?;
                 let turns = v.parse().ok().filter(|n| *n > 0);
@@ -2235,36 +2493,91 @@ fn run_cli(args: Vec<String>) -> i32 {
         return tier3::cmd_mcp(&args[1..], &theme);
     }
 
-    if flags.iter().any(|a| a == "-h" || a == "--help") {
-        print_help(&theme);
-        return 0;
-    }
-    if flags.iter().any(|a| a == "-v" || a == "--version") {
-        println!("ofch {VERSION}");
-        return 0;
-    }
     if let Some(first) = args.first().map(|s| s.as_str()) {
         match first {
             "login" => {
+                match validate_simple_subcommand_args("login", &args[1..], &["--no-browser"]) {
+                    Ok(true) => { print_subcommand_help("login", &theme); return 0; }
+                    Err(e) => { eprintln!("{e}"); return 2; }
+                    Ok(false) => {}
+                }
                 cmd_login(args.iter().any(|a| a == "--no-browser"), &theme);
                 return 0;
             }
             "logout" => {
+                match validate_simple_subcommand_args("logout", &args[1..], &[]) {
+                    Ok(true) => { print_subcommand_help("logout", &theme); return 0; }
+                    Err(e) => { eprintln!("{e}"); return 2; }
+                    Ok(false) => {}
+                }
                 let c = stdout_color();
                 if revoke_and_clear_session() { println!("{} Logged out.", accent("✓", &theme, c)); }
                 else { println!("{}", dim("No active session.", c)); }
                 return 0;
             }
-            "status" => { print_status(&theme); return 0; }
-            "doctor" => return if cmd_doctor(&theme) { 0 } else { 1 },
-            "update" => return if update::run_update_command(&theme, false) { 0 } else { 1 },
-            "keys" => { cmd_keys(&theme); return 0; }
-            "account" => { print_account(&theme); return 0; }
+            "status" => {
+                match validate_simple_subcommand_args("status", &args[1..], &[]) {
+                    Ok(true) => { print_subcommand_help("status", &theme); return 0; }
+                    Err(e) => { eprintln!("{e}"); return 2; }
+                    Ok(false) => {}
+                }
+                print_status(&theme);
+                return 0;
+            }
+            "doctor" => {
+                match validate_simple_subcommand_args("doctor", &args[1..], &[]) {
+                    Ok(true) => { print_subcommand_help("doctor", &theme); return 0; }
+                    Err(e) => { eprintln!("{e}"); return 2; }
+                    Ok(false) => {}
+                }
+                return if cmd_doctor(&theme) { 0 } else { 1 };
+            }
+            "update" => {
+                match validate_simple_subcommand_args("update", &args[1..], &[]) {
+                    Ok(true) => { print_subcommand_help("update", &theme); return 0; }
+                    Err(e) => { eprintln!("{e}"); return 2; }
+                    Ok(false) => {}
+                }
+                return if update::run_update_command(&theme, false) { 0 } else { 1 };
+            }
+            "keys" => {
+                match validate_simple_subcommand_args("keys", &args[1..], &[]) {
+                    Ok(true) => { print_subcommand_help("keys", &theme); return 0; }
+                    Err(e) => { eprintln!("{e}"); return 2; }
+                    Ok(false) => {}
+                }
+                cmd_keys(&theme);
+                return 0;
+            }
+            "account" => {
+                match validate_simple_subcommand_args("account", &args[1..], &[]) {
+                    Ok(true) => { print_subcommand_help("account", &theme); return 0; }
+                    Err(e) => { eprintln!("{e}"); return 2; }
+                    Ok(false) => {}
+                }
+                print_account(&theme);
+                return 0;
+            }
             "check" => {
+                match validate_simple_subcommand_args("check", &args[1..], &[]) {
+                    Ok(true) => { print_subcommand_help("check", &theme); return 0; }
+                    Err(e) => { eprintln!("{e}"); return 2; }
+                    Ok(false) => {}
+                }
                 let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 return if tier3::print_diagnostics(&cwd, &theme) { 0 } else { 1 };
             }
+            "exec" => {
+                if flags[1..].iter().any(|a| a == "-h" || a == "--help") {
+                    print_subcommand_help("exec", &theme);
+                    return 0;
+                }
+            }
             "acp" => {
+                if flags[1..].iter().any(|a| a == "-h" || a == "--help") {
+                    print_subcommand_help("acp", &theme);
+                    return 0;
+                }
                 let mut acp_opts = RunOpts {
                     model: DEFAULT_MODEL.to_string(),
                     effort: "auto".to_string(),
@@ -2278,8 +2591,8 @@ fn run_cli(args: Vec<String>) -> i32 {
                     no_browser: true,
                     notify: false,
                     confirm_bash: false,
-                    trust: trust_setting(&args, &saved_cfg),
-        mcp_allowed: HashSet::new(),
+                    trust: trust_setting(&flags[1..], &saved_cfg),
+                    mcp_allowed: HashSet::new(),
                     show_timestamps: false,
                     auto_check: false,
                     undo: false,
@@ -2287,6 +2600,22 @@ fn run_cli(args: Vec<String>) -> i32 {
                     events_to_stderr: true,
                     cancel: Arc::new(AtomicBool::new(false)),
                 };
+                match read_flags(&args[1..], &mut acp_opts, &mut theme) {
+                    Ok(extra) if !extra.is_empty() => {
+                        eprintln!("Unexpected positional argument \"{extra}\" for `ofch acp`. Nothing was run.");
+                        return 2;
+                    }
+                    Err(e) => {
+                        eprintln!("{e} Nothing was run.");
+                        return 2;
+                    }
+                    Ok(_) => {}
+                }
+                acp_opts.workspace = std::path::absolute(&acp_opts.workspace).unwrap_or(acp_opts.workspace);
+                if !acp_opts.workspace.is_dir() {
+                    eprintln!("Workspace directory does not exist: {}. Nothing was run.", acp_opts.workspace.display());
+                    return 2;
+                }
                 let mut sessions: HashMap<String, SessionState> = HashMap::new();
                 tier3::run_acp_bridge(acp_opts.workspace.clone(), |session_id, cwd, prompt, cancel| {
                     let state = sessions.entry(session_id.to_string()).or_insert_with(SessionState::fresh);
@@ -2312,6 +2641,15 @@ fn run_cli(args: Vec<String>) -> i32 {
             }
             _ => {}
         }
+    }
+
+    if flags.iter().any(|a| a == "-h" || a == "--help") {
+        print_help(&theme);
+        return 0;
+    }
+    if flags.iter().any(|a| a == "-v" || a == "--version") {
+        println!("ofch {VERSION}");
+        return 0;
     }
 
     let mut opts = RunOpts {
@@ -2348,6 +2686,16 @@ fn run_cli(args: Vec<String>) -> i32 {
 
     // A saved session needs the full path, or `-c` cannot find it later
     opts.workspace = std::path::absolute(&opts.workspace).unwrap_or(opts.workspace);
+    if !opts.workspace.is_dir() {
+        eprintln!("Workspace directory does not exist: {}. Nothing was run.", opts.workspace.display());
+        return 2;
+    }
+    for f in &opts.files {
+        if !f.is_file() {
+            eprintln!("Attached file does not exist: {}. Nothing was run.", f.display());
+            return 2;
+        }
+    }
     if opts.confirm_bash && (opts.json_mode || !io::stdin().is_terminal()) {
         eprintln!("--confirm needs a terminal to ask in, so it can't be used with --json or piped input. Nothing was run.");
         process::exit(2);
@@ -2550,5 +2898,55 @@ mod tests {
         st.rewind_to(1);
         assert_eq!(st.contents, vec![json!("a"), json!("b")]);
         assert_eq!(st.checkpoints.len(), 1);
+    }
+
+    #[test]
+    fn open_browser_rejects_non_http_and_shell_injection_urls() {
+        for bad in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "http://evil.example.com/login",
+            "https://oneai.company/auth?a=1&&calc",
+            "https://oneai.company/auth?a=1|whoami",
+            "https://evil.com\\@oneai.company/x",
+            "-a Calculator",
+        ] {
+            assert!(!open_browser(bad), "open_browser must reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn extract_http_error_detail_unwraps_json_fields() {
+        assert_eq!(
+            extract_http_error_detail(r#"{"detail":"Subscription required for team workspace"}"#),
+            "Subscription required for team workspace"
+        );
+        assert_eq!(
+            extract_http_error_detail(r#"{"error":{"message":"Quota exceeded"}}"#),
+            "Quota exceeded"
+        );
+        assert_eq!(extract_http_error_detail("plain error text"), "plain error text");
+    }
+
+    #[test]
+    fn remove_old_bash_spills_deletes_only_expired_spill_logs() {
+        let tmp = env::temp_dir().join(format!("ofch-spill-clean-{:x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let old = tmp.join("ofch-out-deadbeef00000001.log");
+        let fresh = tmp.join("ofch-out-deadbeef00000002.log");
+        let other = tmp.join("keep-me.log");
+        std::fs::write(&old, "old").unwrap();
+        std::fs::write(&fresh, "fresh").unwrap();
+        std::fs::write(&other, "other").unwrap();
+        let two_days_ago = SystemTime::now() - Duration::from_secs(48 * 3600);
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(two_days_ago).unwrap();
+        std::fs::File::options().write(true).open(&other).unwrap().set_modified(two_days_ago).unwrap();
+
+        remove_old_bash_spills(&tmp);
+        assert!(!old.exists(), "expired ofch-out-*.log must be deleted");
+        assert!(fresh.exists(), "fresh ofch-out-*.log must remain");
+        assert!(other.exists(), "unrelated files must remain");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

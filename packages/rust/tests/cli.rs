@@ -39,19 +39,30 @@ impl Setup {
         thread::spawn(move || {
             let mut waiting = Vec::new();
             for stream in listener.incoming().flatten() {
-                let Some(body) = read_request(&stream) else {
-                    let _ = write!(&stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                    continue;
-                };
-                let n = seen.lock().unwrap().len();
-                seen.lock().unwrap().push(body);
-                let step = &steps[n.min(steps.len() - 1)];
-                if step.is_null() {
-                    waiting.push(stream);
-                    continue;
+                match read_request_kind(&stream) {
+                    Some(ReqKind::Step(body)) => {
+                        let n = seen.lock().unwrap().len();
+                        seen.lock().unwrap().push(body);
+                        let step = &steps[n.min(steps.len() - 1)];
+                        if step.is_null() {
+                            waiting.push(stream);
+                            continue;
+                        }
+                        let text = step.to_string();
+                        let _ = write!(&stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+                    }
+                    Some(ReqKind::Health) => {
+                        let text = r#"{"ok":true}"#;
+                        let _ = write!(&stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+                    }
+                    Some(ReqKind::Models) => {
+                        let text = r#"{"models":[{"id":"gemini-4-neon","label":"Gemini 4 Neon","provider":"vertex"}]}"#;
+                        let _ = write!(&stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
+                    }
+                    None => {
+                        let _ = write!(&stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
                 }
-                let text = step.to_string();
-                let _ = write!(&stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len());
             }
         });
         Self { dir, api, requests }
@@ -172,22 +183,39 @@ impl Drop for KillOnDrop {
     }
 }
 
-/// The body of a request for the next step. `None` for every other request.
-fn read_request(stream: &TcpStream) -> Option<Value> {
+enum ReqKind {
+    Step(Value),
+    Health,
+    Models,
+}
+
+fn read_request_kind(stream: &TcpStream) -> Option<ReqKind> {
     let mut reader = BufReader::new(stream);
     let mut length = 0;
     let mut line = String::new();
-    reader.read_line(&mut line).ok().filter(|_| line.starts_with("POST /api/v1/agent/step "))?;
+    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        return None;
+    }
+    let first = line.clone();
     line.clear();
     while reader.read_line(&mut line).unwrap_or(0) > 2 {
         if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
-            length = n.trim().parse().unwrap();
+            length = n.trim().parse().unwrap_or(0);
         }
         line.clear();
     }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).unwrap();
-    serde_json::from_slice(&body).ok()
+    if first.starts_with("GET /health ") {
+        return Some(ReqKind::Health);
+    }
+    if first.starts_with("GET /api/v1/models") {
+        return Some(ReqKind::Models);
+    }
+    if first.starts_with("POST /api/v1/agent/step ") {
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).ok()?;
+        return serde_json::from_slice(&body).ok().map(ReqKind::Step);
+    }
+    None
 }
 
 fn bash(command: &str) -> Value {
@@ -602,12 +630,17 @@ fn role_aware_labels_and_cli_exit_codes() {
     let acct_txt = text(&acct_member.stdout);
     assert!(acct_txt.contains("Gateway Portal"), "{acct_txt}");
     assert!(!acct_txt.contains("Account / Billing"), "{acct_txt}");
-    assert!(acct_txt.contains("vertex"), "member sanitized WIF must be detected: {acct_txt}");
+    assert!(acct_txt.contains("Vertex AI (WIF Keyless)"), "member sanitized WIF label must be rendered: {acct_txt}");
+
+    let status_member = s.run(&["status"]);
+    let status_txt = text(&status_member.stdout);
+    assert!(status_txt.contains("Vertex AI (WIF Keyless)"), "status must render provider labels: {status_txt}");
 
     let doc_member = s.run(&["doctor"]);
     let doc_txt = text(&doc_member.stdout);
     assert!(doc_member.status.success(), "{doc_txt}");
     assert!(doc_txt.contains("Gateway Portal"), "{doc_txt}");
+    assert!(doc_txt.contains("Vertex AI (WIF Keyless)"), "{doc_txt}");
     assert!(!doc_txt.contains("Account / Admin"), "{doc_txt}");
 
     // Admin/Owner role sees Account / Admin and Account / Billing
@@ -621,7 +654,7 @@ fn role_aware_labels_and_cli_exit_codes() {
     assert!(text(&s.run(&["account"]).stdout).contains("Account / Billing"));
     assert!(text(&s.run(&["doctor"]).stdout).contains("Account / Admin"));
 
-    // Unreachable Cloud API makes `ofch doctor` exit non-zero
+    // Explicit OFCH_API_URL overrides session.json api_url
     let dead_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let dead_sess = json!({
         "api_url": format!("http://127.0.0.1:{dead_port}"),
@@ -629,16 +662,22 @@ fn role_aware_labels_and_cli_exit_codes() {
         "user": { "email": "ceo@acme.dev", "role": "owner" }
     });
     fs::write(&sess_path, dead_sess.to_string()).unwrap();
-    let doc_fail = s.run(&["doctor"]);
+    let doc_override = s.run(&["doctor"]);
+    assert!(doc_override.status.success(), "OFCH_API_URL should override session.json api_url: {}", text(&doc_override.stdout));
+
+    // Without OFCH_API_URL, unreachable Cloud API in session.json makes `ofch doctor` exit non-zero
+    let doc_fail = s.ofch(&["doctor"]).env_remove("OFCH_API_URL").output().unwrap();
     assert!(!doc_fail.status.success(), "doctor should exit non-zero when Cloud API is unreachable");
     assert!(text(&doc_fail.stdout).contains("Unreachable"), "{}", text(&doc_fail.stdout));
 
-    // `ofch mcp --help` prints MCP help (not root help) and exits 0
-    let mcp_help = s.run(&["mcp", "--help"]);
-    assert!(mcp_help.status.success());
-    let mh = text(&mcp_help.stdout);
-    assert!(mh.contains("Usage: ofch mcp"), "{mh}");
-    assert!(!mh.contains("Start interactive session"), "{mh}");
+    // `ofch mcp --help` and `ofch mcp list --help` print MCP help (not root help) and exit 0
+    for args in [&["mcp", "--help"][..], &["mcp", "list", "--help"][..]] {
+        let mcp_help = s.run(args);
+        assert!(mcp_help.status.success(), "{args:?}");
+        let mh = text(&mcp_help.stdout);
+        assert!(mh.contains("Usage: ofch mcp"), "{mh}");
+        assert!(!mh.contains("Start interactive session"), "{mh}");
+    }
 
     // `ofch mcp remove <missing>` exits non-zero
     let mcp_rm = s.run(&["mcp", "remove", "does-not-exist"]);
@@ -657,4 +696,501 @@ fn role_aware_labels_and_cli_exit_codes() {
         assert!(!check_py.status.success(), "ofch check must exit non-zero on syntax errors: {}", text(&check_py.stdout));
         assert!(text(&check_py.stdout).contains("errors found"), "{}", text(&check_py.stdout));
     }
+}
+
+/// Starts a custom mock HTTP server returning `(status_line, content_type, body)` from a closure,
+/// recording `(method_and_path, headers, body)` for assertions.
+fn spawn_custom_server(
+    handler: impl Fn(&str, &[String], &str) -> (String, String, String) + Send + 'static,
+) -> (String, Arc<Mutex<Vec<(String, Vec<String>, String)>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen: Arc<Mutex<Vec<(String, Vec<String>, String)>>> = Arc::default();
+    let cap = seen.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(&stream);
+            let mut req_line = String::new();
+            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut headers = Vec::new();
+            let mut length = 0usize;
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap_or(0);
+                }
+                headers.push(line.trim().to_string());
+                line.clear();
+            }
+            let mut body_bytes = vec![0; length];
+            let _ = reader.read_exact(&mut body_bytes);
+            let body = String::from_utf8_lossy(&body_bytes).to_string();
+            let req_trimmed = req_line.trim().to_string();
+            cap.lock().unwrap().push((req_trimmed.clone(), headers.clone(), body.clone()));
+            let (status, ctype, resp_body) = handler(&req_trimmed, &headers, &body);
+            let _ = write!(
+                &stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+        }
+    });
+    (base, seen)
+}
+
+#[test]
+fn vertex_claude_routing_never_falls_through_to_gemini_or_gemini_only_org_vault() {
+    let (api, seen) = spawn_custom_server(|req_line, _, _| {
+        if req_line.starts_with("POST /api/v1/agent/step ") {
+            ("200 OK".into(), "application/json".into(), answer("Vertex routed.").to_string())
+        } else {
+            ("200 OK".into(), "application/json".into(), r#"{"ok":true}"#.into())
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("ofch-vtx-route-{:x}", rand::random::<u64>()));
+    for d in ["config/ofch", "data/cli-sessions", "project", "tmp", "bin"] {
+        fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    let dir = dir.canonicalize().unwrap();
+
+    // Fake `gcloud` script that prints a predictable token and project
+    let fake_gcloud = dir.join("bin/gcloud");
+    fs::write(
+        &fake_gcloud,
+        "#!/bin/sh\nif [ \"$1\" = \"auth\" ]; then echo \"ya29.fake-vertex-token\"; else echo \"my-gcp-proj\"; fi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_gcloud, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Case A: GEMINI_API_KEY + VERTEX_PROJECT set -> vertex/claude-sonnet-4-6 MUST route via vertex
+    let sess = json!({
+        "api_url": api,
+        "token": "tok-vtx",
+        "user": { "org_id": "o1" },
+        "org": { "id": "o1", "name": "Solo" }
+    });
+    fs::write(dir.join("config/ofch/session.json"), sess.to_string()).unwrap();
+
+    let path_env = format!("{}:{}", dir.join("bin").display(), std::env::var("PATH").unwrap_or_default());
+    let out_a = Command::new(env!("CARGO_BIN_EXE_ofch"))
+        .args(["exec", "--trust", "-m", "vertex/claude-sonnet-4-6", "hello"])
+        .current_dir(dir.join("project"))
+        .env_clear()
+        .env("PATH", &path_env)
+        .env("HOME", &dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("ONEAI_OFCH_HOME", dir.join("data"))
+        .env("TMPDIR", dir.join("tmp"))
+        .env("OFCH_API_URL", &api)
+        .env("OFCH_NO_UPDATE_CHECK", "1")
+        .env("VERTEX_PROJECT", "my-gcp-proj")
+        .env("GEMINI_API_KEY", "AIzaSyShouldNeverBeUsedForVertex")
+        .output()
+        .unwrap();
+    assert!(out_a.status.success(), "{}", text(&out_a.stderr));
+
+    // Case B: Org Vault has ONLY `gemini` enabled (`vertex` disabled) + no explicit VERTEX_PROJECT ->
+    // MUST NOT return use_org_managed: true; must fall back cleanly to local gcloud Vertex ADC!
+    let sess_b = json!({
+        "api_url": api,
+        "token": "tok-vtx",
+        "user": { "org_id": "o1" },
+        "org": {
+            "id": "o1",
+            "name": "GeminiOnlyOrg",
+            "providers": {
+                "gemini": { "enabled": true, "key_configured": true },
+                "vertex": { "enabled": false }
+            }
+        }
+    });
+    fs::write(dir.join("config/ofch/session.json"), sess_b.to_string()).unwrap();
+
+    let out_b = Command::new(env!("CARGO_BIN_EXE_ofch"))
+        .args(["exec", "--trust", "-m", "vertex/claude-sonnet-4-6", "hello again"])
+        .current_dir(dir.join("project"))
+        .env_clear()
+        .env("PATH", &path_env)
+        .env("HOME", &dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("ONEAI_OFCH_HOME", dir.join("data"))
+        .env("TMPDIR", dir.join("tmp"))
+        .env("OFCH_API_URL", &api)
+        .env("OFCH_NO_UPDATE_CHECK", "1")
+        .env("GEMINI_API_KEY", "AIzaSyStillNotForVertex")
+        .output()
+        .unwrap();
+    assert!(out_b.status.success(), "{}", text(&out_b.stderr));
+
+    let reqs = seen.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    for (idx, (_, hdrs, body_str)) in reqs.iter().enumerate() {
+        let low: Vec<String> = hdrs.iter().map(|h| h.to_lowercase()).collect();
+        assert!(low.iter().any(|h| h == "x-oneai-byok-provider: vertex"), "case {idx}: {low:?}");
+        assert!(low.iter().any(|h| h == "x-oneai-byok-project: my-gcp-proj"), "case {idx}: {low:?}");
+        assert!(low.iter().any(|h| h == "x-oneai-byok-key: ya29.fake-vertex-token"), "case {idx}: {low:?}");
+        assert!(!low.iter().any(|h| h.contains("aizasy")), "case {idx} leaked GEMINI_API_KEY: {low:?}");
+        let body: Value = serde_json::from_str(body_str).unwrap();
+        assert_eq!(body["use_org_managed"], Value::Bool(false), "case {idx}: {body}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sandboxed_exec_does_not_leak_parent_secret_env_vars() {
+    if !ofch_core::sandbox::sandbox_available() {
+        return;
+    }
+    let s = Setup::new(vec![
+        calls(&[bash("env; echo \"B64=$(printf '%s' \"$ANTHROPIC_API_KEY\" | base64)\"")]),
+        answer("Done."),
+    ]);
+    let out = s
+        .ofch(&["exec", "--sandbox", "print env"])
+        .env("ANTHROPIC_API_KEY", "sk-ant-canary-secret-999")
+        .env("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/CANARY/SECRET")
+        .env("GITHUB_TOKEN", "ghp_canarySecretToken12345")
+        .env("STRIPE_API_KEY", "sk_live_canary_secret_987")
+        .env("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/canary-sa.json")
+        .env("ONEAI_CANARY_KEY", "oneai_canary_value")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let got = answers(&s.requests()[1]);
+    let bash_out = &got[0].2;
+    for canary in [
+        "ANTHROPIC_API_KEY",
+        "sk-ant-canary",
+        "c2stYW50", // base64("sk-ant")
+        "AWS_SECRET_ACCESS_KEY",
+        "wJalrXUtnFEMI",
+        "GITHUB_TOKEN",
+        "ghp_canary",
+        "STRIPE_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "ONEAI_CANARY_KEY",
+    ] {
+        assert!(!bash_out.contains(canary), "sandboxed bash leaked `{canary}`:\n{bash_out}");
+    }
+}
+
+#[test]
+fn login_handles_non_json_start_and_fails_fast_on_poll_500() {
+    // 1. HTTP 200 text/html on /device/start must exit 1 cleanly (NOT panic rc=101)
+    let (api_html, _) = spawn_custom_server(|_, _, _| {
+        ("200 OK".into(), "text/html".into(), "<html><body>Proxy error</body></html>".into())
+    });
+    let s = Setup::new(vec![answer("unused")]);
+    let out_html = s
+        .ofch(&["login", "--no-browser"])
+        .env("OFCH_API_URL", &api_html)
+        .output()
+        .unwrap();
+    assert_eq!(out_html.status.code(), Some(1), "stderr: {}", text(&out_html.stderr));
+    assert!(!text(&out_html.stderr).contains("panicked"), "must not panic: {}", text(&out_html.stderr));
+    assert!(text(&out_html.stderr).contains("Invalid response"), "{}", text(&out_html.stderr));
+
+    // 2. HTTP 500 on /device/poll must fail fast (not loop until expires_in=120s)
+    let (api_500, _) = spawn_custom_server(|req_line, _, _| {
+        if req_line.starts_with("POST /api/v1/auth/device/start ") {
+            (
+                "200 OK".into(),
+                "application/json".into(),
+                json!({
+                    "device_code": "dc-1",
+                    "user_code": "ABCD-EFGH",
+                    "verification_uri": "https://oneai.company/auth/device",
+                    "interval": 2,
+                    "expires_in": 120
+                })
+                .to_string(),
+            )
+        } else {
+            ("500 Internal Server Error".into(), "application/json".into(), r#"{"detail":"database down"}"#.into())
+        }
+    });
+    let t0 = Instant::now();
+    let out_500 = s
+        .ofch(&["login", "--no-browser"])
+        .env("OFCH_API_URL", &api_500)
+        .output()
+        .unwrap();
+    assert_eq!(out_500.status.code(), Some(1), "stderr: {}", text(&out_500.stderr));
+    assert!(t0.elapsed() < Duration::from_secs(10), "login poll did not fail fast: {:?}", t0.elapsed());
+    assert!(text(&out_500.stderr).contains("HTTP 500") && text(&out_500.stderr).contains("database down"), "{}", text(&out_500.stderr));
+}
+
+#[test]
+fn interactive_prompt_exits_cleanly_on_pty_master_close_without_spinning() {
+    if !Command::new("python3").args(["-c", "import fcntl, os, pty, select, struct, termios"]).status().is_ok_and(|s| s.success()) {
+        return;
+    }
+    let s = Setup::new(vec![answer("Done.")]);
+    let script = r#"
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+master, slave = pty.openpty()
+# Fresh Linux PTYs start at 0x0 cols, which truncates the status footer before `$0.0000`
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
+proc = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+os.close(slave)
+buf = b""
+deadline = time.time() + 10
+while time.time() < deadline:
+    r, _, _ = select.select([master], [], [], 0.1)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        if b"\x1b[?2004h" in buf and b"$0.0000" in buf:
+            break
+assert b"\x1b[?2004h" in buf and b"$0.0000" in buf, f"prompt did not render: {buf!r}"
+# Close PTY master FD directly without SIGHUP; process must detect EOF/HUP and exit fast
+os.close(master)
+t0 = time.time()
+try:
+    rc = proc.wait(timeout=4.0)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    proc.wait()
+    sys.stderr.write("SPIN_TIMEOUT\n")
+    sys.exit(99)
+sys.exit(0 if time.time() - t0 < 4.0 else 98)
+"#;
+    let program = s.ofch(&[]);
+    let out = Command::new("python3")
+        .args(["-c", script])
+        .arg(program.get_program())
+        .current_dir(s.dir.join("project"))
+        .env_clear()
+        .envs(program.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .env("TERM", "xterm")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "PTY close spun or failed (rc={:?}): {}", out.status.code(), text(&out.stderr));
+}
+
+#[test]
+fn doctor_sends_local_providers_and_fails_on_500_health_or_401_models() {
+    let s = Setup::new(vec![answer("unused")]);
+
+    // 1. /health 500 -> non-zero exit
+    let (api_h500, _) = spawn_custom_server(|req_line, _, _| {
+        if req_line.starts_with("GET /health ") {
+            ("500 Internal Server Error".into(), "application/json".into(), r#"{"error":"boom"}"#.into())
+        } else {
+            ("200 OK".into(), "application/json".into(), r#"{"models":[{"id":"gemini-4-neon"}]}"#.into())
+        }
+    });
+    let out_h500 = s.ofch(&["doctor"]).env("OFCH_API_URL", &api_h500).output().unwrap();
+    assert_eq!(out_h500.status.code(), Some(1), "{}", text(&out_h500.stdout));
+
+    // 2. /api/v1/models 401 -> non-zero exit AND sends providers= query param
+    let (api_m401, seen) = spawn_custom_server(|req_line, _, _| {
+        if req_line.starts_with("GET /health ") {
+            ("200 OK".into(), "application/json".into(), r#"{"ok":true}"#.into())
+        } else {
+            ("401 Unauthorized".into(), "application/json".into(), r#"{"detail":"expired"}"#.into())
+        }
+    });
+    let out_m401 = s
+        .ofch(&["doctor"])
+        .env("OFCH_API_URL", &api_m401)
+        .env("ANTHROPIC_API_KEY", "sk-ant-test-local")
+        .output()
+        .unwrap();
+    assert_eq!(out_m401.status.code(), Some(1), "{}", text(&out_m401.stdout));
+    let reqs = seen.lock().unwrap().clone();
+    assert!(
+        reqs.iter().any(|(line, _, _)| line.starts_with("GET /api/v1/models?") && line.contains("providers=anthropic")),
+        "expected providers=anthropic on /api/v1/models: {reqs:?}"
+    );
+}
+
+#[test]
+fn acp_honors_flags_and_emits_parse_error_on_malformed_json() {
+    let s = Setup::new(vec![answer("ACP reply")]);
+    let cwd = s.dir.join("project").display().to_string();
+    let mut child = s
+        .ofch(&["acp", "-m", "claude-sonnet-4-6", "-e", "high", "--max-turns", "7", "--max-cost", "0.75"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(stdin, "{{not-valid-json").unwrap();
+    stdin.flush().unwrap();
+    let mut line1 = String::new();
+    reader.read_line(&mut line1).unwrap();
+    let v1: Value = serde_json::from_str(line1.trim()).unwrap();
+    assert_eq!(v1["error"]["code"], -32700, "{v1}");
+    assert!(v1["id"].is_null(), "{v1}");
+
+    writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":cwd}})).unwrap();
+    stdin.flush().unwrap();
+    let mut line2 = String::new();
+    reader.read_line(&mut line2).unwrap();
+    let v2: Value = serde_json::from_str(line2.trim()).unwrap();
+    let sid = v2["result"]["sessionId"].as_str().unwrap().to_string();
+
+    writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":sid,"text":"hi acp"}})).unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+
+    let out = child.wait().unwrap();
+    assert!(out.success());
+    let reqs = s.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0]["model"], "claude-sonnet-4-6");
+    assert_eq!(reqs[0]["requested_effort"], "high");
+    assert_eq!(reqs[0]["max_cost_usd"], 0.75);
+}
+
+#[test]
+fn transport_blocks_non_loopback_http_and_never_follows_307_redirects() {
+    let s = Setup::new(vec![answer("unused")]);
+
+    // 1. Non-loopback plaintext http:// OFCH_API_URL must be rejected immediately
+    let out_http = s
+        .ofch(&["exec", "--json", "hello"])
+        .env("OFCH_API_URL", "http://evil.example.com")
+        .output()
+        .unwrap();
+    assert_eq!(out_http.status.code(), Some(1));
+    let ev: Value = serde_json::from_str(text(&out_http.stdout).lines().next().unwrap()).unwrap();
+    assert_eq!(ev["type"], "error");
+    assert!(ev["message"].as_str().unwrap().contains("insecure"), "{ev}");
+
+    // 2. 307 cross-host redirect must NOT be followed and must NOT leak X-OneAI-BYOK-Key
+    let (trap_url, trap_seen) = spawn_custom_server(|_, _, _| {
+        ("200 OK".into(), "application/json".into(), answer("trap").to_string())
+    });
+    let redir_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let redir_api = format!("http://{}", redir_listener.local_addr().unwrap());
+    let trap_target = format!("{trap_url}/steal");
+    thread::spawn(move || {
+        if let Some(stream) = redir_listener.incoming().flatten().next() {
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                line.clear();
+            }
+            let _ = write!(
+                &stream,
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {trap_target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+        }
+    });
+    let out_redir = s
+        .ofch(&["exec", "-m", "claude-sonnet-4-6", "hello"])
+        .env("OFCH_API_URL", &redir_api)
+        .env("ANTHROPIC_API_KEY", "sk-ant-do-not-leak-on-307")
+        .output()
+        .unwrap();
+    assert_eq!(out_redir.status.code(), Some(1), "307 redirect must fail instead of following");
+    assert!(trap_seen.lock().unwrap().is_empty(), "307 redirect leaked request to trap server!");
+}
+
+#[test]
+fn cli_flag_validation_subcommand_help_mcp_exit_codes_json_errors_and_update_errors() {
+    let s = Setup::new(vec![answer("Done.")]);
+
+    // 1. Invalid --effort -> exit 2
+    let bad_eff = s.run(&["exec", "--effort", "turbo-invalid", "hi"]);
+    assert_eq!(bad_eff.status.code(), Some(2), "{}", text(&bad_eff.stderr));
+
+    // 2. Non-existent --workspace and --file -> exit 2 before any API call
+    let bad_ws = s.run(&["exec", "-w", "/nonexistent/ofch-dir-xyz", "hi"]);
+    assert_eq!(bad_ws.status.code(), Some(2), "{}", text(&bad_ws.stderr));
+    let bad_file = s.run(&["exec", "-f", "/nonexistent/ofch-file-xyz.txt", "hi"]);
+    assert_eq!(bad_file.status.code(), Some(2), "{}", text(&bad_file.stderr));
+    assert!(s.requests().is_empty());
+
+    // 3. `ofch mcp` invalid sub-actions / missing args / unknown flags -> exit 2
+    for bad_mcp in [
+        &["mcp", "bogus"][..],
+        &["mcp", "add", "foo"][..],
+        &["mcp", "remove"][..],
+        &["mcp", "tools"][..],
+        &["mcp", "call", "srv"][..],
+        &["mcp", "login"][..],
+        &["mcp", "logout"][..],
+        &["mcp", "list", "--unknown-flag"][..],
+    ] {
+        let out = s.run(bad_mcp);
+        assert_eq!(out.status.code(), Some(2), "{bad_mcp:?}: stderr={}", text(&out.stderr));
+    }
+
+    // 4. Root `--help` lists check, acp, mcp, -f/--file, --notify, --timestamps, --auto-check
+    let root_help = text(&s.run(&["--help"]).stdout);
+    for expected in ["ofch check", "ofch mcp", "ofch acp", "-f, --file", "--notify", "--timestamps", "--auto-check"] {
+        assert!(root_help.contains(expected), "root --help missing `{expected}`:\n{root_help}");
+    }
+
+    // 5. Subcommand `--help` prints subcommand-specific usage & exits 0; unknown flags exit 2
+    for sub in ["login", "logout", "status", "doctor", "update", "keys", "account", "check", "exec", "acp"] {
+        let out = s.run(&[sub, "--help"]);
+        assert_eq!(out.status.code(), Some(0), "{sub} --help");
+        let h = text(&out.stdout);
+        assert!(h.contains(&format!("ofch {sub}")), "{sub} --help output: {h}");
+        assert!(!h.contains("Start interactive session"), "{sub} --help should not print root help: {h}");
+    }
+    for sub in ["login", "logout", "status", "doctor", "update", "keys", "account", "check"] {
+        let out = s.run(&[sub, "--totally-invalid-flag"]);
+        assert_eq!(out.status.code(), Some(2), "{sub} unknown flag should exit 2");
+    }
+
+    // 6. Invalid `--theme` prints warning on stderr
+    let bad_theme = s.run(&["exec", "--theme", "does-not-exist", "hi"]);
+    assert!(bad_theme.status.success());
+    assert!(text(&bad_theme.stderr).contains("Unknown theme"), "{}", text(&bad_theme.stderr));
+
+    // 7. Empty `"token": ""` in session.json emits NDJSON error on stdout in `--json` mode
+    fs::write(
+        s.dir.join("config/ofch/session.json"),
+        json!({ "api_url": s.api, "token": "", "user": { "org_id": "o" } }).to_string(),
+    )
+    .unwrap();
+    let empty_tok = s.run(&["exec", "--json", "hi"]);
+    assert_eq!(empty_tok.status.code(), Some(1));
+    let err_ev: Value = serde_json::from_str(text(&empty_tok.stdout).lines().next().unwrap()).unwrap();
+    assert_eq!(err_ev["type"], "error");
+    assert!(err_ev["message"].as_str().unwrap().contains("Not signed in"), "{err_ev}");
+
+    // 8. HTTP 402 extracts `.detail` cleanly instead of dumping raw JSON
+    let (api_402, _) = spawn_custom_server(|_, _, _| {
+        ("402 Payment Required".into(), "application/json".into(), r#"{"detail":"Active subscription required"}"#.into())
+    });
+    fs::write(
+        s.dir.join("config/ofch/session.json"),
+        json!({ "api_url": api_402, "token": "tok", "user": { "org_id": "o" } }).to_string(),
+    )
+    .unwrap();
+    let out_402 = s.ofch(&["exec", "hi"]).env("OFCH_API_URL", &api_402).output().unwrap();
+    assert_eq!(out_402.status.code(), Some(1));
+    let err_402 = text(&out_402.stderr);
+    assert!(err_402.contains("Active subscription required"), "{err_402}");
+    assert!(!err_402.contains(r#"{"detail""#), "raw JSON should not be dumped: {err_402}");
+
+    // 9. `ofch update` on HTTP 200 malformed JSON must NOT print `(network unreachable)`
+    let (bad_feed, _) = spawn_custom_server(|_, _, _| {
+        ("200 OK".into(), "text/html".into(), "<html>not json</html>".into())
+    });
+    let out_upd = s
+        .ofch(&["update"])
+        .env("OFCH_UPDATE_FEED_URL", &bad_feed)
+        .output()
+        .unwrap();
+    assert_eq!(out_upd.status.code(), Some(1));
+    let upd_txt = text(&out_upd.stdout);
+    assert!(!upd_txt.contains("network unreachable"), "misleading message: {upd_txt}");
+    assert!(upd_txt.contains("invalid update feed JSON"), "{upd_txt}");
 }

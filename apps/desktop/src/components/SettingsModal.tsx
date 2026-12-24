@@ -57,6 +57,8 @@ export function SettingsModal({
       font_sans: settings.font_sans,
       font_mono: settings.font_mono,
       ui_density: settings.ui_density,
+      trust_mode: settings.trust_mode,
+      cloud_use_managed_llm: settings.cloud_use_managed_llm,
     }));
   }, [
     settings.theme,
@@ -65,6 +67,8 @@ export function SettingsModal({
     settings.font_sans,
     settings.font_mono,
     settings.ui_density,
+    settings.trust_mode,
+    settings.cloud_use_managed_llm,
   ]);
 
   async function handleSave() {

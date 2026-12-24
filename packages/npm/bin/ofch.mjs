@@ -557,6 +557,13 @@ function apiBaseUrl() {
   return (process.env.OFCH_API_URL || DEFAULT_API_URL).replace(/\/+$/, "");
 }
 
+function effectiveApiBaseUrl(sess = null) {
+  const envUrl = String(process.env.OFCH_API_URL || "").trim().replace(/\/+$/, "");
+  if (envUrl) return envUrl;
+  const sessUrl = String(sess?.api_url || "").trim().replace(/\/+$/, "");
+  return sessUrl || DEFAULT_API_URL;
+}
+
 function sessionPath() {
   return path.join(configDir(), "session.json");
 }
@@ -584,6 +591,40 @@ function clearSession() {
   } catch {
     return false;
   }
+}
+
+async function revokeAndClearSession() {
+  const s = loadSession();
+  const token = String(s?.token || "").trim();
+  if (token) {
+    const base = effectiveApiBaseUrl(s);
+    const reqPath = "/api/v1/auth/logout";
+    const bodyBuf = Buffer.from("{}");
+    const headers = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${token}`,
+      "X-OneAI-Client-Version": VERSION,
+    };
+    const signingKey = String(s?.signing_key || "").trim();
+    if (signingKey) {
+      const sig = signRequest("POST", reqPath, bodyBuf, signingKey);
+      headers["X-OneAI-Timestamp"] = sig.timestamp;
+      headers["X-OneAI-Nonce"] = sig.nonce;
+      headers["X-OneAI-Signature"] = sig.signature;
+    }
+    try {
+      await fetch(`${base}${reqPath}`, {
+        method: "POST",
+        headers,
+        body: bodyBuf,
+        redirect: "error",
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch {
+      // Offline best-effort revocation; always clear local session below.
+    }
+  }
+  return clearSession();
 }
 
 // --- Local CLI Session Persistence (for `ofch -c` / `--resume`) ---
@@ -937,9 +978,18 @@ function orgVaultSummary(org) {
   const prov = org?.providers || {};
   const active = [];
   const vtx = prov.vertex;
-  const vtxHasWif = Boolean(vtx?.wif_configured || String(vtx?.wif_provider || "").trim());
+  const vtxWifConfigured = Boolean(vtx?.wif_configured);
+  const vtxHasWif = vtxWifConfigured || Boolean(String(vtx?.wif_provider || "").trim());
   const vtxProject = String(vtx?.project || "").trim();
-  if (vtx?.enabled && ((vtxHasWif && vtxProject) || vtx?.sa_configured)) active.push("vertex");
+  const vtxHasSa = Boolean(vtx?.sa_configured);
+  const vtxMode = String(vtx?.auth_mode || "").trim().toLowerCase();
+  const vtxUsesWif =
+    (vtxMode === "wif" && vtxHasWif) ||
+    (vtxMode !== "sa_json" && vtxHasWif && !vtxHasSa) ||
+    (!vtxHasSa && vtxHasWif);
+  if (vtx?.enabled && ((vtxUsesWif && (vtxWifConfigured || Boolean(vtxProject))) || vtxHasSa)) {
+    active.push("vertex");
+  }
   if (prov.gemini?.enabled && prov.gemini?.key_configured) active.push("gemini");
   if (prov.anthropic?.enabled && prov.anthropic?.key_configured) active.push("anthropic");
   if (prov.openai?.enabled && prov.openai?.key_configured) active.push("openai");
@@ -950,14 +1000,26 @@ function orgVaultSummary(org) {
 }
 
 function providerForModel(model) {
-  const m = String(model || "").toLowerCase();
-  if (m.startsWith("anthropic.") || m.startsWith("us.anthropic.") || m.startsWith("eu.anthropic.") || m.startsWith("amazon.")) {
+  const m = String(model || "").trim().toLowerCase();
+  if (m.startsWith("vertex/")) {
+    return "vertex";
+  }
+  if (
+    m.startsWith("anthropic.") ||
+    m.startsWith("us.anthropic.") ||
+    m.startsWith("eu.anthropic.") ||
+    m.startsWith("apac.anthropic.") ||
+    m.startsWith("global.anthropic.") ||
+    m.startsWith("amazon.") ||
+    m.startsWith("us.amazon.") ||
+    m.startsWith("eu.amazon.")
+  ) {
     return "bedrock";
   }
-  if (m.includes("claude") || m.includes("opus") || m.includes("sonnet") || m.includes("haiku")) {
+  if (m.startsWith("claude-") || m.includes("opus") || m.includes("sonnet") || m.includes("haiku")) {
     return "anthropic";
   }
-  if (m.startsWith("gpt") || m.startsWith("o3") || m.startsWith("o4")) {
+  if (m.startsWith("gpt-") || m.startsWith("o3") || m.startsWith("o4")) {
     return "openai";
   }
   return "vertex";
@@ -967,6 +1029,7 @@ function resolveByokHeaders(model, org = null) {
   const keys = loadLocalKeys();
   const prov = providerForModel(model);
   const vaultProviders = orgVaultSummary(org);
+  const explicitVertex = String(model || "").trim().toLowerCase().startsWith("vertex/");
 
   if (prov === "anthropic") {
     const k = (process.env.ANTHROPIC_API_KEY || keys.anthropic_api_key || "").trim();
@@ -981,7 +1044,7 @@ function resolveByokHeaders(model, org = null) {
   if (prov === "bedrock") {
     const k = (process.env.AWS_BEARER_TOKEN_BEDROCK || process.env.BEDROCK_API_KEY || keys.bedrock_api_key || "").trim();
     if (k) {
-      const reg = (process.env.AWS_REGION || keys.bedrock_region || "us-east-1").trim();
+      const reg = (process.env.AWS_REGION || process.env.BEDROCK_REGION || keys.bedrock_region || "us-east-1").trim();
       return {
         "X-OneAI-BYOK-Provider": "bedrock",
         "X-OneAI-BYOK-Key": k,
@@ -992,14 +1055,19 @@ function resolveByokHeaders(model, org = null) {
   }
 
   // Gemini / Vertex AI:
-  // 1. Explicit GEMINI_API_KEY (env or saved)
-  const gemKey = (process.env.GEMINI_API_KEY || keys.gemini_api_key || "").trim();
-  if (gemKey) {
-    return { "X-OneAI-BYOK-Provider": "gemini", "X-OneAI-BYOK-Key": gemKey };
+  // 1. Explicit GEMINI_API_KEY (never for explicit `vertex/*` models!)
+  if (!explicitVertex) {
+    const gemKey = (process.env.GEMINI_API_KEY || keys.gemini_api_key || "").trim();
+    if (gemKey) {
+      return { "X-OneAI-BYOK-Provider": "gemini", "X-OneAI-BYOK-Key": gemKey };
+    }
   }
-  // 2. If Org Vault already has Vertex or Gemini configured and no explicit local vertex_project override, use Org Vault
+  // 2. If Org Vault covers this model and no explicit local vertex_project override, use Org Vault
   const explicitProject = (keys.vertex_project || process.env.VERTEX_PROJECT || "").trim();
-  if (!explicitProject && (vaultProviders.includes("vertex") || vaultProviders.includes("gemini"))) {
+  const orgCoversModel = explicitVertex
+    ? vaultProviders.includes("vertex")
+    : vaultProviders.includes("vertex") || vaultProviders.includes("gemini");
+  if (!explicitProject && orgCoversModel) {
     return {};
   }
   // 3. Auto-detect local gcloud Vertex AI auth (zero API key needed!)
@@ -1155,7 +1223,7 @@ async function cmdKeys() {
 
 function printAccount() {
   const sData = loadSession();
-  const base = (sData?.api_url || apiBaseUrl()).replace(/\/+$/, "");
+  const base = effectiveApiBaseUrl(sData);
   const adminUrl = `${base}/admin`;
   if (!sData?.token) {
     console.log(`${amber("○")} Not signed in.`);
@@ -1315,7 +1383,7 @@ async function cmdLogin({ noBrowser = false } = {}) {
 
 async function cmdDoctor() {
   const sess = loadSession();
-  const base = (sess?.api_url || apiBaseUrl()).replace(/\/+$/, "");
+  const base = effectiveApiBaseUrl(sess);
   const cwd = process.cwd();
   const git = getGitInfo(cwd);
   const ok = (lbl, detail) => console.log(`  ${accent("✓")} ${bold(lbl.padEnd(18))} ${detail}`);
@@ -1484,7 +1552,7 @@ async function runTurns(prompt, opts, state, signal) {
     else console.error(`${red("✗", USE_ERR_COLOR)} Not signed in. Run ${bold("ofch login", USE_ERR_COLOR)} first.`);
     return "failed";
   }
-  const base = (sess.api_url || apiBaseUrl()).replace(/\/+$/, "");
+  const base = effectiveApiBaseUrl(sess);
   const { cwd, model, effort } = sessionMeta(opts);
   const maxTurns = opts.maxTurns || DEFAULT_MAX_TURNS;
   const maxCost = opts.maxCost ?? null;
@@ -1992,7 +2060,7 @@ const FALLBACK_MODELS = [
 
 async function fetchAllowedModels(sess, strict = false) {
   if (!sess?.token) return strict ? null : FALLBACK_MODELS;
-  const base = (sess.api_url || apiBaseUrl()).replace(/\/+$/, "");
+  const base = effectiveApiBaseUrl(sess);
   const orgId = encodeURIComponent(sess.user?.org_id || sess.org?.id || "");
   const qs = orgId ? `?org_id=${orgId}` : "";
   try {
@@ -2401,10 +2469,16 @@ function activeProviderLabel(model, org = null) {
   }
 
   // Gemini / Vertex
-  if (process.env.GEMINI_API_KEY) return `${accent("Gemini API")} ${dim("(env GEMINI_API_KEY)")}`;
-  if (keys.gemini_api_key) return `${accent("Gemini API")} ${dim("(local key)")}`;
+  const explicitVertex = String(model || "").trim().toLowerCase().startsWith("vertex/");
+  if (!explicitVertex) {
+    if (process.env.GEMINI_API_KEY) return `${accent("Gemini API")} ${dim("(env GEMINI_API_KEY)")}`;
+    if (keys.gemini_api_key) return `${accent("Gemini API")} ${dim("(local key)")}`;
+  }
   const explicitProject = (keys.vertex_project || process.env.VERTEX_PROJECT || "").trim();
-  if (!explicitProject && (vaultProviders.includes("vertex") || vaultProviders.includes("gemini"))) {
+  const orgCoversModel = explicitVertex
+    ? vaultProviders.includes("vertex")
+    : vaultProviders.includes("vertex") || vaultProviders.includes("gemini");
+  if (!explicitProject && orgCoversModel) {
     const v = vaultProviders.includes("vertex") ? "Vertex AI" : "Gemini API";
     return `${accent(v)} ${dim("(Org Vault)")}`;
   }
@@ -2610,7 +2684,7 @@ async function cmdInteractive(opts, initialRecord = null) {
       continue;
     }
     if (line === "/logout") {
-      console.log(clearSession() ? `${accent("✓")} Logged out.\n` : dim("  No active session.\n"));
+      console.log((await revokeAndClearSession()) ? `${accent("✓")} Logged out.\n` : dim("  No active session.\n"));
       sess = null;
       allowedModels = FALLBACK_MODELS;
       continue;
@@ -2688,7 +2762,7 @@ async function cmdInteractive(opts, initialRecord = null) {
 
 function printStatus() {
   const sData = loadSession();
-  const base = (sData?.api_url || apiBaseUrl()).replace(/\/+$/, "");
+  const base = effectiveApiBaseUrl(sData);
   if (!sData?.token) {
     console.log(`${amber("○")} Not signed in ${dim(`(API: ${base})`)}`);
     console.log(dim(`  Run ${bold("ofch login")} to authenticate.`));
@@ -2805,7 +2879,7 @@ async function main() {
     return;
   }
   if (args[0] === "logout") {
-    console.log(clearSession() ? `${accent("✓")} Logged out.` : dim("No active session."));
+    console.log((await revokeAndClearSession()) ? `${accent("✓")} Logged out.` : dim("No active session."));
     return;
   }
   if (args[0] === "status") {

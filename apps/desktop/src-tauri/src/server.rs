@@ -26,12 +26,12 @@ use crate::remote::{
     RemoteBridge,
 };
 use crate::skills::discover_skills;
-use crate::store::{atomic_write_json, expand_tilde, random_hex, safe_read_json, utc_now_iso, DeskStore};
+use crate::store::{atomic_write_json, expand_tilde, open_inside, random_hex, safe_read_json, utc_now_iso, DeskStore};
 use crate::transport::{CloudApiError, CloudClient};
 use crate::voice::VoiceRelay;
 use async_stream::stream;
 use axum::extract::ws::{Message as WsMsg, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as AxPath, Query, Request, State};
+use axum::extract::{Extension, Path as AxPath, Query, Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -47,6 +47,7 @@ use sha2::Sha256;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -136,9 +137,11 @@ impl AppState {
                 }
             }
         }
-        if let Ok(Some(fetched)) = self.cloud.fetch_models(&settings).await {
-            if let Ok(mut g) = self.cached_models.lock() {
-                *g = Some((Instant::now() + Duration::from_secs(300), fetched.clone()));
+        if let Ok(Some((fetched, cacheable))) = self.cloud.fetch_models_with_meta(&settings).await {
+            if cacheable {
+                if let Ok(mut g) = self.cached_models.lock() {
+                    *g = Some((Instant::now() + Duration::from_secs(300), fetched.clone()));
+                }
             }
             return Some(fetched);
         }
@@ -342,7 +345,7 @@ fn is_loopback_host(host: &str) -> bool {
 
 async fn ipc_auth_middleware(
     State(state): State<Arc<AppState>>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     if req.method() == Method::OPTIONS {
@@ -390,6 +393,7 @@ async fn ipc_auth_middleware(
     let supplied = if !hdr_tok.is_empty() { hdr_tok } else { &query_tok };
 
     if !supplied.is_empty() && ct_eq(supplied, &state.ipc_token) {
+        req.extensions_mut().insert(IpcAuthScope { full_ipc: true });
         return next.run(req).await;
     }
 
@@ -401,6 +405,7 @@ async fn ipc_auth_middleware(
         if !name.trim().is_empty() && !atok.is_empty() {
             let expected = state.artifact_token_for(tid, &name);
             if ct_eq(&atok, &expected) {
+                req.extensions_mut().insert(IpcAuthScope { full_ipc: false });
                 return next.run(req).await;
             }
         }
@@ -422,6 +427,7 @@ async fn ipc_auth_middleware(
             .unwrap_or("");
         let expected = state.browser_token_for(tid);
         if !btok.is_empty() && ct_eq(btok, &expected) {
+            req.extensions_mut().insert(IpcAuthScope { full_ipc: false });
             return next.run(req).await;
         }
     }
@@ -442,6 +448,7 @@ async fn ipc_auth_middleware(
             .unwrap_or("");
         let expected = state.timer_token_for(tid);
         if !ttok.is_empty() && ct_eq(ttok, &expected) {
+            req.extensions_mut().insert(IpcAuthScope { full_ipc: false });
             return next.run(req).await;
         }
     }
@@ -626,7 +633,16 @@ async fn h_get_settings(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(Value::Object(state.store.get_settings(true)))
 }
 
-async fn h_patch_settings(State(state): State<Arc<AppState>>, Json(patch): Json<Map<String, Value>>) -> Json<Value> {
+#[derive(Clone, Copy, Debug)]
+struct IpcAuthScope {
+    full_ipc: bool,
+}
+
+async fn h_patch_settings(State(state): State<Arc<AppState>>, Json(patch): Json<Map<String, Value>>) -> Response {
+    let updated = match state.store.try_update_settings(&patch) {
+        Ok(u) => u,
+        Err(msg) => return err_resp(StatusCode::BAD_REQUEST, msg),
+    };
     let touches_remote = patch.contains_key("remote_enabled")
         || patch.contains_key("remote_relay_url")
         || patch.contains_key("cloud_token");
@@ -644,7 +660,6 @@ async fn h_patch_settings(State(state): State<Arc<AppState>>, Json(patch): Json<
     {
         state.invalidate_models_cache();
     }
-    let updated = state.store.update_settings(&patch);
     if let Some(trust_on) = patch.get("trust_mode").and_then(|v| v.as_bool()) {
         for ctrl in state.active_runs.lock().unwrap().values() {
             ctrl.set_trust_mode(trust_on);
@@ -656,7 +671,7 @@ async fn h_patch_settings(State(state): State<Arc<AppState>>, Json(patch): Json<
     if touches_remote {
         state.remote.notify_change();
     }
-    Json(Value::Object(updated))
+    Json(Value::Object(updated)).into_response()
 }
 
 async fn h_reload_themes(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -2301,6 +2316,30 @@ async fn h_fork_thread(
     let Some(mut src) = state.store.get_thread(&thread_id) else {
         return err_resp(StatusCode::NOT_FOUND, "Thread not found");
     };
+    let src_sess = state.store.session_dir_for(&thread_id);
+    let read_arr = |name: &str| match safe_read_json(&src_sess.join(name), json!([])) {
+        Value::Array(a) => a,
+        _ => Vec::new(),
+    };
+    let history = read_arr("ui_history.json");
+    let max_history_turn = history
+        .iter()
+        .filter(|h| h.get("kind").and_then(|v| v.as_str()) == Some("turn"))
+        .filter_map(|h| h.get("turn").and_then(|v| v.as_u64()))
+        .max()
+        .unwrap_or(0);
+    let max_turn = max_history_turn.max(src.get("turns").and_then(|v| v.as_u64()).unwrap_or(0));
+    if req.turn == 0 || req.turn > max_turn {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            if max_turn == 0 {
+                "Thread has no completed turns to fork from.".into()
+            } else {
+                format!("Invalid fork turn {} (must be between 1 and {})", req.turn, max_turn)
+            },
+        );
+    }
+
     let new_id = format!("thr-{}", random_hex(4));
     let now = utc_now_iso();
     let old_title = src.get("title").and_then(|v| v.as_str()).unwrap_or("Thread").to_string();
@@ -2312,13 +2351,7 @@ async fn h_fork_thread(
     src["created_at"] = Value::String(now.clone());
     src["updated_at"] = Value::String(now);
 
-    let src_sess = state.store.session_dir_for(&thread_id);
     let dst_sess = state.store.session_dir_for(&new_id);
-    let read_arr = |name: &str| match safe_read_json(&src_sess.join(name), json!([])) {
-        Value::Array(a) => a,
-        _ => Vec::new(),
-    };
-    let history = read_arr("ui_history.json");
     let full_len = history.len();
     let (contents, history) = truncate_for_fork(read_arr("transcript.json"), history, req.turn);
     if history.len() == full_len {
@@ -2487,7 +2520,8 @@ async fn h_thread_diff(State(state): State<Arc<AppState>>, AxPath(thread_id): Ax
     let ws = PathBuf::from(t.get("workspace_path").and_then(|v| v.as_str()).unwrap_or("."));
     let base_sha = t.get("base_sha").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let wrap = state.git_wrap();
-    let payload = tokio::task::spawn_blocking(move || get_workspace_diff(&ws, &base_sha, &wrap))
+    let data_dir = state.store.data_dir.clone();
+    let payload = tokio::task::spawn_blocking(move || get_workspace_diff(&ws, &base_sha, &wrap, &data_dir))
         .await
         .unwrap_or_else(|_| crate::models::DiffPayload {
             is_git: false,
@@ -2629,10 +2663,20 @@ async fn h_thread_terminal(
         return err_resp(StatusCode::NOT_FOUND, "Thread not found");
     };
     let sess = state.store.session_dir_for(&thread_id);
+    let sess_root = fs::canonicalize(&sess).unwrap_or_else(|_| sess.clone());
+    let read_sess_file = |name: &str| -> Option<String> {
+        let p = sess.join(name);
+        if fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            return None;
+        }
+        let mut f = open_inside(&sess_root, &p, fs::OpenOptions::new().read(true)).ok()?;
+        let mut buf = String::new();
+        f.read_to_string(&mut buf).ok()?;
+        Some(buf)
+    };
     let text = match q.tab.as_str() {
         "shell" => {
-            let sl = sess.join("shell.log");
-            if let Ok(s) = fs::read_to_string(&sl) {
+            if let Some(s) = read_sess_file("shell.log") {
                 s.chars().rev().take(24000).collect::<String>().chars().rev().collect()
             } else {
                 format!(
@@ -2653,12 +2697,15 @@ async fn h_thread_terminal(
                 format!("session/logs/\n{}", names.into_iter().map(|n| format!("  {n}")).collect::<Vec<_>>().join("\n"))
             }
         }
-        "events" => fs::read_to_string(sess.join("events.jsonl"))
+        "events" => read_sess_file("events.jsonl")
             .map(|s| s.chars().rev().take(12000).collect::<String>().chars().rev().collect())
-            .unwrap_or_else(|_| "(no events yet)".into()),
+            .unwrap_or_else(|| "(no events yet)".into()),
         _ => {
             let mut lines = Vec::new();
-            if let Value::Array(hist) = safe_read_json(&sess.join("ui_history.json"), json!([])) {
+            let parsed_hist = read_sess_file("ui_history.json")
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .unwrap_or_else(|| json!([]));
+            if let Value::Array(hist) = parsed_hist {
                 for item in hist {
                     if item.get("kind").and_then(|v| v.as_str()) == Some("turn") {
                         if let Some(tools) = item.get("tools").and_then(|v| v.as_array()) {
@@ -2888,17 +2935,59 @@ struct BrowserActionReq {
 async fn h_browser_action(
     State(state): State<Arc<AppState>>,
     AxPath(thread_id): AxPath<String>,
+    auth_scope: Option<Extension<IpcAuthScope>>,
     Json(req): Json<BrowserActionReq>,
 ) -> Response {
     if state.store.get_thread(&thread_id).is_none() {
         return err_resp(StatusCode::NOT_FOUND, "Thread not found");
+    }
+    let act = req.action.trim().to_lowercase();
+    let is_known_action = matches!(
+        act.as_str(),
+        "status"
+            | "close"
+            | "manual_auth"
+            | "resume_auth"
+            | "set_mode"
+            | "open"
+            | "snapshot"
+            | "click"
+            | "fill"
+            | "type"
+            | "key"
+            | "press"
+            | "scroll"
+            | "back"
+            | "forward"
+            | "reload"
+            | "eval"
+            | "screenshot"
+            | "console"
+    );
+    if !is_known_action {
+        return err_resp(StatusCode::BAD_REQUEST, format!("Unknown browser action: {}", req.action));
+    }
+    if act == "manual_auth" && !auth_scope.map(|s| s.0.full_ipc).unwrap_or(false) {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "manual_auth is UI-only and requires full X-OneAI-IPC-Token authentication.",
+        );
     }
     let sess = state
         .browser_mgr
         .get_or_create(&thread_id, state.store.session_dir_for(&thread_id));
     match sess.execute(&req.action, &req.params).await {
         Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => {
+            if e.starts_with("Unknown browser action:")
+                || e.starts_with("Blocked ")
+                || e.starts_with("Invalid browser URL")
+            {
+                err_resp(StatusCode::BAD_REQUEST, e)
+            } else {
+                err_resp(StatusCode::INTERNAL_SERVER_ERROR, e)
+            }
+        }
     }
 }
 
@@ -3215,7 +3304,7 @@ async fn h_remote_pair(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
-async fn h_remote_toggle(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Json<Value> {
+async fn h_remote_toggle(State(state): State<Arc<AppState>>, Json(body): Json<Value>) -> Response {
     let mut patch = Map::new();
     if let Some(en) = body.get("enabled").and_then(|v| v.as_bool()) {
         patch.insert("remote_enabled".into(), json!(en));
@@ -3223,15 +3312,20 @@ async fn h_remote_toggle(State(state): State<Arc<AppState>>, Json(body): Json<Va
     if let Some(url) = body.get("relay_url").and_then(|v| v.as_str()) {
         let trimmed = url.trim().trim_end_matches('/');
         if !trimmed.is_empty() {
+            if let Err(msg) = crate::remote::validate_relay_url(trimmed) {
+                return err_resp(StatusCode::BAD_REQUEST, msg);
+            }
             patch.insert("remote_relay_url".into(), Value::String(trimmed.to_string()));
         }
     }
     if !patch.is_empty() {
-        state.store.update_settings(&patch);
+        if let Err(msg) = state.store.try_update_settings(&patch) {
+            return err_resp(StatusCode::BAD_REQUEST, msg);
+        }
         state.remote.notify_change();
     }
     let settings = state.store.get_settings(false);
-    Json(state.remote.status_json(&settings))
+    Json(state.remote.status_json(&settings)).into_response()
 }
 
 async fn h_remote_devices(State(state): State<Arc<AppState>>) -> Response {
@@ -5473,6 +5567,114 @@ mod tests {
         assert_eq!(health_on["cost_caps_enabled"], json!(true));
         assert_eq!(health_on["daily_cost_cap_usd"], json!(20.0));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_thread_terminal_blocks_symlinked_shell_log_and_events_jsonl() {
+        use axum::body::to_bytes;
+
+        let tmp = std::env::temp_dir().join(format!("oneai-term-sym-{}", random_hex(4)));
+        let state = AppState::new(Some(tmp.clone()), random_hex(32), "http://127.0.0.1:0".into());
+        state.store.save_thread(json!({ "id": "thr-sym", "title": "T", "workspace_path": tmp.to_string_lossy() }));
+        let sess = state.store.session_dir_for("thr-sym");
+        let secret = tmp.join(".secrets.json");
+        fs::write(&secret, r#"{"cloud_token":"CANARY_TERMINAL_SECRET_4242"}"#).unwrap();
+
+        std::os::unix::fs::symlink(&secret, sess.join("shell.log")).unwrap();
+        std::os::unix::fs::symlink(&secret, sess.join("events.jsonl")).unwrap();
+
+        for tab in ["shell", "events"] {
+            let resp = h_thread_terminal(
+                State(state.clone()),
+                AxPath("thr-sym".into()),
+                Query(TerminalQuery { tab: tab.into() }),
+            )
+            .await;
+            let body = to_bytes(resp.into_body(), 1024 * 64).await.unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(
+                !text.contains("CANARY_TERMINAL_SECRET_4242"),
+                "h_thread_terminal tab={tab} leaked symlink target: {text}"
+            );
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_security_and_validation_http_status_codes() {
+        let tmp = std::env::temp_dir().join(format!("oneai-http-val-{}", random_hex(4)));
+        let ipc_tok = random_hex(32);
+        let state = AppState::new(Some(tmp.clone()), ipc_tok.clone(), "http://127.0.0.1:0".into());
+        state.store.save_thread(json!({ "id": "thr-v", "title": "V", "turns": 2 }));
+        let sess = state.store.session_dir_for("thr-v");
+        fs::write(
+            sess.join("ui_history.json"),
+            r#"[{"kind":"turn","turn":1},{"kind":"turn","turn":2}]"#,
+        )
+        .unwrap();
+
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let http = crate::transport::build_standard_local_client(5);
+        let base = format!("http://{addr}");
+
+        // 1. PATCH /api/settings returns 400 on invalid vertex_location, vertex_project, bedrock_region
+        for payload in [
+            json!({ "vertex_location": "attacker.example?" }),
+            json!({ "vertex_project": "proj/../../evil#" }),
+            json!({ "bedrock_region": "attacker.example#" }),
+            json!({ "remote_relay_url": "http://evil.example/relay" }),
+        ] {
+            let r = http
+                .patch(format!("{base}/api/settings"))
+                .header("x-oneai-ipc-token", &ipc_tok)
+                .json(&payload)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 400, "expected 400 for {payload}");
+        }
+
+        // 2. POST /api/threads/:id/browser/action returns 400 (not 500) on unknown action
+        let r_unk = http
+            .post(format!("{base}/api/threads/thr-v/browser/action"))
+            .header("x-oneai-ipc-token", &ipc_tok)
+            .json(&json!({ "action": "totally_unknown_action" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_unk.status().as_u16(), 400);
+
+        // 3. manual_auth rejected (403) when authenticated with agent's scoped browser token
+        let btok = state.browser_token_for("thr-v");
+        let r_ma = http
+            .post(format!("{base}/api/threads/thr-v/browser/action"))
+            .header("x-oneai-browser-token", &btok)
+            .json(&json!({ "action": "manual_auth" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ma.status().as_u16(), 403);
+
+        // 4. POST /api/threads/:id/fork returns 400 on out-of-range turn (0 or 999)
+        for bad_turn in [0u64, 999u64] {
+            let r_fork = http
+                .post(format!("{base}/api/threads/thr-v/fork"))
+                .header("x-oneai-ipc-token", &ipc_tok)
+                .json(&json!({ "turn": bad_turn }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r_fork.status().as_u16(), 400, "turn={bad_turn} must return 400");
+        }
+
+        srv.abort();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

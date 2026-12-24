@@ -1,8 +1,10 @@
 //! Terminal UI, halftone matrix art, markdown & responsive table rendering,
 //! arrow-key pickers, and raw-mode live slash-command prompt for OFCH CLI.
 
+#[cfg(not(unix))]
+use crossterm::event;
 use crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+    DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
 };
 use crate::config::UndoPlan;
 use crossterm::execute;
@@ -799,6 +801,311 @@ pub struct MenuItem {
     pub meta: String,
 }
 
+#[cfg(unix)]
+fn unix_input_buf() -> &'static Mutex<Vec<u8>> {
+    static BUF: std::sync::OnceLock<Mutex<Vec<u8>>> = std::sync::OnceLock::new();
+    BUF.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(unix)]
+fn key_ev(code: KeyCode, modifiers: KeyModifiers) -> Event {
+    Event::Key(KeyEvent::new(code, modifiers))
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq)]
+enum ParseStep {
+    Event(Event),
+    Skip,
+    NeedMore,
+    BareEsc,
+}
+
+#[cfg(unix)]
+fn parse_unix_event(buf: &mut Vec<u8>, allow_bare_esc: bool) -> ParseStep {
+    if buf.is_empty() {
+        return ParseStep::NeedMore;
+    }
+    let b0 = buf[0];
+    if b0 == 0x1b {
+        if buf.len() == 1 {
+            if allow_bare_esc {
+                buf.remove(0);
+                return ParseStep::Event(key_ev(KeyCode::Esc, KeyModifiers::NONE));
+            }
+            return ParseStep::BareEsc;
+        }
+        if buf[1] == b'[' {
+            // Bracketed paste: ESC [ 200 ~ ... ESC [ 201 ~
+            const PASTE_START: &[u8] = b"\x1b[200~";
+            const PASTE_END: &[u8] = b"\x1b[201~";
+            if buf.starts_with(PASTE_START) {
+                if let Some(rel_end) = buf[PASTE_START.len()..]
+                    .windows(PASTE_END.len())
+                    .position(|w| w == PASTE_END)
+                {
+                    let end_idx = PASTE_START.len() + rel_end;
+                    let pasted = String::from_utf8_lossy(&buf[PASTE_START.len()..end_idx]).into_owned();
+                    buf.drain(..end_idx + PASTE_END.len());
+                    return ParseStep::Event(Event::Paste(pasted));
+                }
+                return ParseStep::NeedMore;
+            }
+            if PASTE_START.starts_with(buf) {
+                return ParseStep::NeedMore;
+            }
+            // Standard CSI sequence: ESC [ <params 0x20..=0x3f>* <final 0x40..=0x7e>
+            if let Some(fin_rel) = buf[2..].iter().position(|&b| (0x40..=0x7e).contains(&b)) {
+                let fin_idx = 2 + fin_rel;
+                let seq: Vec<u8> = buf.drain(..=fin_idx).collect();
+                let body = &seq[2..];
+                let ev = match body {
+                    b"A" => Some(key_ev(KeyCode::Up, KeyModifiers::NONE)),
+                    b"B" => Some(key_ev(KeyCode::Down, KeyModifiers::NONE)),
+                    b"C" => Some(key_ev(KeyCode::Right, KeyModifiers::NONE)),
+                    b"D" => Some(key_ev(KeyCode::Left, KeyModifiers::NONE)),
+                    b"H" | b"1~" | b"7~" => Some(key_ev(KeyCode::Home, KeyModifiers::NONE)),
+                    b"F" | b"4~" | b"8~" => Some(key_ev(KeyCode::End, KeyModifiers::NONE)),
+                    b"3~" => Some(key_ev(KeyCode::Delete, KeyModifiers::NONE)),
+                    _ => None,
+                };
+                return match ev {
+                    Some(e) => ParseStep::Event(e),
+                    None => ParseStep::Skip,
+                };
+            }
+            if buf.len() > 32 {
+                buf.drain(..2);
+                return ParseStep::Skip;
+            }
+            return ParseStep::NeedMore;
+        }
+        if buf[1] == b'O' {
+            if buf.len() < 3 {
+                return ParseStep::NeedMore;
+            }
+            let code = buf[2];
+            buf.drain(..3);
+            let ev = match code {
+                b'A' => Some(key_ev(KeyCode::Up, KeyModifiers::NONE)),
+                b'B' => Some(key_ev(KeyCode::Down, KeyModifiers::NONE)),
+                b'C' => Some(key_ev(KeyCode::Right, KeyModifiers::NONE)),
+                b'D' => Some(key_ev(KeyCode::Left, KeyModifiers::NONE)),
+                b'H' => Some(key_ev(KeyCode::Home, KeyModifiers::NONE)),
+                b'F' => Some(key_ev(KeyCode::End, KeyModifiers::NONE)),
+                _ => None,
+            };
+            return match ev {
+                Some(e) => ParseStep::Event(e),
+                None => ParseStep::Skip,
+            };
+        }
+        // Unknown Alt/ESC pair: emit Esc if bare allowed, or skip ESC + next byte
+        buf.remove(0);
+        return ParseStep::Event(key_ev(KeyCode::Esc, KeyModifiers::NONE));
+    }
+
+    match b0 {
+        b'\r' | b'\n' => {
+            buf.remove(0);
+            ParseStep::Event(key_ev(KeyCode::Enter, KeyModifiers::NONE))
+        }
+        b'\t' => {
+            buf.remove(0);
+            ParseStep::Event(key_ev(KeyCode::Tab, KeyModifiers::NONE))
+        }
+        0x7f | 0x08 => {
+            buf.remove(0);
+            ParseStep::Event(key_ev(KeyCode::Backspace, KeyModifiers::NONE))
+        }
+        0x01..=0x1a => {
+            buf.remove(0);
+            let ch = (b0 - 1 + b'a') as char;
+            ParseStep::Event(key_ev(KeyCode::Char(ch), KeyModifiers::CONTROL))
+        }
+        0x20..=0x7e => {
+            buf.remove(0);
+            ParseStep::Event(key_ev(KeyCode::Char(b0 as char), KeyModifiers::NONE))
+        }
+        0x80..=0xff => {
+            let need = if b0 & 0xe0 == 0xc0 {
+                2
+            } else if b0 & 0xf0 == 0xe0 {
+                3
+            } else if b0 & 0xf8 == 0xf0 {
+                4
+            } else {
+                buf.remove(0);
+                return ParseStep::Skip;
+            };
+            if buf.len() < need {
+                return ParseStep::NeedMore;
+            }
+            let bytes: Vec<u8> = buf.drain(..need).collect();
+            match std::str::from_utf8(&bytes).ok().and_then(|s| s.chars().next()) {
+                Some(ch) => ParseStep::Event(key_ev(KeyCode::Char(ch), KeyModifiers::NONE)),
+                None => ParseStep::Skip,
+            }
+        }
+        _ => {
+            buf.remove(0);
+            ParseStep::Skip
+        }
+    }
+}
+
+#[cfg(unix)]
+enum UnixRead {
+    Bytes,
+    Timeout,
+    Eof,
+}
+
+#[cfg(unix)]
+fn poll_and_read_stdin(timeout_ms: i32) -> UnixRead {
+    let mut pfd = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        return if err.kind() == io::ErrorKind::Interrupted {
+            UnixRead::Timeout
+        } else {
+            UnixRead::Eof
+        };
+    }
+    if rc == 0 {
+        return UnixRead::Timeout;
+    }
+    if pfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+        return UnixRead::Eof;
+    }
+    if pfd.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+        let mut tmp = [0u8; 1024];
+        let n = unsafe { libc::read(libc::STDIN_FILENO, tmp.as_mut_ptr() as *mut libc::c_void, tmp.len()) };
+        if n > 0 {
+            if let Ok(mut g) = unix_input_buf().lock() {
+                g.extend_from_slice(&tmp[..n as usize]);
+            }
+            return UnixRead::Bytes;
+        }
+        if n == 0 {
+            return UnixRead::Eof;
+        }
+        let err = io::Error::last_os_error();
+        if matches!(err.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
+            return if pfd.revents & libc::POLLHUP != 0 {
+                UnixRead::Eof
+            } else {
+                UnixRead::Timeout
+            };
+        }
+        return UnixRead::Eof;
+    }
+    UnixRead::Timeout
+}
+
+#[cfg(unix)]
+fn drain_pending_stdin() -> bool {
+    if let Ok(mut g) = unix_input_buf().lock() {
+        g.clear();
+    }
+    loop {
+        match poll_and_read_stdin(0) {
+            UnixRead::Bytes => {
+                if let Ok(mut g) = unix_input_buf().lock() {
+                    g.clear();
+                }
+            }
+            UnixRead::Timeout => return true,
+            UnixRead::Eof => return false,
+        }
+    }
+}
+
+/// Reads the next terminal event while guarding against PTY hangup / stdin EOF busy-loops.
+///
+/// On Unix, bypasses `crossterm 0.28`'s `mio` event source (which spins at 100% CPU when
+/// `read()` returns `Ok(0)` or `EIO` after a PTY master closes without SIGHUP) by polling
+/// and reading `STDIN_FILENO` directly.
+fn read_terminal_event(timeout: Option<Duration>) -> io::Result<Option<Event>> {
+    #[cfg(unix)]
+    {
+        let deadline = timeout.map(|d| Instant::now() + d);
+        let initial_size = terminal::size().ok();
+
+        loop {
+            let step = {
+                let mut g = unix_input_buf().lock().unwrap();
+                parse_unix_event(&mut g, false)
+            };
+            match step {
+                ParseStep::Event(ev) => return Ok(Some(ev)),
+                ParseStep::Skip => continue,
+                ParseStep::BareEsc => {
+                    match poll_and_read_stdin(25) {
+                        UnixRead::Bytes => continue,
+                        UnixRead::Eof => {
+                            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "stdin closed"));
+                        }
+                        UnixRead::Timeout => {
+                            let mut g = unix_input_buf().lock().unwrap();
+                            if let ParseStep::Event(ev) = parse_unix_event(&mut g, true) {
+                                return Ok(Some(ev));
+                            }
+                            continue;
+                        }
+                    }
+                }
+                ParseStep::NeedMore => {
+                    let wait_ms = match deadline {
+                        Some(dl) => {
+                            let now = Instant::now();
+                            if now >= dl {
+                                return Ok(None);
+                            }
+                            (dl - now).min(Duration::from_millis(100)).as_millis().clamp(1, 100) as i32
+                        }
+                        None => 100,
+                    };
+                    match poll_and_read_stdin(wait_ms) {
+                        UnixRead::Bytes => continue,
+                        UnixRead::Eof => {
+                            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "stdin closed"));
+                        }
+                        UnixRead::Timeout => {
+                            if let (Some(prev), Ok(cur)) = (initial_size, terminal::size()) {
+                                if cur != prev {
+                                    return Ok(Some(Event::Resize(cur.0, cur.1)));
+                                }
+                            }
+                            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                                return Ok(None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match timeout {
+            Some(d) => {
+                if event::poll(d)? {
+                    event::read().map(Some)
+                } else {
+                    Ok(None)
+                }
+            }
+            None => event::read().map(Some),
+        }
+    }
+}
+
 /// Interactive arrow-key menu (↑/↓, Enter, Esc, 1-9).
 pub fn select_menu(title: &str, items: &[MenuItem], current: Option<&str>, theme: &Theme) -> Option<String> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() || items.is_empty() {
@@ -838,8 +1145,8 @@ pub fn select_menu(title: &str, items: &[MenuItem], current: Option<&str>, theme
     render(idx, &mut rendered);
 
     let result = loop {
-        match event::read() {
-            Ok(Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press, .. })) => match code {
+        match read_terminal_event(None) {
+            Ok(Some(Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press, .. }))) => match code {
                 KeyCode::Up | KeyCode::Char('p') if code == KeyCode::Up || modifiers.contains(KeyModifiers::CONTROL) => {
                     idx = (idx + items.len() - 1) % items.len();
                     render(idx, &mut rendered);
@@ -859,7 +1166,7 @@ pub fn select_menu(title: &str, items: &[MenuItem], current: Option<&str>, theme
                 }
                 _ => {}
             },
-            Err(_) => break None,
+            Ok(None) | Err(_) => break None,
             _ => {}
         }
     };
@@ -889,8 +1196,8 @@ pub fn read_line_masked(label: &str, secret: bool, default_val: &str) -> Option<
     };
     render(&buf);
     let result = loop {
-        match event::read() {
-            Ok(Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press, .. })) => match code {
+        match read_terminal_event(None) {
+            Ok(Some(Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press, .. }))) => match code {
                 KeyCode::Esc => break None,
                 KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => break None,
                 KeyCode::Enter => break Some(buf.trim().to_string()),
@@ -904,7 +1211,7 @@ pub fn read_line_masked(label: &str, secret: bool, default_val: &str) -> Option<
                 }
                 _ => {}
             },
-            Err(_) => break None,
+            Ok(None) | Err(_) => break None,
             _ => {}
         }
     };
@@ -1013,8 +1320,8 @@ where
     render(&chars, cursor, &mut sel_idx, menu_dismissed, &mut prev_cursor_row);
 
     let result = loop {
-        match event::read() {
-            Ok(Event::Paste(text)) => {
+        match read_terminal_event(None) {
+            Ok(Some(Event::Paste(text))) => {
                 let pasted: Vec<char> = normalize_paste(&text).chars().collect();
                 let end = cursor + pasted.len();
                 chars.splice(cursor..cursor, pasted);
@@ -1023,10 +1330,10 @@ where
                 menu_dismissed = false;
                 render(&chars, cursor, &mut sel_idx, menu_dismissed, &mut prev_cursor_row);
             }
-            Ok(Event::Resize(_, _)) => {
+            Ok(Some(Event::Resize(_, _))) => {
                 render(&chars, cursor, &mut sel_idx, menu_dismissed, &mut prev_cursor_row);
             }
-            Ok(Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press, .. })) => {
+            Ok(Some(Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press, .. }))) => {
                 let buf: String = chars.iter().collect();
                 let suggs = if menu_dismissed { Vec::new() } else { get_suggestions(&buf) };
 
@@ -1156,7 +1463,7 @@ where
                     _ => {}
                 }
             }
-            Err(_) => break None,
+            Ok(None) | Err(_) => break None,
             _ => {}
         }
     };
@@ -1209,15 +1516,18 @@ pub fn wait_rate_limit_countdown(secs: u64, theme: &Theme, cancel: &AtomicBool) 
             dim("(Enter: retry now · Esc: cancel)", ec)
         );
         let _ = err.flush();
-        if event::poll(Duration::from_millis(200)).unwrap_or(false) {
-            if let Ok(Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press, .. })) = event::read() {
-                match code {
-                    KeyCode::Enter => { should_retry = true; break; }
-                    KeyCode::Esc => { should_retry = false; break; }
-                    KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => { should_retry = false; break; }
-                    _ => {}
-                }
+        match read_terminal_event(Some(Duration::from_millis(200))) {
+            Ok(Some(Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press, .. }))) => match code {
+                KeyCode::Enter => { should_retry = true; break; }
+                KeyCode::Esc => { should_retry = false; break; }
+                KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => { should_retry = false; break; }
+                _ => {}
+            },
+            Err(_) => {
+                should_retry = false;
+                break;
             }
+            _ => {}
         }
     }
     let _ = disable_raw_mode();
@@ -1332,26 +1642,51 @@ fn read_choice(cancel: &AtomicBool) -> ConfirmChoice {
         return ConfirmChoice::Skip;
     }
     // Keys typed before the question appeared are not an answer to it
-    while event::poll(Duration::ZERO).unwrap_or(false) {
-        if event::read().is_err() {
-            break;
+    let eof_during_drain = {
+        #[cfg(unix)]
+        {
+            !drain_pending_stdin()
         }
-    }
-    let choice = loop {
-        let ev = match event::read() {
-            Ok(ev) => ev,
-            Err(_) => break ConfirmChoice::Skip,
-        };
-        if let Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press, .. }) = ev {
-            match code {
-                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => break ConfirmChoice::Run,
-                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => break ConfirmChoice::Skip,
-                KeyCode::Char('a') | KeyCode::Char('A') => break ConfirmChoice::ApproveAll,
-                KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
-                    cancel.store(true, Ordering::Relaxed);
-                    break ConfirmChoice::Skip;
+        #[cfg(not(unix))]
+        {
+            let mut eof = false;
+            loop {
+                match event::poll(Duration::ZERO) {
+                    Ok(true) => {
+                        if event::read().is_err() {
+                            eof = true;
+                            break;
+                        }
+                    }
+                    Ok(false) => break,
+                    Err(_) => {
+                        eof = true;
+                        break;
+                    }
                 }
-                _ => {}
+            }
+            eof
+        }
+    };
+    let choice = if eof_during_drain {
+        ConfirmChoice::Skip
+    } else {
+        loop {
+            let ev = match read_terminal_event(None) {
+                Ok(Some(ev)) => ev,
+                Ok(None) | Err(_) => break ConfirmChoice::Skip,
+            };
+            if let Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press, .. }) = ev {
+                match code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => break ConfirmChoice::Run,
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => break ConfirmChoice::Skip,
+                    KeyCode::Char('a') | KeyCode::Char('A') => break ConfirmChoice::ApproveAll,
+                    KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
+                        cancel.store(true, Ordering::Relaxed);
+                        break ConfirmChoice::Skip;
+                    }
+                    _ => {}
+                }
             }
         }
     };
@@ -1382,5 +1717,22 @@ mod tests {
         let p = normalize_paste("one\r\ntwo\rthree\n");
         assert_eq!(p, "one\ntwo\nthree");
         assert_eq!(p.chars().map(prompt_glyph).collect::<String>(), "one↵two↵three");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_event_parser_handles_keys_arrows_utf8_and_bracketed_paste() {
+        let mut buf = b"\x1b[A\x1b[B\x03\xc3\xa4\x1b[200~hello\nworld\x1b[201~\r".to_vec();
+        assert_eq!(parse_unix_event(&mut buf, false), ParseStep::Event(key_ev(KeyCode::Up, KeyModifiers::NONE)));
+        assert_eq!(parse_unix_event(&mut buf, false), ParseStep::Event(key_ev(KeyCode::Down, KeyModifiers::NONE)));
+        assert_eq!(parse_unix_event(&mut buf, false), ParseStep::Event(key_ev(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert_eq!(parse_unix_event(&mut buf, false), ParseStep::Event(key_ev(KeyCode::Char('ä'), KeyModifiers::NONE)));
+        assert_eq!(parse_unix_event(&mut buf, false), ParseStep::Event(Event::Paste("hello\nworld".into())));
+        assert_eq!(parse_unix_event(&mut buf, false), ParseStep::Event(key_ev(KeyCode::Enter, KeyModifiers::NONE)));
+        assert_eq!(parse_unix_event(&mut buf, false), ParseStep::NeedMore);
+
+        let mut esc = b"\x1b".to_vec();
+        assert_eq!(parse_unix_event(&mut esc, false), ParseStep::BareEsc);
+        assert_eq!(parse_unix_event(&mut esc, true), ParseStep::Event(key_ev(KeyCode::Esc, KeyModifiers::NONE)));
     }
 }

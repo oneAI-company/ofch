@@ -208,6 +208,7 @@ pub fn build_pinned_tls_client(pins: &[&str], timeout_secs: u64) -> reqwest::Cli
         .use_preconfigured_tls(tls_config)
         .timeout(Duration::from_secs(timeout_secs))
         .no_proxy() // Bypass HTTP_PROXY/HTTPS_PROXY MITM interception env vars
+        .redirect(reqwest::redirect::Policy::none()) // Never forward auth/BYOK headers across redirects
         .build()
         .expect("Failed to build hardened TLS client")
 }
@@ -226,6 +227,7 @@ pub fn build_standard_https_tls13_client(timeout_secs: u64) -> reqwest::Client {
         .use_preconfigured_tls(tls_config)
         .timeout(Duration::from_secs(timeout_secs))
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("Failed to build TLS 1.3 webpki client")
 }
@@ -259,6 +261,7 @@ pub fn build_standard_local_client(timeout_secs: u64) -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("Failed to build loopback HTTP client")
 }
@@ -533,12 +536,12 @@ impl CloudClient {
                         .unwrap_or("us-east-1")
                         .trim()
                         .to_string();
+                    let reg = if reg.is_empty() { "us-east-1".to_string() } else { reg };
                     if !key.is_empty() {
+                        ofch_core::validate::validate_aws_region(&reg)
+                            .map_err(|message| CloudApiError { status: 400, message })?;
                         extra_headers.push(("x-oneai-byok-key", key));
-                        extra_headers.push((
-                            "x-oneai-byok-location",
-                            if reg.is_empty() { "us-east-1".into() } else { reg },
-                        ));
+                        extra_headers.push(("x-oneai-byok-location", reg));
                     }
                 }
                 _ => {
@@ -554,6 +557,7 @@ impl CloudClient {
                         .unwrap_or("global")
                         .trim()
                         .to_string();
+                    let loc = if loc.is_empty() { "global".to_string() } else { loc };
                     let acct = settings
                         .get("vertex_account")
                         .and_then(|v| v.as_str())
@@ -567,6 +571,10 @@ impl CloudClient {
                         .trim()
                         .to_string();
                     if !proj.is_empty() {
+                        ofch_core::validate::validate_gcp_project_id(&proj)
+                            .map_err(|message| CloudApiError { status: 400, message })?;
+                        ofch_core::validate::validate_vertex_location(&loc)
+                            .map_err(|message| CloudApiError { status: 400, message })?;
                         if let Ok(tok) = resolve_local_gcp_access_token(&acct).await {
                             extra_headers.push(("x-oneai-byok-key", tok));
                             extra_headers.push(("x-oneai-byok-project", proj));
@@ -628,6 +636,16 @@ impl CloudClient {
     }
 
     pub async fn fetch_models(&self, settings: &Map<String, Value>) -> Result<Option<Value>, CloudApiError> {
+        Ok(self.fetch_models_with_meta(settings).await?.map(|(v, _)| v))
+    }
+
+    /// Returns `(catalog_json, cacheable)` where `cacheable` is `false` when local Vertex
+    /// Anthropic Model Garden probes encountered transient network/401/5xx errors so the
+    /// 5-minute catalog cache is never poisoned with missing Claude models.
+    pub async fn fetch_models_with_meta(
+        &self,
+        settings: &Map<String, Value>,
+    ) -> Result<Option<(Value, bool)>, CloudApiError> {
         let token = settings.get("cloud_token").and_then(|v| v.as_str()).unwrap_or("").trim();
         if token.is_empty() {
             return Ok(None);
@@ -670,10 +688,10 @@ impl CloudClient {
         // When using local BYOK credentials (not Org Vault), query the user's connected
         // provider APIs live from this machine so the picker always reflects real, up-to-date
         // models accessible to their local keys / GCP project (never a stale hardcoded list).
-        let local_live = if !use_org_managed && !local_provs.is_empty() {
-            discover_local_byok_models(settings).await
+        let (local_live, local_cacheable) = if !use_org_managed && !local_provs.is_empty() {
+            discover_local_byok_models_with_cache_hint(settings).await
         } else {
-            Vec::new()
+            (Vec::new(), true)
         };
 
         let mut qs: Vec<String> = Vec::new();
@@ -701,11 +719,14 @@ impl CloudClient {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    return Ok(Some(json!({
-                        "default_model": default_model,
-                        "models": local_live,
-                        "discovered": true,
-                    })));
+                    return Ok(Some((
+                        json!({
+                            "default_model": default_model,
+                            "models": local_live,
+                            "discovered": true,
+                        }),
+                        local_cacheable,
+                    )));
                 }
                 return Err(err);
             }
@@ -724,7 +745,7 @@ impl CloudClient {
                 obj.insert("discovered".into(), Value::Bool(true));
             }
         }
-        Ok(Some(res))
+        Ok(Some((res, local_cacheable)))
     }
 
     pub async fn fetch_org(&self, settings: &Map<String, Value>) -> Result<Option<Value>, CloudApiError> {
@@ -914,13 +935,22 @@ pub(crate) fn build_gcp_service_account_jwt(
 
 async fn exchange_gcp_credentials_json(client: &reqwest::Client, raw_json: &str) -> Result<String, String> {
     let v: Value = serde_json::from_str(raw_json).map_err(|e| format!("Invalid GCP credentials JSON: {e}"))?;
-    let cred_type = v.get("type").and_then(|x| x.as_str()).unwrap_or("").trim();
     let token_uri = v
         .get("token_uri")
         .and_then(|x| x.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("https://oauth2.googleapis.com/token");
+    let validated_uri = ofch_core::validate::validate_google_token_uri(token_uri)?;
+    exchange_gcp_credentials_json_at(client, &v, validated_uri).await
+}
+
+async fn exchange_gcp_credentials_json_at(
+    client: &reqwest::Client,
+    v: &Value,
+    token_uri: &str,
+) -> Result<String, String> {
+    let cred_type = v.get("type").and_then(|x| x.as_str()).unwrap_or("").trim();
 
     let form_params: Vec<(&str, String)> = match cred_type {
         "authorized_user" => {
@@ -1149,11 +1179,22 @@ pub(crate) fn is_coding_model_candidate(model_id: &str, provider: &str) -> bool 
 }
 
 pub(crate) fn human_model_label(model_id: &str, provider: &str, display_name: &str) -> String {
+    let trimmed_id = model_id.trim();
+    let lower_id = trimmed_id.to_lowercase();
+    let needs_vertex_suffix =
+        lower_id.starts_with("vertex/") || (provider == "vertex" && lower_id.contains("claude"));
+
     let trimmed_dn = display_name.trim();
-    if !trimmed_dn.is_empty() && trimmed_dn != model_id {
+    if !trimmed_dn.is_empty() && trimmed_dn != trimmed_id {
+        if needs_vertex_suffix && !trimmed_dn.to_lowercase().contains("(vertex)") {
+            return format!("{trimmed_dn} (Vertex)");
+        }
+        if provider == "bedrock" && !trimmed_dn.to_lowercase().contains("(bedrock)") {
+            return format!("{trimmed_dn} (Bedrock)");
+        }
         return trimmed_dn.to_string();
     }
-    let mut clean = model_id.trim().to_string();
+    let mut clean = trimmed_id.to_string();
     if let Some(rest) = clean.strip_prefix("vertex/") {
         clean = rest.to_string();
     }
@@ -1205,9 +1246,9 @@ pub(crate) fn human_model_label(model_id: &str, provider: &str, display_name: &s
         i += 1;
     }
     let pretty = out_parts.join(" ");
-    if provider == "vertex" && model_id.to_lowercase().contains("claude") {
+    if needs_vertex_suffix && !pretty.to_lowercase().contains("(vertex)") {
         format!("{pretty} (Vertex)")
-    } else if provider == "bedrock" {
+    } else if provider == "bedrock" && !pretty.to_lowercase().contains("(bedrock)") {
         format!("{pretty} (Bedrock)")
     } else if pretty.is_empty() {
         model_id.to_string()
@@ -1263,43 +1304,56 @@ fn model_sort_key(model_id: &str) -> (u8, i32, String) {
     (family_rank, -(ver + tier_bonus), low)
 }
 
-fn is_vertex_anthropic_probe_enabled(status: u16, body: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VertexProbeOutcome {
+    Enabled,
+    Disabled,
+    TransientError,
+}
+
+fn classify_vertex_anthropic_probe(status: u16, body: &str) -> VertexProbeOutcome {
     // 400 = passed Model Garden enablement & quota checks, rejected empty `{}` payload ($0.00).
     if status == 400 {
-        return true;
+        return VertexProbeOutcome::Enabled;
     }
     // 403 with data-sharing notice = enabled in Model Garden, just awaiting the publisher toggle.
     if status == 403 {
         let low = body.to_lowercase();
         if low.contains("data sharing") || low.contains("data_sharing") {
-            return true;
+            return VertexProbeOutcome::Enabled;
         }
+        return VertexProbeOutcome::Disabled;
     }
-    // 429 (quota=0, not enabled in Model Garden), 404, or other 403 -> not enabled for this project.
-    false
+    // 429 (quota=0, not enabled in Model Garden) or 404 -> definitively not enabled.
+    if matches!(status, 404 | 429) {
+        return VertexProbeOutcome::Disabled;
+    }
+    // Network errors (0), 401 auth glitches, 408 timeouts, 5xx upstream failures -> transient.
+    VertexProbeOutcome::TransientError
 }
 
-async fn probe_vertex_anthropic_enabled(
+async fn probe_vertex_anthropic_with_url_builder<F>(
     client: &reqwest::Client,
     project: &str,
     loc: &str,
     model_id: &str,
     tok: &str,
-) -> bool {
-    let run_loc = |target_loc: String| {
+    build_url: F,
+) -> VertexProbeOutcome
+where
+    F: Fn(&str, &str, &str) -> String,
+{
+    if ofch_core::validate::validate_gcp_project_id(project).is_err()
+        || ofch_core::validate::validate_vertex_location(loc).is_err()
+    {
+        return VertexProbeOutcome::Disabled;
+    }
+
+    let send_probe = |target_loc: &str| {
         let client = client.clone();
-        let proj = project.to_string();
-        let mid = model_id.to_string();
+        let url = build_url(project, target_loc, model_id);
         let tok = tok.to_string();
         async move {
-            let host = if target_loc == "global" {
-                "aiplatform.googleapis.com".to_string()
-            } else {
-                format!("{target_loc}-aiplatform.googleapis.com")
-            };
-            let url = format!(
-                "https://{host}/v1/projects/{proj}/locations/{target_loc}/publishers/anthropic/models/{mid}:rawPredict"
-            );
             match client
                 .post(&url)
                 .bearer_auth(&tok)
@@ -1318,13 +1372,35 @@ async fn probe_vertex_anthropic_enabled(
         }
     };
 
-    let (mut status, mut body) = run_loc(loc.to_string()).await;
-    if status == 404 && loc == "global" {
-        let (s2, b2) = run_loc("us-east5".to_string()).await;
+    let (mut status, mut body) = send_probe(loc).await;
+    // Symmetric fallback matching cloud/llm_proxy.py: `global` <-> regional (`us-east5` / `global`)
+    if status == 404 {
+        let fallback_loc = if loc == "global" { "us-east5" } else { "global" };
+        let (s2, b2) = send_probe(fallback_loc).await;
         status = s2;
         body = b2;
     }
-    is_vertex_anthropic_probe_enabled(status, &body)
+    classify_vertex_anthropic_probe(status, &body)
+}
+
+async fn probe_vertex_anthropic_enabled(
+    client: &reqwest::Client,
+    project: &str,
+    loc: &str,
+    model_id: &str,
+    tok: &str,
+) -> VertexProbeOutcome {
+    probe_vertex_anthropic_with_url_builder(client, project, loc, model_id, tok, |proj, target_loc, mid| {
+        let host = if target_loc == "global" {
+            "aiplatform.googleapis.com".to_string()
+        } else {
+            format!("{target_loc}-aiplatform.googleapis.com")
+        };
+        format!(
+            "https://{host}/v1/projects/{proj}/locations/{target_loc}/publishers/anthropic/models/{mid}:rawPredict"
+        )
+    })
+    .await
 }
 
 async fn discover_local_vertex_models(
@@ -1332,15 +1408,22 @@ async fn discover_local_vertex_models(
     project: &str,
     location: &str,
     account: &str,
-) -> Vec<Value> {
-    let tok = match resolve_local_gcp_access_token(account).await {
-        Ok(t) if !t.is_empty() => t,
-        _ => return Vec::new(),
-    };
+) -> (Vec<Value>, bool) {
+    let proj = project.trim();
+    if !proj.is_empty() && ofch_core::validate::validate_gcp_project_id(proj).is_err() {
+        return (Vec::new(), true);
+    }
     let loc = if location.trim().is_empty() {
         "global".to_string()
     } else {
-        location.trim().to_lowercase()
+        location.trim().to_string()
+    };
+    if ofch_core::validate::validate_vertex_location(&loc).is_err() {
+        return (Vec::new(), true);
+    }
+    let tok = match resolve_local_gcp_access_token(account).await {
+        Ok(t) if !t.is_empty() => t,
+        _ => return (Vec::new(), true),
     };
     let base = if loc == "global" {
         "https://aiplatform.googleapis.com/v1beta1".to_string()
@@ -1359,8 +1442,8 @@ async fn discover_local_vertex_models(
                 qparams.push(("pageToken", page_token.as_str()));
             }
             let mut req = client.get(&url).query(&qparams).bearer_auth(&tok);
-            if use_quota_header && !project.is_empty() {
-                req = req.header("x-goog-user-project", project);
+            if use_quota_header && !proj.is_empty() {
+                req = req.header("x-goog-user-project", proj);
             }
             let resp = match req.send().await {
                 Ok(r) if r.status().is_success() => r,
@@ -1416,35 +1499,50 @@ async fn discover_local_vertex_models(
 
     // Zero-cost parallel enablement probe for Anthropic Model Garden partner models so only
     // models actually enabled in this GCP project appear in the dropdown.
-    if !anthropic_candidates.is_empty() && !project.is_empty() {
+    let mut cacheable = true;
+    if !anthropic_candidates.is_empty() && !proj.is_empty() {
         let mut seen_ant = HashSet::new();
         let dedup_ant: Vec<(String, String)> = anthropic_candidates
             .into_iter()
             .filter(|(m, _)| seen_ant.insert(m.clone()))
             .collect();
+        let total_probed = dedup_ant.len();
         let probe_futs = dedup_ant.into_iter().map(|(mid, dn)| {
             let client = client.clone();
-            let proj = project.to_string();
+            let proj_s = proj.to_string();
             let loc_s = loc.clone();
             let tok_s = tok.clone();
             async move {
-                let ok = probe_vertex_anthropic_enabled(&client, &proj, &loc_s, &mid, &tok_s).await;
-                (mid, dn, ok)
+                let outcome = probe_vertex_anthropic_enabled(&client, &proj_s, &loc_s, &mid, &tok_s).await;
+                (mid, dn, outcome)
             }
         });
-        for (mid, dn, ok) in futures_util::future::join_all(probe_futs).await {
-            if ok {
-                let full_id = format!("vertex/{mid}");
-                let label = human_model_label(&full_id, "vertex", &dn);
-                out.push(json!({
-                    "id": full_id,
-                    "label": label,
-                    "provider": "vertex",
-                }));
+        let mut enabled_count = 0usize;
+        let mut transient_count = 0usize;
+        for (mid, dn, outcome) in futures_util::future::join_all(probe_futs).await {
+            match outcome {
+                VertexProbeOutcome::Enabled => {
+                    enabled_count += 1;
+                    let full_id = format!("vertex/{mid}");
+                    let label = human_model_label(&full_id, "vertex", &dn);
+                    out.push(json!({
+                        "id": full_id,
+                        "label": label,
+                        "provider": "vertex",
+                    }));
+                }
+                VertexProbeOutcome::TransientError => {
+                    transient_count += 1;
+                }
+                VertexProbeOutcome::Disabled => {}
             }
         }
+        // Do not poison the 5-minute model cache if probes failed transiently (network/401/5xx).
+        if total_probed > 0 && transient_count > 0 && enabled_count == 0 {
+            cacheable = false;
+        }
     }
-    out
+    (out, cacheable)
 }
 
 async fn discover_local_anthropic_models(client: &reqwest::Client, api_key: &str) -> Vec<Value> {
@@ -1553,8 +1651,11 @@ async fn discover_local_bedrock_models(client: &reqwest::Client, region: &str, a
     let reg = if region.trim().is_empty() {
         "us-east-1".to_string()
     } else {
-        region.trim().to_lowercase()
+        region.trim().to_string()
     };
+    if ofch_core::validate::validate_aws_region(&reg).is_err() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     if let Ok(resp) = client
         .get(format!("https://bedrock.{reg}.amazonaws.com/inference-profiles?maxResults=100"))
@@ -1610,7 +1711,14 @@ async fn discover_local_bedrock_models(client: &reqwest::Client, region: &str, a
     out
 }
 
+#[cfg(test)]
 pub(crate) async fn discover_local_byok_models(settings: &Map<String, Value>) -> Vec<Value> {
+    discover_local_byok_models_with_cache_hint(settings).await.0
+}
+
+pub(crate) async fn discover_local_byok_models_with_cache_hint(
+    settings: &Map<String, Value>,
+) -> (Vec<Value>, bool) {
     let client = build_standard_https_tls13_client(8);
     let get_s = |k: &str| {
         settings
@@ -1629,7 +1737,7 @@ pub(crate) async fn discover_local_byok_models(settings: &Map<String, Value>) ->
     let bdr_key = get_s("bedrock_api_key");
     let bdr_reg = get_s("bedrock_region");
 
-    let (ant, oai, gem, vtx, bdr) = tokio::join!(
+    let (ant, oai, gem, (vtx, vtx_cacheable), bdr) = tokio::join!(
         async {
             if !ant_key.is_empty() {
                 discover_local_anthropic_models(&client, &ant_key).await
@@ -1655,7 +1763,7 @@ pub(crate) async fn discover_local_byok_models(settings: &Map<String, Value>) ->
             if !vtx_proj.is_empty() {
                 discover_local_vertex_models(&client, &vtx_proj, &vtx_loc, &vtx_acct).await
             } else {
-                Vec::new()
+                (Vec::new(), true)
             }
         },
         async {
@@ -1681,7 +1789,7 @@ pub(crate) async fn discover_local_byok_models(settings: &Map<String, Value>) ->
         let kb = model_sort_key(b.get("id").and_then(|v| v.as_str()).unwrap_or(""));
         ka.cmp(&kb)
     });
-    combined
+    (combined, vtx_cacheable)
 }
 
 #[cfg(test)]
@@ -1776,6 +1884,18 @@ mod tests {
         assert_eq!(human_model_label("gemini-4-neon", "vertex", ""), "Gemini 4 Neon");
         assert_eq!(human_model_label("claude-opus-5-5", "anthropic", ""), "Claude Opus 5.5");
         assert_eq!(human_model_label("gpt-5.4", "openai", ""), "GPT 5.4");
+        assert_eq!(
+            human_model_label("vertex/claude-sonnet-4-6", "vertex", "Claude Sonnet 4.6"),
+            "Claude Sonnet 4.6 (Vertex)"
+        );
+        assert_eq!(
+            human_model_label("vertex/claude-sonnet-4-6", "vertex", "Claude Sonnet 4.6 (Vertex)"),
+            "Claude Sonnet 4.6 (Vertex)"
+        );
+        assert_eq!(
+            human_model_label("vertex/claude-opus-4-6", "vertex", ""),
+            "Claude Opus 4.6 (Vertex)"
+        );
     }
 
     #[tokio::test]
@@ -1798,16 +1918,35 @@ mod tests {
             axum::serve(listener, mock_app).await.unwrap();
         });
 
-        let adc_json = json!({
+        let mock_uri = format!("http://{addr}/token");
+        let adc_val = json!({
             "type": "authorized_user",
             "client_id": "cid-123",
             "client_secret": "csec-456",
             "refresh_token": "rtok-789",
-            "token_uri": format!("http://{addr}/token"),
-        })
-        .to_string();
+            "token_uri": mock_uri,
+        });
         let client = build_standard_local_client(5);
-        let tok = exchange_gcp_credentials_json(&client, &adc_json)
+
+        // Public entrypoint MUST reject untrusted/non-Google token_uri before sending credentials
+        let rejected = exchange_gcp_credentials_json(&client, &adc_val.to_string()).await;
+        assert!(rejected.is_err(), "arbitrary token_uri must be rejected");
+        let rejected_attacker = exchange_gcp_credentials_json(
+            &client,
+            &json!({
+                "type": "authorized_user",
+                "client_id": "cid-123",
+                "client_secret": "csec-456",
+                "refresh_token": "rtok-789",
+                "token_uri": "https://attacker.example/token",
+            })
+            .to_string(),
+        )
+        .await;
+        assert!(rejected_attacker.is_err(), "attacker HTTPS token_uri must be rejected");
+
+        // Internal exchange helper still verifies OAuth form encoding & response parsing
+        let tok = exchange_gcp_credentials_json_at(&client, &adc_val, &mock_uri)
             .await
             .expect("authorized_user pure-HTTPS exchange must succeed");
         assert_eq!(tok, "ya29.mock-pure-https-token");
@@ -1815,6 +1954,106 @@ mod tests {
         // Unsupported type fails cleanly
         let err = exchange_gcp_credentials_json(&client, r#"{"type":"unknown"}"#).await;
         assert!(err.is_err());
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_vertex_probe_regional_to_global_fallback_and_transient_classification() {
+        use axum::{extract::Path as AxPath, http::StatusCode, routing::post, Router};
+
+        let mock_app = Router::new().route(
+            "/v1/projects/:proj/locations/:loc/models/:mid",
+            post(|AxPath((_proj, loc, mid)): AxPath<(String, String, String)>| async move {
+                match (mid.as_str(), loc.as_str()) {
+                    // Regional 404 -> global 400 => Enabled
+                    ("claude-regional-only-global", "us-central1") => (StatusCode::NOT_FOUND, "not found"),
+                    ("claude-regional-only-global", "global") => (StatusCode::BAD_REQUEST, "empty payload"),
+                    // Global 404 -> us-east5 400 => Enabled
+                    ("claude-global-to-east5", "global") => (StatusCode::NOT_FOUND, "not found"),
+                    ("claude-global-to-east5", "us-east5") => (StatusCode::BAD_REQUEST, "empty payload"),
+                    // Transient 500 or 401 => TransientError
+                    ("claude-transient-500", _) => (StatusCode::INTERNAL_SERVER_ERROR, "upstream error"),
+                    ("claude-transient-401", _) => (StatusCode::UNAUTHORIZED, "stale token"),
+                    // Definitive 429 quota=0 => Disabled
+                    ("claude-disabled-429", _) => (StatusCode::TOO_MANY_REQUESTS, "quota 0"),
+                    _ => (StatusCode::NOT_FOUND, "not found"),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+
+        let client = build_standard_local_client(5);
+        let builder = |proj: &str, loc: &str, mid: &str| {
+            format!("http://{addr}/v1/projects/{proj}/locations/{loc}/models/{mid}")
+        };
+
+        assert_eq!(
+            probe_vertex_anthropic_with_url_builder(&client, "my-gcp-proj", "us-central1", "claude-regional-only-global", "tok", builder).await,
+            VertexProbeOutcome::Enabled
+        );
+        assert_eq!(
+            probe_vertex_anthropic_with_url_builder(&client, "my-gcp-proj", "global", "claude-global-to-east5", "tok", builder).await,
+            VertexProbeOutcome::Enabled
+        );
+        assert_eq!(
+            probe_vertex_anthropic_with_url_builder(&client, "my-gcp-proj", "us-central1", "claude-transient-500", "tok", builder).await,
+            VertexProbeOutcome::TransientError
+        );
+        assert_eq!(
+            probe_vertex_anthropic_with_url_builder(&client, "my-gcp-proj", "global", "claude-transient-401", "tok", builder).await,
+            VertexProbeOutcome::TransientError
+        );
+        assert_eq!(
+            probe_vertex_anthropic_with_url_builder(&client, "my-gcp-proj", "global", "claude-disabled-429", "tok", builder).await,
+            VertexProbeOutcome::Disabled
+        );
+        // Invalid project/location short-circuits without issuing requests
+        assert_eq!(
+            probe_vertex_anthropic_with_url_builder(&client, "proj/../../evil#", "global", "claude-global-to-east5", "tok", builder).await,
+            VertexProbeOutcome::Disabled
+        );
+        assert_eq!(
+            probe_vertex_anthropic_with_url_builder(&client, "my-gcp-proj", "attacker.example?", "claude-global-to-east5", "tok", builder).await,
+            VertexProbeOutcome::Disabled
+        );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_http_clients_do_not_follow_redirects() {
+        use axum::{http::{header, StatusCode}, routing::get, Router};
+
+        let mock_app = Router::new()
+            .route(
+                "/start",
+                get(|| async {
+                    (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(header::LOCATION, "/leaked")],
+                    )
+                }),
+            )
+            .route("/leaked", get(|| async { (StatusCode::OK, "SHOULD_NOT_REACH") }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+
+        let client = build_standard_local_client(5);
+        let resp = client
+            .get(format!("http://{addr}/start"))
+            .header("x-oneai-byok-key", "sk-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TEMPORARY_REDIRECT);
 
         srv.abort();
     }

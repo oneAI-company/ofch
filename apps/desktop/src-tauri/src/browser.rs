@@ -183,7 +183,7 @@ pub fn validate_navigation_url(raw: &str, blocked_daemon_port: Option<u16>) -> R
         u.to_string()
     } else if lower.starts_with("localhost")
         || lower.starts_with("127.0.0.1")
-        || lower.starts_with("[::1]")
+        || lower.starts_with("[::")
     {
         format!("http://{u}")
     } else {
@@ -203,20 +203,51 @@ pub fn validate_navigation_url(raw: &str, blocked_daemon_port: Option<u16>) -> R
         .host_str()
         .ok_or_else(|| format!("Browser URL missing host: `{raw}`"))?
         .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
         .to_lowercase();
 
-    if host == "169.254.169.254"
-        || host == "169.254.170.2"
-        || host.starts_with("169.254.")
-        || host == "metadata.google.internal"
-        || host == "metadata.goog"
-        || host == "fd00:ec2::254"
+    if matches!(
+        host.as_str(),
+        "169.254.169.254"
+            | "169.254.170.2"
+            | "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata"
+            | "instance-data"
+            | "fd00:ec2::254"
+    ) || host.starts_with("169.254.")
     {
         return Err("Blocked navigation to cloud metadata / link-local address.".into());
     }
 
-    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0")
-        || host.starts_with("127.");
+    let mut is_loopback =
+        matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0" | "::")
+            || host.starts_with("127.")
+            || host.ends_with(".localhost");
+
+    // Normalize IP literals including IPv4-mapped IPv6 (`[::ffff:127.0.0.1]`, `[::ffff:169.254.169.254]`),
+    // IPv4-compatible IPv6, and NAT64 (`64:ff9b::...`).
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if let Some(v4) = ofch_core::validate::unwrap_mapped_ipv4(ip) {
+            if v4.is_link_local() {
+                return Err("Blocked navigation to cloud metadata / link-local address.".into());
+            }
+            if v4.is_loopback() || v4.is_unspecified() {
+                is_loopback = true;
+            }
+        } else if let std::net::IpAddr::V6(v6) = ip {
+            let segs = v6.segments();
+            // Block IPv6 link-local (fe80::/10) and AWS IPv6 IMDS (fd00:ec2::254)
+            let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            if (segs[0] & 0xffc0) == 0xfe80 || is_aws_imds_v6 {
+                return Err("Blocked navigation to cloud metadata / link-local address.".into());
+            }
+            if v6.is_loopback() || v6.is_unspecified() {
+                is_loopback = true;
+            }
+        }
+    }
+
     if is_loopback {
         if let Some(daemon_port) = blocked_daemon_port {
             if parsed.port_or_known_default() == Some(daemon_port) {
@@ -1493,13 +1524,21 @@ mod tests {
         assert!(validate_navigation_url("data:text/html,<script>alert(1)</script>", Some(4110)).is_err());
         assert!(validate_navigation_url("view-source:file:///etc/hosts", Some(4110)).is_err());
 
-        // Cloud metadata & link-local blocked
+        // Cloud metadata & link-local blocked (including IPv4-mapped IPv6 & IPv6 link-local/IMDS)
         assert!(validate_navigation_url("http://169.254.169.254/latest/meta-data/", Some(4110)).is_err());
+        assert!(validate_navigation_url("http://[::ffff:169.254.169.254]/latest/meta-data/", Some(4110)).is_err());
+        assert!(validate_navigation_url("http://[::ffff:a9fe:a9fe]/latest/meta-data/", Some(4110)).is_err());
+        assert!(validate_navigation_url("http://[fe80::1]/", Some(4110)).is_err());
+        assert!(validate_navigation_url("http://[fd00:ec2::254]/latest/meta-data/", Some(4110)).is_err());
         assert!(validate_navigation_url("http://metadata.google.internal/computeMetadata/v1/", Some(4110)).is_err());
 
-        // Harness's own internal IPC daemon port blocked
+        // Harness's own internal IPC daemon port blocked (including IPv4-mapped IPv6 & IPv6 loopback)
         assert!(validate_navigation_url("http://127.0.0.1:4110/api/settings", Some(4110)).is_err());
         assert!(validate_navigation_url("http://localhost:4110/api/threads", Some(4110)).is_err());
+        assert!(validate_navigation_url("http://[::ffff:127.0.0.1]:4110/api/settings", Some(4110)).is_err());
+        assert!(validate_navigation_url("http://[::ffff:7f00:1]:4110/api/settings", Some(4110)).is_err());
+        assert!(validate_navigation_url("http://[::1]:4110/api/settings", Some(4110)).is_err());
+        assert!(validate_navigation_url("http://[::]:4110/api/settings", Some(4110)).is_err());
 
         // Normal web & local dev server URLs allowed
         assert_eq!(

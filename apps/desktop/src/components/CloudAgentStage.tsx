@@ -237,11 +237,21 @@ export function CloudAgentStage({
 
       {/* Dispatch Manual Unattended Cloud Cycle Bar */}
       <div className="composer-wrap">
-        <div className="composer-box" style={{ padding: "10px 14px", display: "flex", alignItems: "center", gap: 10 }}>
+        <div
+          className="composer-box"
+          style={{
+            padding: "10px 14px",
+            display: "flex",
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 10,
+          }}
+        >
           <Zap size={16} style={{ color: "var(--accent-pine)", flexShrink: 0 }} />
           <input
             style={{
               flex: 1,
+              minWidth: 0,
               border: 0,
               outline: 0,
               background: "transparent",

@@ -201,12 +201,31 @@ fn validate_segment<'a>(raw: Option<&'a str>, field: &str) -> Result<&'a str, (u
     Ok(s)
 }
 
-fn build_relay_http_client(timeout_secs: u64) -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .use_rustls_tls()
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+pub fn validate_relay_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    ofch_core::validate::validate_external_http_url(trimmed, true)?;
+    Ok(trimmed.to_string())
+}
+
+pub fn relay_url_to_ws_base(raw: &str) -> Result<String, String> {
+    let clean = validate_relay_url(raw)?;
+    if let Some(rest) = clean.strip_prefix("https://") {
+        Ok(format!("wss://{rest}"))
+    } else if let Some(rest) = clean.strip_prefix("http://") {
+        Ok(format!("ws://{rest}"))
+    } else {
+        Err("Unsupported relay URL scheme: only https:// (or loopback http://) is allowed.".into())
+    }
+}
+
+fn build_relay_http_client(relay_url: &str, timeout_secs: u64) -> reqwest::Client {
+    if relay_url.starts_with("http://") {
+        crate::transport::build_standard_local_client(timeout_secs)
+    } else if crate::transport::should_enforce_gts_spki_pin(relay_url) {
+        crate::transport::build_pinned_tls_client(crate::transport::ONEAI_CLOUD_SPKI_PINS, timeout_secs)
+    } else {
+        crate::transport::build_standard_https_tls13_client(timeout_secs)
+    }
 }
 
 /// Call `POST <relay_url>/api/v1/remote/pair/start` to mint a single-use 6-char pairing code.
@@ -237,8 +256,8 @@ pub async fn start_pairing(state: &Arc<AppState>) -> Result<Value, (u16, String)
         state.remote.notify_change();
     }
 
-    let relay_url = resolve_relay_url(&settings);
-    let http = build_relay_http_client(15);
+    let relay_url = validate_relay_url(&resolve_relay_url(&settings)).map_err(|e| (400, e))?;
+    let http = build_relay_http_client(&relay_url, 15);
     let resp = http
         .post(format!("{relay_url}/api/v1/remote/pair/start"))
         .header("Authorization", format!("Bearer {token}"))
@@ -278,8 +297,8 @@ pub async fn list_paired_devices(state: &Arc<AppState>) -> Result<Value, (u16, S
     if token.is_empty() {
         return Err((401, "Sign in to One AI Cloud first.".into()));
     }
-    let relay_url = resolve_relay_url(&settings);
-    let http = build_relay_http_client(15);
+    let relay_url = validate_relay_url(&resolve_relay_url(&settings)).map_err(|e| (400, e))?;
+    let http = build_relay_http_client(&relay_url, 15);
     let resp = http
         .get(format!("{relay_url}/api/v1/remote/devices"))
         .header("Authorization", format!("Bearer {token}"))
@@ -314,8 +333,8 @@ pub async fn revoke_paired_device(state: &Arc<AppState>, jti: &str) -> Result<Va
     if token.is_empty() {
         return Err((401, "Sign in to One AI Cloud first.".into()));
     }
-    let relay_url = resolve_relay_url(&settings);
-    let http = build_relay_http_client(15);
+    let relay_url = validate_relay_url(&resolve_relay_url(&settings)).map_err(|e| (400, e))?;
+    let http = build_relay_http_client(&relay_url, 15);
     let resp = http
         .post(format!("{relay_url}/api/v1/remote/devices/{clean_jti}/revoke"))
         .header("Authorization", format!("Bearer {token}"))
@@ -548,12 +567,17 @@ pub fn spawn_remote_bridge(state: Arc<AppState>) {
             }
 
             let relay_url = resolve_relay_url(&settings);
-            let ws_base = if let Some(rest) = relay_url.strip_prefix("https://") {
-                format!("wss://{rest}")
-            } else if let Some(rest) = relay_url.strip_prefix("http://") {
-                format!("ws://{rest}")
-            } else {
-                format!("wss://{relay_url}")
+            let ws_base = match relay_url_to_ws_base(&relay_url) {
+                Ok(b) => b,
+                Err(e) => {
+                    state.remote.set_connected(false);
+                    state.remote.set_error(format!("Blocked unsafe relay URL: {e}"));
+                    tokio::select! {
+                        _ = state.remote.wakeup.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    }
+                    continue;
+                }
             };
             let ws_url = format!(
                 "{ws_base}/ws/remote/host?host_id={}&host_name={}&platform=macos&app_version={}",
@@ -765,5 +789,25 @@ mod tests {
 
         srv.abort();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_relay_url_blocks_non_loopback_plaintext_http() {
+        assert_eq!(
+            relay_url_to_ws_base("https://relay.oneai.company/").unwrap(),
+            "wss://relay.oneai.company"
+        );
+        assert_eq!(
+            relay_url_to_ws_base("http://127.0.0.1:8787").unwrap(),
+            "ws://127.0.0.1:8787"
+        );
+        assert_eq!(
+            relay_url_to_ws_base("http://localhost:8787/").unwrap(),
+            "ws://localhost:8787"
+        );
+        assert!(relay_url_to_ws_base("http://evil.example.com").is_err());
+        assert!(relay_url_to_ws_base("http://10.0.0.5:8080").is_err());
+        assert!(relay_url_to_ws_base("ws://evil.example.com").is_err());
+        assert!(relay_url_to_ws_base("relay.evil.com").is_err());
     }
 }
