@@ -133,7 +133,9 @@ pub fn summarize_org_providers(org: Option<&Value>) -> OrgProviderSummary {
 
 pub fn provider_for_model(model: &str) -> &'static str {
     let m = model.trim().to_lowercase();
-    if m.starts_with("anthropic.")
+    if m.starts_with("vertex/") {
+        "vertex"
+    } else if m.starts_with("anthropic.")
         || m.starts_with("us.anthropic.")
         || m.starts_with("eu.anthropic.")
         || m.starts_with("apac.anthropic.")

@@ -293,20 +293,7 @@ pub fn org_vault_summary(org: Option<&Value>) -> Vec<&'static str> {
 }
 
 pub fn provider_for_model(model: &str) -> &'static str {
-    let m = model.to_lowercase();
-    if m.starts_with("anthropic.")
-        || m.starts_with("us.anthropic.")
-        || m.starts_with("eu.anthropic.")
-        || m.starts_with("amazon.")
-    {
-        "bedrock"
-    } else if m.contains("claude") || m.contains("opus") || m.contains("sonnet") || m.contains("haiku") {
-        "anthropic"
-    } else if m.starts_with("gpt") || m.starts_with("o3") || m.starts_with("o4") {
-        "openai"
-    } else {
-        "vertex"
-    }
+    ofch_core::provider::provider_for_model(model)
 }
 
 pub fn resolve_byok_headers(model: &str, org: Option<&Value>) -> Vec<(&'static str, String)> {

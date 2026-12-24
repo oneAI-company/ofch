@@ -2,6 +2,11 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.10
+
+- Anthropic Claude models on Vertex AI now appear live
+- Route vertex/claude-* models via Vertex AI rawPredict
+
 ## 0.6.9
 
 - Mac app now reopens in front after an in-app update
