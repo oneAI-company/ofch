@@ -638,10 +638,40 @@ impl CloudClient {
             .filter(|s| !s.is_empty());
         let base = Self::resolve_base_url(settings);
         let org_id = settings.get("cloud_org_id").and_then(|v| v.as_str()).unwrap_or("").trim();
-        let path = if org_id.is_empty() {
+        let mut local_provs: Vec<&str> = Vec::new();
+        let has_str = |k: &str| {
+            settings
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        };
+        if has_str("anthropic_api_key") {
+            local_provs.push("anthropic");
+        }
+        if has_str("openai_api_key") {
+            local_provs.push("openai");
+        }
+        if has_str("gemini_api_key") {
+            local_provs.push("gemini");
+        }
+        if has_str("vertex_project") {
+            local_provs.push("vertex");
+        }
+        if has_str("bedrock_api_key") {
+            local_provs.push("bedrock");
+        }
+        let mut qs: Vec<String> = Vec::new();
+        if !org_id.is_empty() {
+            qs.push(format!("org_id={org_id}"));
+        }
+        if !local_provs.is_empty() {
+            qs.push(format!("providers={}", local_provs.join(",")));
+        }
+        let path = if qs.is_empty() {
             "/api/v1/models".to_string()
         } else {
-            format!("/api/v1/models?org_id={org_id}")
+            format!("/api/v1/models?{}", qs.join("&"))
         };
         let res = self
             .request_json_signed(&base, "GET", &path, Some(token), signing_key, None, None)

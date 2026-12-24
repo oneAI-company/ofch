@@ -225,6 +225,13 @@ export interface CloudStatus {
       allowed_models?: string[];
       voice_addon_enabled?: boolean;
     };
+    billing?: {
+      tier?: string;
+      subscription_status?: string;
+      comped?: boolean;
+      seat_limit?: number;
+      current_period_end?: string;
+    };
   } | null;
 }
 

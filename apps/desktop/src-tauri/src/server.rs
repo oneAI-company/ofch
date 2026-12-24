@@ -562,7 +562,18 @@ async fn h_patch_settings(State(state): State<Arc<AppState>>, Json(patch): Json<
     let touches_remote = patch.contains_key("remote_enabled")
         || patch.contains_key("remote_relay_url")
         || patch.contains_key("cloud_token");
-    if patch.contains_key("cloud_token") || patch.contains_key("cloud_url") || patch.contains_key("cloud_org_id") {
+    if patch.contains_key("cloud_token")
+        || patch.contains_key("cloud_url")
+        || patch.contains_key("cloud_org_id")
+        || patch.contains_key("cloud_use_managed_llm")
+        || patch.contains_key("anthropic_api_key")
+        || patch.contains_key("openai_api_key")
+        || patch.contains_key("gemini_api_key")
+        || patch.contains_key("vertex_project")
+        || patch.contains_key("vertex_location")
+        || patch.contains_key("bedrock_api_key")
+        || patch.contains_key("bedrock_region")
+    {
         state.invalidate_models_cache();
     }
     let updated = state.store.update_settings(&patch);
