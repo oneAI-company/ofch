@@ -460,7 +460,7 @@ export function Stream({
             <span className="status-notice-text">
               {thread.status === "interrupted" && "Run interrupted. The previous step stopped before finishing."}
               {thread.status === "aborted" && "Run stopped by user."}
-              {thread.status === "cost_cap" && "Run paused: per-run cost cap reached."}
+              {thread.status === "cost_cap" && "Run paused: spend cap reached."}
               {thread.status === "error_401" && "Sign in to One AI Company to run agents in this workspace."}
               {thread.status.startsWith("error") && thread.status !== "error_401" && `Run ended with ${thread.status}.`}
             </span>

@@ -86,7 +86,7 @@ export default function App() {
   const [shellRunning, setShellRunning] = useState(false);
   const termBodyRef = useRef<HTMLDivElement>(null);
   const [todaySpend, setTodaySpend] = useState(0);
-  const [dailyCap, setDailyCap] = useState(15);
+  const [dailyCap, setDailyCap] = useState(0);
   const [liveActivity, setLiveActivity] = useState<{
     phase: string;
     summary: string;
@@ -1845,7 +1845,15 @@ export default function App() {
             </span>
             <span>·</span>
             <span>
-              ${(activeThread.cost_usd || 0).toFixed(3)} / ${(activeThread.max_cost_usd || 1).toFixed(2)}
+              ${(activeThread.cost_usd || 0).toFixed(3)}
+              {(() => {
+                const cap = settings?.cost_caps_enabled
+                  ? activeThread.max_cost_usd > 0
+                    ? activeThread.max_cost_usd
+                    : settings.default_max_cost_usd || 0
+                  : 0;
+                return cap > 0 ? ` / $${cap.toFixed(2)}` : "";
+              })()}
             </span>
             {titlebarSavings && (
               <>
@@ -3145,6 +3153,7 @@ export default function App() {
           onSave={async (patch) => {
             const updated = await api.patchSettings(patch);
             setSettings(updated);
+            setDailyCap(updated.cost_caps_enabled ? Math.max(0, updated.daily_cost_cap_usd || 0) : 0);
             applyThemeToDocument(resolveActiveTheme(updated.theme, updated.custom_themes));
             await refreshCloud();
             notify("Settings saved locally");

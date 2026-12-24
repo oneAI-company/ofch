@@ -52,6 +52,7 @@ export interface DeskSettings {
   bedrock_region?: string;
   default_model: string;
   default_effort: string;
+  cost_caps_enabled?: boolean;
   default_max_cost_usd: number;
   daily_cost_cap_usd: number;
   show_reasoning: boolean;

@@ -326,39 +326,61 @@ export function SettingsModal({
           </div>
         </div>
 
-        <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1.5fr) minmax(0, 0.85fr) minmax(0, 0.85fr)", gap: 12 }}>
-          <div className="field-label">
-            <span>Default Model</span>
-            <FlatSelect
-              variant="field"
-              direction="up"
-              minMenuWidth={256}
-              value={form.default_model}
-              options={models.map((m) => ({ value: m.id, label: m.label, meta: m.provider }))}
-              onChange={(val) => setForm({ ...form, default_model: val })}
-            />
-          </div>
-          <label className="field-label">
-            <span>Per-Run Cap (USD)</span>
-            <input
-              type="number"
-              step="0.25"
-              className="field-input"
-              value={form.default_max_cost_usd}
-              onChange={(e) => setForm({ ...form, default_max_cost_usd: Number(e.target.value) })}
-            />
-          </label>
-          <label className="field-label">
-            <span>Daily Cap (USD)</span>
-            <input
-              type="number"
-              step="1"
-              className="field-input"
-              value={form.daily_cost_cap_usd}
-              onChange={(e) => setForm({ ...form, daily_cost_cap_usd: Number(e.target.value) })}
-            />
-          </label>
+        <div className="field-label">
+          <span>Default Model</span>
+          <FlatSelect
+            variant="field"
+            direction="up"
+            minMenuWidth={256}
+            value={form.default_model}
+            options={models.map((m) => ({ value: m.id, label: m.label, meta: m.provider }))}
+            onChange={(val) => setForm({ ...form, default_model: val })}
+          />
         </div>
+
+        <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "8px 0", cursor: "pointer" }}>
+          <span>Enforce spend caps (default: off)</span>
+          <input
+            type="checkbox"
+            checked={Boolean(form.cost_caps_enabled)}
+            onChange={(e) => setForm({ ...form, cost_caps_enabled: e.target.checked })}
+          />
+        </label>
+
+        {form.cost_caps_enabled && (
+          <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 12, paddingBottom: 8 }}>
+            <label className="field-label">
+              <span>Per-Run Cap (USD, 0 = off)</span>
+              <input
+                type="number"
+                min="0"
+                step="0.25"
+                className="field-input"
+                value={form.default_max_cost_usd}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  const n = raw === "" ? 0 : Math.max(0, Number(raw));
+                  setForm({ ...form, default_max_cost_usd: Number.isFinite(n) ? n : 0 });
+                }}
+              />
+            </label>
+            <label className="field-label">
+              <span>Daily Cap (USD, 0 = off)</span>
+              <input
+                type="number"
+                min="0"
+                step="1"
+                className="field-input"
+                value={form.daily_cost_cap_usd}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  const n = raw === "" ? 0 : Math.max(0, Number(raw));
+                  setForm({ ...form, daily_cost_cap_usd: Number.isFinite(n) ? n : 0 });
+                }}
+              />
+            </label>
+          </div>
+        )}
 
         <label style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "8px 0" }}>
           <span>Show model reasoning traces (default: off)</span>
