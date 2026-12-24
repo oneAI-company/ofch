@@ -304,13 +304,14 @@ export function OnboardingScreen({
           {onboarding.step === "signin" ? (
             <>
               <div className="onboarding-header">
-                <div className="onboarding-kicker">STEP 01 OF 02 · $49/SEAT/MO · BRING YOUR OWN KEY (BYOK)</div>
+                <div className="onboarding-kicker">STEP 01 OF 02 · FROM $49.99/SEAT/MO · BRING YOUR OWN KEY (BYOK)</div>
                 <h1 className="onboarding-title">Sign in to One AI Company.</h1>
                 <p className="onboarding-sub">
                   Sign in with <strong>GitHub</strong>, <strong>Google</strong>, or{" "}
                   <strong>Corporate SSO</strong> (for companies on Enterprise).{" "}
-                  <strong>$49/seat/mo</strong> all-in for Desktop, CLI, Mobile, and Gateway, using
-                  your own AI provider keys with zero token markup.
+                  <strong>$69.99/seat/mo</strong> for 1–4 seats (down to{" "}
+                  <strong>$49.99/seat/mo</strong> with team volume pricing), all-in for Desktop,
+                  CLI, Mobile, and Gateway using your own AI provider keys with zero token markup.
                 </p>
               </div>
 
@@ -409,26 +410,50 @@ export function OnboardingScreen({
                     Sign out
                   </button>
                 </div>
-                <div className="onboarding-kicker">STEP 02 OF 03 · $49/SEAT/MO · PURE BYOK</div>
+                <div className="onboarding-kicker">STEP 02 OF 03 · FROM $49.99/SEAT/MO · PURE BYOK</div>
                 <h1 className="onboarding-title">Activate your seat to start.</h1>
                 <p className="onboarding-sub">
                   <strong>{cloudStatus?.org?.name || "This workspace"}</strong> does not have an
                   active subscription yet. One Fucking Cheap Harness runs our server-side
-                  tokenomics optimization kernel (56-79% lower bills) for{" "}
-                  <strong>$49/seat/mo</strong> with zero token markup.
+                  tokenomics optimization kernel (56–79% lower bills) starting at{" "}
+                  <strong>$69.99/seat/mo</strong> and dropping to{" "}
+                  <strong>$49.99/seat/mo</strong> as your team grows, with zero token markup.
                 </p>
+              </div>
+
+              <div className="onboarding-tiers" aria-label="Volume pricing per seat">
+                <div className="onboarding-tier">
+                  <span className="onboarding-tier-seats">1–4 seats</span>
+                  <span className="onboarding-tier-price">$69.99</span>
+                  <span className="onboarding-tier-disc">Base rate</span>
+                </div>
+                <div className="onboarding-tier">
+                  <span className="onboarding-tier-seats">5–24 seats</span>
+                  <span className="onboarding-tier-price">$61.99</span>
+                  <span className="onboarding-tier-disc">Save 11%</span>
+                </div>
+                <div className="onboarding-tier">
+                  <span className="onboarding-tier-seats">25–99 seats</span>
+                  <span className="onboarding-tier-price">$56.99</span>
+                  <span className="onboarding-tier-disc">Save 19%</span>
+                </div>
+                <div className="onboarding-tier">
+                  <span className="onboarding-tier-seats">100+ seats</span>
+                  <span className="onboarding-tier-price">$49.99</span>
+                  <span className="onboarding-tier-disc">Save 29%</span>
+                </div>
               </div>
 
               <div className="onboarding-stats" aria-label="Verified Terminal-Bench 2.1 savings">
                 <div className="onboarding-stat">
                   <span className="onboarding-stat-num">-79%</span>
                   <span className="onboarding-stat-label">Lower cost on Gemini 4</span>
-                  <span className="onboarding-stat-sub">Breaks even at $63/mo spend</span>
+                  <span className="onboarding-stat-sub">Breaks even at $63–$89/mo spend</span>
                 </div>
                 <div className="onboarding-stat">
                   <span className="onboarding-stat-num">-56%</span>
                   <span className="onboarding-stat-label">Lower cost on Claude Opus 5.5</span>
-                  <span className="onboarding-stat-sub">Breaks even at $88/mo spend</span>
+                  <span className="onboarding-stat-sub">Breaks even at $89–$125/mo spend</span>
                 </div>
                 <div className="onboarding-stat">
                   <span className="onboarding-stat-num">$0</span>
@@ -445,7 +470,7 @@ export function OnboardingScreen({
                     onClick={() => openExternalUrl(adminUrl)}
                   >
                     <ExternalLink size={15} />
-                    <span>Activate Subscription ($49/seat/mo) →</span>
+                    <span>Activate Subscription (from $49.99/seat/mo) →</span>
                   </button>
                   <button
                     type="button"
