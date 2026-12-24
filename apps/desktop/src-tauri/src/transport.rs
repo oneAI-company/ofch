@@ -638,6 +638,10 @@ impl CloudClient {
             .filter(|s| !s.is_empty());
         let base = Self::resolve_base_url(settings);
         let org_id = settings.get("cloud_org_id").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let use_org_managed = settings
+            .get("use_org_managed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let mut local_provs: Vec<&str> = Vec::new();
         let has_str = |k: &str| {
             settings
@@ -661,6 +665,16 @@ impl CloudClient {
         if has_str("bedrock_api_key") {
             local_provs.push("bedrock");
         }
+
+        // When using local BYOK credentials (not Org Vault), query the user's connected
+        // provider APIs live from this machine so the picker always reflects real, up-to-date
+        // models accessible to their local keys / GCP project (never a stale hardcoded list).
+        let local_live = if !use_org_managed && !local_provs.is_empty() {
+            discover_local_byok_models(settings).await
+        } else {
+            Vec::new()
+        };
+
         let mut qs: Vec<String> = Vec::new();
         if !org_id.is_empty() {
             qs.push(format!("org_id={org_id}"));
@@ -673,9 +687,42 @@ impl CloudClient {
         } else {
             format!("/api/v1/models?{}", qs.join("&"))
         };
-        let res = self
+        let mut res = match self
             .request_json_signed(&base, "GET", &path, Some(token), signing_key, None, None)
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                if !local_live.is_empty() {
+                    let default_model = local_live
+                        .first()
+                        .and_then(|m| m.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    return Ok(Some(json!({
+                        "default_model": default_model,
+                        "models": local_live,
+                        "discovered": true,
+                    })));
+                }
+                return Err(err);
+            }
+        };
+
+        if !local_live.is_empty() {
+            if let Some(obj) = res.as_object_mut() {
+                if let Some(first_id) = local_live
+                    .first()
+                    .and_then(|m| m.get("id"))
+                    .and_then(|v| v.as_str())
+                {
+                    obj.insert("default_model".into(), Value::String(first_id.to_string()));
+                }
+                obj.insert("models".into(), Value::Array(local_live));
+                obj.insert("discovered".into(), Value::Bool(true));
+            }
+        }
         Ok(Some(res))
     }
 
@@ -768,6 +815,530 @@ fn fetch_gcloud_access_token(account: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+const EXCLUDED_MODEL_TOKENS: &[&str] = &[
+    "embedding",
+    "embed",
+    "imagen",
+    "veo",
+    "tts",
+    "audio",
+    "realtime",
+    "transcribe",
+    "whisper",
+    "dall-e",
+    "moderation",
+    "babbage",
+    "davinci",
+    "search",
+    "aqa",
+    "robotics",
+    "computer-use",
+    "live",
+    "vision",
+    "image",
+    "translate",
+    "nano-banana",
+    "omni",
+    "rerank",
+    "titan-embed",
+    "stable-diffusion",
+];
+
+fn has_dated_suffix(low: &str) -> bool {
+    let bytes = low.as_bytes();
+    // Match -YYYY-MM-DD (11 chars)
+    if bytes.len() >= 11 {
+        let tail = &bytes[bytes.len() - 11..];
+        if tail[0] == b'-'
+            && tail[5] == b'-'
+            && tail[8] == b'-'
+            && tail[1..5].iter().all(|b| b.is_ascii_digit())
+            && tail[6..8].iter().all(|b| b.is_ascii_digit())
+            && tail[9..11].iter().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    // Match -(exp|preview)-MM-DD (6 trailing chars -MM-DD)
+    if bytes.len() >= 10 {
+        let tail = &bytes[bytes.len() - 6..];
+        if tail[0] == b'-'
+            && tail[3] == b'-'
+            && tail[1..3].iter().all(|b| b.is_ascii_digit())
+            && tail[4..6].iter().all(|b| b.is_ascii_digit())
+            && (low.contains("-exp-") || low.contains("-preview-"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn is_coding_model_candidate(model_id: &str, provider: &str) -> bool {
+    let low = model_id.trim().to_lowercase();
+    if low.is_empty() || EXCLUDED_MODEL_TOKENS.iter().any(|tok| low.contains(tok)) {
+        return false;
+    }
+    match provider {
+        "anthropic" => low.starts_with("claude-") && !low.starts_with("claude-2") && !low.starts_with("claude-instant"),
+        "openai" => {
+            !low.starts_with("ft:")
+                && !has_dated_suffix(&low)
+                && (low.starts_with("gpt-4.1")
+                    || low.starts_with("gpt-4o")
+                    || low.starts_with("gpt-5")
+                    || low.starts_with("gpt-6")
+                    || low.starts_with("o3")
+                    || low.starts_with("o4")
+                    || low.starts_with("o5")
+                    || low.starts_with("codex"))
+        }
+        "gemini" | "vertex" => {
+            if has_dated_suffix(&low) {
+                return false;
+            }
+            low.starts_with("gemini-")
+                && !low.starts_with("gemini-1.")
+                && !low.starts_with("gemini-2.0")
+                && !low.starts_with("gemini-pro")
+        }
+        "bedrock" => {
+            (low.contains("claude") || low.contains("nova-pro") || low.contains("nova-premier"))
+                && (low.contains("v1:") || low.contains("v2:"))
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn human_model_label(model_id: &str, provider: &str, display_name: &str) -> String {
+    let trimmed_dn = display_name.trim();
+    if !trimmed_dn.is_empty() && trimmed_dn != model_id {
+        return trimmed_dn.to_string();
+    }
+    let mut clean = model_id.trim().to_string();
+    for pfx in ["us.", "eu.", "apac.", "global."] {
+        if let Some(rest) = clean.strip_prefix(pfx) {
+            clean = rest.to_string();
+            break;
+        }
+    }
+    if let Some(rest) = clean.strip_prefix("anthropic.") {
+        clean = rest.to_string();
+    }
+    if let Some(idx) = clean.rfind("-v") {
+        if clean[idx + 2..].contains(':') {
+            clean.truncate(idx);
+        }
+    }
+    let raw_parts: Vec<&str> = clean.split(['-', '_']).filter(|p| !p.is_empty()).collect();
+    let mut out_parts: Vec<String> = Vec::with_capacity(raw_parts.len());
+    let mut i = 0;
+    while i < raw_parts.len() {
+        let p = raw_parts[i];
+        // Merge adjacent single-digit version parts like `4` + `6` -> `4.6` or `5` + `5` -> `5.5`
+        if i + 1 < raw_parts.len()
+            && p.len() == 1
+            && p.chars().all(|c| c.is_ascii_digit())
+            && raw_parts[i + 1].len() == 1
+            && raw_parts[i + 1].chars().all(|c| c.is_ascii_digit())
+        {
+            out_parts.push(format!("{}.{}", p, raw_parts[i + 1]));
+            i += 2;
+            continue;
+        }
+        let lower = p.to_lowercase();
+        let word = match lower.as_str() {
+            "gpt" => "GPT".to_string(),
+            "o3" => "O3".to_string(),
+            "o4" => "O4".to_string(),
+            "o5" => "O5".to_string(),
+            _ => {
+                let mut chars = p.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            }
+        };
+        out_parts.push(word);
+        i += 1;
+    }
+    let pretty = out_parts.join(" ");
+    if provider == "bedrock" {
+        format!("{pretty} (Bedrock)")
+    } else if pretty.is_empty() {
+        model_id.to_string()
+    } else {
+        pretty
+    }
+}
+
+fn model_sort_key(model_id: &str) -> (u8, i32, String) {
+    let low = model_id.to_lowercase();
+    // Group order: flagship frontier models first, descending by major/minor version
+    let family_rank = if low.starts_with("claude-opus") {
+        0
+    } else if low.starts_with("claude-sonnet") {
+        1
+    } else if low.starts_with("gemini-4-neon") {
+        2
+    } else if low.starts_with("gemini-4") || low.starts_with("gemini-helium") {
+        3
+    } else if low.starts_with("gemini-") {
+        4
+    } else if low.starts_with("gpt-") || low.starts_with("o3") || low.starts_with("o4") || low.starts_with("codex") {
+        5
+    } else if low.starts_with("claude-") {
+        6
+    } else {
+        7
+    };
+    // Extract first numeric version (e.g. `4` from `gemini-4-neon`, `31` from `gemini-3.1`, `25` from `2.5`)
+    let mut ver: i32 = 0;
+    for part in low.split(['-', '_']) {
+        if let Some((a, b)) = part.split_once('.') {
+            if let (Ok(maj), Ok(min)) = (a.parse::<i32>(), b.parse::<i32>()) {
+                ver = maj * 100 + min;
+                break;
+            }
+        } else if let Ok(maj) = part.parse::<i32>() {
+            if maj < 100 {
+                ver = maj * 100;
+                break;
+            }
+        }
+    }
+    // Pro / Neon / Opus rank slightly above Flash / Lite within same major version
+    let tier_bonus = if low.contains("neon") || low.contains("opus") || low.contains("pro") {
+        20
+    } else if low.contains("lite") || low.contains("mini") || low.contains("haiku") {
+        -10
+    } else {
+        0
+    };
+    (family_rank, -(ver + tier_bonus), low)
+}
+
+async fn discover_local_vertex_models(
+    client: &reqwest::Client,
+    project: &str,
+    location: &str,
+    account: &str,
+) -> Vec<Value> {
+    let acct = account.to_string();
+    let tok = match tokio::task::spawn_blocking(move || fetch_gcloud_access_token(&acct)).await {
+        Ok(Ok(t)) if !t.is_empty() => t,
+        _ => return Vec::new(),
+    };
+    let loc = if location.trim().is_empty() {
+        "global".to_string()
+    } else {
+        location.trim().to_lowercase()
+    };
+    let base = if loc == "global" {
+        "https://aiplatform.googleapis.com/v1beta1".to_string()
+    } else {
+        format!("https://{loc}-aiplatform.googleapis.com/v1beta1")
+    };
+    let mut out: Vec<Value> = Vec::new();
+    let mut page_token = String::new();
+    let mut use_quota_header = true;
+    for _ in 0..3 {
+        let url = format!("{base}/publishers/google/models");
+        let mut qparams: Vec<(&str, &str)> = vec![("pageSize", "100")];
+        if !page_token.is_empty() {
+            qparams.push(("pageToken", page_token.as_str()));
+        }
+        let mut req = client.get(&url).query(&qparams).bearer_auth(&tok);
+        if use_quota_header && !project.is_empty() {
+            req = req.header("x-goog-user-project", project);
+        }
+        let resp = match req.send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(_) if use_quota_header => {
+                use_quota_header = false;
+                match client.get(&url).query(&qparams).bearer_auth(&tok).send().await {
+                    Ok(r) if r.status().is_success() => r,
+                    _ => break,
+                }
+            }
+            _ => break,
+        };
+        let Ok(data) = resp.json::<Value>().await else {
+            break;
+        };
+        let items = data
+            .get("publisherModels")
+            .or_else(|| data.get("models"))
+            .and_then(|v| v.as_array());
+        if let Some(arr) = items {
+            for item in arr {
+                let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let mut mid = raw_name.rsplit('/').next().unwrap_or(raw_name);
+                if let Some((head, _)) = mid.split_once('@') {
+                    mid = head;
+                }
+                if is_coding_model_candidate(mid, "vertex") {
+                    let dn = item.get("displayName").and_then(|v| v.as_str()).unwrap_or("");
+                    let label = human_model_label(mid, "vertex", dn);
+                    out.push(json!({
+                        "id": mid,
+                        "label": label,
+                        "provider": "vertex",
+                    }));
+                }
+            }
+        }
+        page_token = data
+            .get("nextPageToken")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if page_token.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+async fn discover_local_anthropic_models(client: &reqwest::Client, api_key: &str) -> Vec<Value> {
+    let Ok(resp) = client
+        .get("https://api.anthropic.com/v1/models?limit=100")
+        .header("x-api-key", api_key)
+        .header("anthropic-version", "2023-06-01")
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(data) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = data.get("data").and_then(|v| v.as_array()) {
+        for item in arr {
+            let mid = item.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if is_coding_model_candidate(mid, "anthropic") {
+                let dn = item.get("display_name").and_then(|v| v.as_str()).unwrap_or("");
+                out.push(json!({
+                    "id": mid,
+                    "label": human_model_label(mid, "anthropic", dn),
+                    "provider": "anthropic",
+                }));
+            }
+        }
+    }
+    out
+}
+
+async fn discover_local_openai_models(client: &reqwest::Client, api_key: &str) -> Vec<Value> {
+    let Ok(resp) = client
+        .get("https://api.openai.com/v1/models")
+        .bearer_auth(api_key)
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(data) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = data.get("data").and_then(|v| v.as_array()) {
+        for item in arr {
+            let mid = item.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if is_coding_model_candidate(mid, "openai") {
+                out.push(json!({
+                    "id": mid,
+                    "label": human_model_label(mid, "openai", ""),
+                    "provider": "openai",
+                }));
+            }
+        }
+    }
+    out
+}
+
+async fn discover_local_gemini_models(client: &reqwest::Client, api_key: &str) -> Vec<Value> {
+    let Ok(resp) = client
+        .get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=100")
+        .header("x-goog-api-key", api_key)
+        .send()
+        .await
+    else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(data) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = data.get("models").and_then(|v| v.as_array()) {
+        for item in arr {
+            let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let mid = raw_name.rsplit('/').next().unwrap_or(raw_name);
+            let supports_gen = item
+                .get("supportedGenerationMethods")
+                .and_then(|v| v.as_array())
+                .map(|m| m.is_empty() || m.iter().any(|x| x.as_str() == Some("generateContent")))
+                .unwrap_or(true);
+            if supports_gen && is_coding_model_candidate(mid, "gemini") {
+                let dn = item.get("displayName").and_then(|v| v.as_str()).unwrap_or("");
+                out.push(json!({
+                    "id": mid,
+                    "label": human_model_label(mid, "vertex", dn),
+                    "provider": "vertex",
+                }));
+            }
+        }
+    }
+    out
+}
+
+async fn discover_local_bedrock_models(client: &reqwest::Client, region: &str, api_key: &str) -> Vec<Value> {
+    let reg = if region.trim().is_empty() {
+        "us-east-1".to_string()
+    } else {
+        region.trim().to_lowercase()
+    };
+    let mut out = Vec::new();
+    if let Ok(resp) = client
+        .get(format!("https://bedrock.{reg}.amazonaws.com/inference-profiles?maxResults=100"))
+        .bearer_auth(api_key)
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(data) = resp.json::<Value>().await {
+                if let Some(arr) = data.get("inferenceProfileSummaries").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let mid = item.get("inferenceProfileId").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if is_coding_model_candidate(mid, "bedrock") {
+                            let dn = item.get("inferenceProfileName").and_then(|v| v.as_str()).unwrap_or("");
+                            out.push(json!({
+                                "id": mid,
+                                "label": human_model_label(mid, "bedrock", dn),
+                                "provider": "bedrock",
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    if let Ok(resp) = client
+        .get(format!("https://bedrock.{reg}.amazonaws.com/foundation-models?byOutputModality=TEXT"))
+        .bearer_auth(api_key)
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(data) = resp.json::<Value>().await {
+                if let Some(arr) = data.get("modelSummaries").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let mid = item.get("modelId").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if is_coding_model_candidate(mid, "bedrock") {
+                            let dn = item.get("modelName").and_then(|v| v.as_str()).unwrap_or("");
+                            out.push(json!({
+                                "id": mid,
+                                "label": human_model_label(mid, "bedrock", dn),
+                                "provider": "bedrock",
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) async fn discover_local_byok_models(settings: &Map<String, Value>) -> Vec<Value> {
+    let client = build_standard_https_tls13_client(8);
+    let get_s = |k: &str| {
+        settings
+            .get(k)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let ant_key = get_s("anthropic_api_key");
+    let oai_key = get_s("openai_api_key");
+    let gem_key = get_s("gemini_api_key");
+    let vtx_proj = get_s("vertex_project");
+    let vtx_loc = get_s("vertex_location");
+    let vtx_acct = get_s("vertex_account");
+    let bdr_key = get_s("bedrock_api_key");
+    let bdr_reg = get_s("bedrock_region");
+
+    let (ant, oai, gem, vtx, bdr) = tokio::join!(
+        async {
+            if !ant_key.is_empty() {
+                discover_local_anthropic_models(&client, &ant_key).await
+            } else {
+                Vec::new()
+            }
+        },
+        async {
+            if !oai_key.is_empty() {
+                discover_local_openai_models(&client, &oai_key).await
+            } else {
+                Vec::new()
+            }
+        },
+        async {
+            if !gem_key.is_empty() {
+                discover_local_gemini_models(&client, &gem_key).await
+            } else {
+                Vec::new()
+            }
+        },
+        async {
+            if !vtx_proj.is_empty() {
+                discover_local_vertex_models(&client, &vtx_proj, &vtx_loc, &vtx_acct).await
+            } else {
+                Vec::new()
+            }
+        },
+        async {
+            if !bdr_key.is_empty() {
+                discover_local_bedrock_models(&client, &bdr_reg, &bdr_key).await
+            } else {
+                Vec::new()
+            }
+        },
+    );
+
+    let mut seen = std::collections::HashSet::new();
+    let mut combined: Vec<Value> = Vec::new();
+    for item in ant.into_iter().chain(oai).chain(vtx).chain(gem).chain(bdr) {
+        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+            if seen.insert(id.to_string()) {
+                combined.push(item);
+            }
+        }
+    }
+    combined.sort_by(|a, b| {
+        let ka = model_sort_key(a.get("id").and_then(|v| v.as_str()).unwrap_or(""));
+        let kb = model_sort_key(b.get("id").and_then(|v| v.as_str()).unwrap_or(""));
+        ka.cmp(&kb)
+    });
+    combined
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -840,5 +1411,45 @@ mod tests {
             .send()
             .await;
         assert!(err.is_err(), "Pinned TLS client must reject mismatched SPKI pin!");
+    }
+
+    #[test]
+    fn test_local_byok_model_filtering_and_labels() {
+        assert!(is_coding_model_candidate("gemini-4-neon", "vertex"));
+        assert!(is_coding_model_candidate("gemini-3.1-pro-preview", "vertex"));
+        assert!(is_coding_model_candidate("gemini-5-pro", "vertex"));
+        assert!(!is_coding_model_candidate("gemini-3-pro-image", "vertex"));
+        assert!(!is_coding_model_candidate("gemini-3.5-live-translate-preview", "vertex"));
+        assert!(!is_coding_model_candidate("gemini-nano-banana-3", "vertex"));
+        assert!(!is_coding_model_candidate("gemini-2.5-pro-exp-03-25", "vertex"));
+        assert!(!is_coding_model_candidate("gemini-1.5-pro-002", "vertex"));
+        assert!(is_coding_model_candidate("claude-opus-5-5", "anthropic"));
+        assert!(!is_coding_model_candidate("claude-2.1", "anthropic"));
+        assert!(is_coding_model_candidate("gpt-5.4", "openai"));
+        assert!(!is_coding_model_candidate("gpt-5.4-2026-01-15", "openai"));
+
+        assert_eq!(human_model_label("gemini-4-neon", "vertex", ""), "Gemini 4 Neon");
+        assert_eq!(human_model_label("claude-opus-5-5", "anthropic", ""), "Claude Opus 5.5");
+        assert_eq!(human_model_label("gpt-5.4", "openai", ""), "GPT 5.4");
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn test_live_local_vertex_discovery_smoke() {
+        let mut settings = Map::new();
+        settings.insert("vertex_project".into(), Value::String("oneai-company".into()));
+        settings.insert("vertex_location".into(), Value::String("global".into()));
+        if let Ok(acct) = std::env::var("OFCH_TEST_GCP_ACCOUNT") {
+            settings.insert("vertex_account".into(), Value::String(acct));
+        }
+        let models = discover_local_byok_models(&settings).await;
+        println!("LIVE DISCOVERED ({} models):", models.len());
+        for m in &models {
+            println!("  {} | {} | {}", m["id"], m["label"], m["provider"]);
+        }
+        assert!(
+            models.iter().any(|m| m["id"] == "gemini-4-neon"),
+            "Expected gemini-4-neon in live discovered models: {models:?}"
+        );
     }
 }
