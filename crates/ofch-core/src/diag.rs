@@ -11,25 +11,84 @@ use std::process::Command;
 
 pub struct DiagTool {
     pub stack: &'static str,
-    pub cmd: &'static str,
+    pub cmd: String,
     pub args: &'static [&'static str],
     pub exts: &'static [&'static str],
+}
+
+const PY_COMPILE_SCRIPT: &str = r#"import os, py_compile, sys, tempfile
+skip = {'.git', '.venv', 'venv', 'node_modules', '__pycache__', '.tox', '.mypy_cache', '.pytest_cache', 'dist', 'build', 'target'}
+bad = 0
+with tempfile.TemporaryDirectory() as td:
+    for root, dirs, files in os.walk('.'):
+        dirs[:] = [d for d in dirs if d not in skip]
+        for f in sorted(files):
+            if f.endswith('.py'):
+                p = os.path.join(root, f)
+                try:
+                    py_compile.compile(p, cfile=os.path.join(td, 'out.pyc'), doraise=True)
+                except py_compile.PyCompileError as e:
+                    print(e.msg, file=sys.stderr)
+                    bad += 1
+sys.exit(1 if bad else 0)
+"#;
+
+fn find_local_node_bin(cwd: &Path, name: &str) -> Option<PathBuf> {
+    for dir in cwd.ancestors() {
+        let cand = dir.join("node_modules").join(".bin").join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    None
+}
+
+fn select_python_tool(has_ruff: bool, has_pyright: bool, has_python3: bool) -> Option<DiagTool> {
+    if has_ruff {
+        Some(DiagTool {
+            stack: "Python (ruff)",
+            cmd: "ruff".into(),
+            args: &["check", "--output-format=concise", "."],
+            exts: &[".py"],
+        })
+    } else if has_pyright {
+        Some(DiagTool {
+            stack: "Python (pyright)",
+            cmd: "pyright".into(),
+            args: &["--outputjson"],
+            exts: &[".py"],
+        })
+    } else if has_python3 {
+        Some(DiagTool {
+            stack: "Python (py_compile)",
+            cmd: "python3".into(),
+            args: &["-c", PY_COMPILE_SCRIPT],
+            exts: &[".py"],
+        })
+    } else {
+        None
+    }
 }
 
 pub fn detect_diag_tools(cwd: &Path) -> Vec<DiagTool> {
     let mut tools = Vec::new();
     if cwd.join("tsconfig.json").is_file() {
-        tools.push(DiagTool {
-            stack: "TypeScript",
-            cmd: "npx",
-            args: &["--no-install", "tsc", "--noEmit", "--pretty", "false"],
-            exts: &[".ts", ".tsx"],
-        });
+        if let Some(local_tsc) = find_local_node_bin(cwd, "tsc") {
+            tools.push(DiagTool {
+                stack: "TypeScript",
+                cmd: local_tsc.to_string_lossy().into_owned(),
+                args: &["--noEmit", "--pretty", "false"],
+                exts: &[".ts", ".tsx"],
+            });
+        }
     }
     if cwd.join("Cargo.toml").is_file() {
         tools.push(DiagTool {
             stack: "Rust",
-            cmd: "cargo",
+            cmd: "cargo".into(),
             args: &["check", "--message-format=short", "--quiet"],
             exts: &[".rs", "Cargo.toml"],
         });
@@ -37,7 +96,7 @@ pub fn detect_diag_tools(cwd: &Path) -> Vec<DiagTool> {
     if cwd.join("go.mod").is_file() {
         tools.push(DiagTool {
             stack: "Go",
-            cmd: "go",
+            cmd: "go".into(),
             args: &["vet", "./..."],
             exts: &[".go"],
         });
@@ -46,26 +105,18 @@ pub fn detect_diag_tools(cwd: &Path) -> Vec<DiagTool> {
         || cwd.join("requirements.txt").is_file()
         || cwd.join("setup.py").is_file()
     {
-        if resolve_tool_bin("ruff").is_some() {
-            tools.push(DiagTool {
-                stack: "Python (ruff)",
-                cmd: "ruff",
-                args: &["check", "--output-format=concise", "."],
-                exts: &[".py"],
-            });
-        } else if resolve_tool_bin("pyright").is_some() {
-            tools.push(DiagTool {
-                stack: "Python (pyright)",
-                cmd: "pyright",
-                args: &["--outputjson"],
-                exts: &[".py"],
-            });
+        if let Some(py_tool) = select_python_tool(
+            resolve_tool_bin("ruff").is_some(),
+            resolve_tool_bin("pyright").is_some(),
+            resolve_tool_bin("python3").is_some(),
+        ) {
+            tools.push(py_tool);
         }
     }
     if cwd.join("Package.swift").is_file() && resolve_tool_bin("swift").is_some() {
         tools.push(DiagTool {
             stack: "Swift",
-            cmd: "swift",
+            cmd: "swift".into(),
             args: &["build"],
             exts: &[".swift"],
         });
@@ -73,7 +124,7 @@ pub fn detect_diag_tools(cwd: &Path) -> Vec<DiagTool> {
     if cwd.join("pubspec.yaml").is_file() && resolve_tool_bin("dart").is_some() {
         tools.push(DiagTool {
             stack: "Dart / Flutter",
-            cmd: "dart",
+            cmd: "dart".into(),
             args: &["analyze"],
             exts: &[".dart"],
         });
@@ -81,7 +132,7 @@ pub fn detect_diag_tools(cwd: &Path) -> Vec<DiagTool> {
     if cwd.join("build.zig").is_file() && resolve_tool_bin("zig").is_some() {
         tools.push(DiagTool {
             stack: "Zig",
-            cmd: "zig",
+            cmd: "zig".into(),
             args: &["build"],
             exts: &[".zig"],
         });
@@ -89,7 +140,7 @@ pub fn detect_diag_tools(cwd: &Path) -> Vec<DiagTool> {
     if cwd.join("mix.exs").is_file() && resolve_tool_bin("mix").is_some() {
         tools.push(DiagTool {
             stack: "Elixir",
-            cmd: "mix",
+            cmd: "mix".into(),
             args: &["compile"],
             exts: &[".ex", ".exs"],
         });
@@ -97,7 +148,7 @@ pub fn detect_diag_tools(cwd: &Path) -> Vec<DiagTool> {
     if cwd.join("Gemfile").is_file() && resolve_tool_bin("rubocop").is_some() {
         tools.push(DiagTool {
             stack: "Ruby (rubocop)",
-            cmd: "rubocop",
+            cmd: "rubocop".into(),
             args: &["--format", "simple"],
             exts: &[".rb"],
         });
@@ -105,7 +156,7 @@ pub fn detect_diag_tools(cwd: &Path) -> Vec<DiagTool> {
     if cwd.join("composer.json").is_file() && resolve_tool_bin("phpstan").is_some() {
         tools.push(DiagTool {
             stack: "PHP (phpstan)",
-            cmd: "phpstan",
+            cmd: "phpstan".into(),
             args: &["analyse", "--no-progress", "--error-format=raw"],
             exts: &[".php"],
         });
@@ -113,7 +164,7 @@ pub fn detect_diag_tools(cwd: &Path) -> Vec<DiagTool> {
     if cwd.join(".terraform").is_dir() && resolve_tool_bin("terraform").is_some() {
         tools.push(DiagTool {
             stack: "Terraform",
-            cmd: "terraform",
+            cmd: "terraform".into(),
             args: &["validate", "-no-color"],
             exts: &[".tf"],
         });
@@ -122,6 +173,10 @@ pub fn detect_diag_tools(cwd: &Path) -> Vec<DiagTool> {
 }
 
 pub fn resolve_tool_bin(name: &str) -> Option<PathBuf> {
+    let direct = Path::new(name);
+    if direct.components().count() > 1 && direct.is_file() {
+        return Some(direct.to_path_buf());
+    }
     if Command::new("which").arg(name).output().map(|o| o.status.success()).unwrap_or(false) {
         return Some(PathBuf::from(name));
     }
@@ -213,7 +268,7 @@ pub fn run_local_diagnostics(cwd: &Path) -> (Vec<(&'static str, bool, String)>, 
     let mut results = Vec::new();
     let mut errors = Vec::new();
     for t in tools {
-        let Some(bin) = resolve_tool_bin(t.cmd) else {
+        let Some(bin) = resolve_tool_bin(&t.cmd) else {
             results.push((t.stack, false, format!("`{}` not found on PATH", t.cmd)));
             continue;
         };
@@ -256,7 +311,7 @@ pub fn maybe_run_post_edit_diagnostics(
         if !relevant {
             continue;
         }
-        let Some(bin) = resolve_tool_bin(t.cmd) else {
+        let Some(bin) = resolve_tool_bin(&t.cmd) else {
             continue;
         };
         let Ok(out) = tool_command(&t, &bin, cwd, wrap).output() else {
@@ -323,5 +378,50 @@ mod tests {
     fn test_detect_diag_tools_finds_rust_here() {
         let tools = detect_diag_tools(Path::new(env!("CARGO_MANIFEST_DIR")));
         assert!(tools.iter().any(|t| t.stack == "Rust"));
+    }
+
+    #[test]
+    fn test_typescript_skipped_without_local_tsc_and_detected_with_local_tsc() {
+        let dir = std::env::temp_dir().join(format!("ofch-diag-ts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tsconfig.json"), "{}").unwrap();
+        assert!(
+            detect_diag_tools(&dir).iter().all(|t| t.stack != "TypeScript"),
+            "must not run npx --no-install tsc when local node_modules/.bin/tsc is absent"
+        );
+
+        let tsc = dir.join("node_modules/.bin/tsc");
+        std::fs::create_dir_all(tsc.parent().unwrap()).unwrap();
+        std::fs::write(&tsc, "#!/bin/sh\nexit 0\n").unwrap();
+        let tools = detect_diag_tools(&dir);
+        let ts = tools.iter().find(|t| t.stack == "TypeScript").expect("local tsc should be detected");
+        assert_eq!(PathBuf::from(&ts.cmd), tsc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_python_py_compile_fallback_detects_syntax_errors() {
+        let fallback = select_python_tool(false, false, true).expect("py_compile fallback");
+        assert_eq!(fallback.stack, "Python (py_compile)");
+        assert_eq!(select_python_tool(true, false, true).unwrap().stack, "Python (ruff)");
+        assert_eq!(select_python_tool(false, true, true).unwrap().stack, "Python (pyright)");
+
+        if let Some(bin) = resolve_tool_bin("python3") {
+            let dir = std::env::temp_dir().join(format!("ofch-diag-py-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("good.py"), "x = 1 + 2\n").unwrap();
+            let ok = tool_command(&fallback, &bin, &dir, &[]).output().unwrap();
+            assert!(ok.status.success(), "clean python should pass: {:?}", ok);
+
+            std::fs::write(dir.join("bad.py"), "def broken(:\n    pass\n").unwrap();
+            let err = tool_command(&fallback, &bin, &dir, &[]).output().unwrap();
+            assert!(!err.status.success(), "syntax error should fail py_compile");
+            let stderr = String::from_utf8_lossy(&err.stderr);
+            assert!(stderr.contains("bad.py") && stderr.contains("SyntaxError"), "{stderr}");
+            assert!(!dir.join("__pycache__").exists(), "fallback must not pollute workspace with __pycache__");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

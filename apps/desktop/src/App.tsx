@@ -1272,7 +1272,11 @@ export default function App() {
     {
       id: "cloud-signin",
       category: "actions",
-      title: cloudStatus?.signed_in ? "Open One AI Cloud Admin Console ↗" : "Sign in to One AI Cloud (SSO / Autopilot)",
+      title: cloudStatus?.signed_in
+        ? cloudStatus.user?.role === "owner" || cloudStatus.user?.role === "admin"
+          ? "Open One AI Cloud Admin Console ↗"
+          : "Open One AI Gateway Portal ↗"
+        : "Sign in to One AI Cloud (SSO / Autopilot)",
       keywords: "login account sso org vault",
       hint: cloudStatus?.signed_in ? cloudStatus.org?.name || "Cloud" : "SSO",
       run: () => {

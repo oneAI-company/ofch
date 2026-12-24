@@ -23,18 +23,21 @@ pub use ofch_core::diag::{
     maybe_run_post_edit_diagnostics, run_local_diagnostics, snapshot_dirty_files,
 };
 
-pub fn print_diagnostics(cwd: &Path, theme: &Theme) {
+/// Returns true when all detected checks passed (or no checker matched), false when any check failed.
+pub fn print_diagnostics(cwd: &Path, theme: &Theme) -> bool {
     let c = stdout_color();
     let (results, _) = run_local_diagnostics(cwd);
     if results.is_empty() {
         println!("{}", dim("  No supported project checker detected (TS, Rust, Go, Python, Swift, Dart, Zig, Elixir, Ruby, PHP, Terraform).\n", c));
-        return;
+        return true;
     }
+    let mut all_ok = true;
     println!();
     for (stack, ok, snippet) in results {
         if ok {
             println!("  {} {} {}", accent("✓", theme, c), bold(stack, c), dim("clean", c));
         } else {
+            all_ok = false;
             println!("  {} {} {}", red("✗", c), bold(stack, c), red("errors found", c));
             for l in snippet.lines().take(10) {
                 println!("    {} {}", dim("│", c), red(l, c));
@@ -42,6 +45,7 @@ pub fn print_diagnostics(cwd: &Path, theme: &Theme) {
         }
     }
     println!();
+    all_ok
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -82,11 +86,15 @@ fn run_mcp_login(name: &str, cfg: &Value, open: bool, quiet_without: bool, theme
     true
 }
 
-pub fn cmd_mcp(args: &[String], theme: &Theme) {
+pub fn cmd_mcp(args: &[String], theme: &Theme) -> i32 {
     let c = stdout_color();
     let sub = args.first().map(|s| s.as_str()).unwrap_or("list");
+    if matches!(sub, "-h" | "--help" | "help") {
+        println!("Usage: ofch mcp <list | add <name> <url|cmd> [args...] | remove <name> | login <name> [--no-browser] | logout <name> | tools <name> [tools or words] | call <name> <tool> [json]>");
+        return 0;
+    }
     if let Some(code) = mcp_host::pass_on(args) {
-        std::process::exit(code);
+        return code;
     }
     match sub {
         "list" => {
@@ -95,7 +103,7 @@ pub fn cmd_mcp(args: &[String], theme: &Theme) {
                 println!("\n  {} No MCP servers configured in {}", dim("○", c), dim(&mcp::config_path().display().to_string(), c));
                 println!("  {} {}", dim("Add one:", c), bold("ofch mcp add <name> <url-or-command> [args...]", c));
                 println!();
-                return;
+                return 0;
             }
             println!("\n  {} {}\n", bold("Configured MCP Servers", c), dim("(zero Turn-1 schema bloat — called on demand)", c));
             for (name, cfg) in &servers {
@@ -111,13 +119,14 @@ pub fn cmd_mcp(args: &[String], theme: &Theme) {
                 println!("  {} {}  {}", accent("●", theme, c), bold(name, c), dim(&target, c));
             }
             println!();
+            0
         }
         "add" if args.len() >= 3 => {
             let name = &args[1];
             let target = &args[2];
             if !mcp::valid_name(name) {
                 eprintln!("{} The name can only have letters, numbers, dots, dashes and underscores.", red("✗", c));
-                std::process::exit(1);
+                return 1;
             }
             let mut servers = mcp::load_servers();
             let entry = if target.starts_with("http://") || target.starts_with("https://") {
@@ -133,16 +142,29 @@ pub fn cmd_mcp(args: &[String], theme: &Theme) {
                     if !known && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
                         run_mcp_login(name, &entry, true, true, theme);
                     }
+                    0
                 }
-                Err(e) => eprintln!("{} Failed saving MCP config: {e}", red("✗", c)),
+                Err(e) => {
+                    eprintln!("{} Failed saving MCP config: {e}", red("✗", c));
+                    1
+                }
             }
         }
         "remove" | "rm" if args.len() >= 2 => {
             let name = &args[1];
             match mcp::remove_server(name) {
-                Ok(true) => println!("{} Removed MCP server {}.", accent("✓", theme, c), bold(name, c)),
-                Ok(false) => println!("{} MCP server `{name}` not found.", amber("!", c)),
-                Err(e) => eprintln!("{} Failed saving MCP config: {e}", red("✗", c)),
+                Ok(true) => {
+                    println!("{} Removed MCP server {}.", accent("✓", theme, c), bold(name, c));
+                    0
+                }
+                Ok(false) => {
+                    eprintln!("{} MCP server `{name}` not found.", amber("!", c));
+                    1
+                }
+                Err(e) => {
+                    eprintln!("{} Failed saving MCP config: {e}", red("✗", c));
+                    1
+                }
             }
         }
         "login" | "logout" if args.len() >= 2 => {
@@ -150,21 +172,24 @@ pub fn cmd_mcp(args: &[String], theme: &Theme) {
             let servers = mcp::load_servers();
             let Some(cfg) = servers.get(name) else {
                 eprintln!("{} Unknown MCP server `{name}`.", red("✗", c));
-                std::process::exit(1);
+                return 1;
             };
             if sub == "login" {
                 let open = !args.iter().any(|a| a == "--no-browser");
-                if !run_mcp_login(name, cfg, open, false, theme) {
-                    std::process::exit(1);
-                }
-                return;
+                return if run_mcp_login(name, cfg, open, false, theme) { 0 } else { 1 };
             }
             match mcp_auth::logout(cfg["url"].as_str().unwrap_or_default()) {
-                Ok(true) => println!("{} Logged out of {}.", accent("✓", theme, c), bold(name, c)),
-                Ok(false) => println!("{} You are not logged in to `{name}`.", amber("!", c)),
+                Ok(true) => {
+                    println!("{} Logged out of {}.", accent("✓", theme, c), bold(name, c));
+                    0
+                }
+                Ok(false) => {
+                    println!("{} You are not logged in to `{name}`.", amber("!", c));
+                    0
+                }
                 Err(e) => {
                     eprintln!("{} {e}", red("✗", c));
-                    std::process::exit(1);
+                    1
                 }
             }
         }
@@ -173,14 +198,17 @@ pub fn cmd_mcp(args: &[String], theme: &Theme) {
             let servers = mcp::load_servers();
             let Some(cfg) = servers.get(name) else {
                 eprintln!("{} Unknown MCP server `{name}`.", red("✗", c));
-                return;
+                return 1;
             };
             let max_desc = if std::io::stdout().is_terminal() { 80 } else { 200 };
             match mcp::tools(cfg, &Launch::default()) {
-                Ok(tools) => println!("{}", mcp::describe_tools(name, &tools, &args[2..], max_desc)),
+                Ok(tools) => {
+                    println!("{}", mcp::describe_tools(name, &tools, &args[2..], max_desc));
+                    0
+                }
                 Err(e) => {
                     eprintln!("{} {e}", red("✗", c));
-                    std::process::exit(1);
+                    1
                 }
             }
         }
@@ -192,30 +220,29 @@ pub fn cmd_mcp(args: &[String], theme: &Theme) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("{} The parameters are not valid JSON: {e}", red("✗", c));
-                    std::process::exit(1);
+                    return 1;
                 }
             };
             let servers = mcp::load_servers();
             let Some(cfg) = servers.get(name) else {
                 eprintln!("{} Unknown MCP server `{name}`.", red("✗", c));
-                return;
+                return 1;
             };
             match mcp::call(cfg, tool, &parsed_args, &Launch::default()) {
                 Ok(res) => {
                     let (text, failed) = mcp::result_text(&res);
                     println!("{text}");
-                    if failed {
-                        std::process::exit(1);
-                    }
+                    if failed { 1 } else { 0 }
                 }
                 Err(e) => {
                     eprintln!("{} {e}", red("✗", c));
-                    std::process::exit(1);
+                    1
                 }
             }
         }
         _ => {
             println!("Usage: ofch mcp <list | add <name> <url|cmd> [args...] | remove <name> | login <name> [--no-browser] | logout <name> | tools <name> [tools or words] | call <name> <tool> [json]>");
+            0
         }
     }
 }

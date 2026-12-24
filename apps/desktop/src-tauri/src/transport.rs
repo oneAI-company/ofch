@@ -640,9 +640,9 @@ impl CloudClient {
         let base = Self::resolve_base_url(settings);
         let org_id = settings.get("cloud_org_id").and_then(|v| v.as_str()).unwrap_or("").trim();
         let use_org_managed = settings
-            .get("use_org_managed")
+            .get("cloud_use_managed_llm")
             .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+            .unwrap_or(true);
         let mut local_provs: Vec<&str> = Vec::new();
         let has_str = |k: &str| {
             settings
@@ -1702,6 +1702,48 @@ mod tests {
         // Unsupported type fails cleanly
         let err = exchange_gcp_credentials_json(&client, r#"{"type":"unknown"}"#).await;
         assert!(err.is_err());
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn test_fetch_models_defaults_to_cloud_use_managed_llm_true() {
+        use axum::{routing::get, Json, Router};
+
+        let mock_app = Router::new().route(
+            "/api/v1/models",
+            get(|| async {
+                Json(json!({
+                    "default_model": "org-managed-model",
+                    "models": [
+                        { "id": "org-managed-model", "label": "Org Managed", "provider": "vertex" }
+                    ],
+                    "discovered": false
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.unwrap();
+        });
+
+        let client = CloudClient::new();
+        // Omit `cloud_use_managed_llm` (should default to true) while providing a local key:
+        // server-returned org catalog must NOT be overwritten by local BYOK discovery.
+        let mut settings = Map::new();
+        settings.insert("cloud_url".into(), Value::String(format!("http://{addr}")));
+        settings.insert("cloud_token".into(), Value::String("tok-test".into()));
+        settings.insert("cloud_org_id".into(), Value::String("org-1".into()));
+        settings.insert("anthropic_api_key".into(), Value::String("sk-ant-invalid-local".into()));
+
+        let res = client
+            .fetch_models(&settings)
+            .await
+            .expect("fetch_models ok")
+            .expect("Some payload");
+        assert_eq!(res["default_model"].as_str(), Some("org-managed-model"));
+        assert_eq!(res["models"][0]["id"].as_str(), Some("org-managed-model"));
 
         srv.abort();
     }

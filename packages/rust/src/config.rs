@@ -40,22 +40,53 @@ pub fn cli_sessions_dir() -> PathBuf {
 }
 
 fn write_private_json(path: &Path, val: &Value) -> Result<(), String> {
-    // Symlink-safe: if `path` is a symlink, write through to its target rather than replacing it
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
-    }
-    let body = serde_json::to_string_pretty(val).map_err(|e| e.to_string())? + "\n";
-    fs::write(&target, body).map_err(|e| e.to_string())?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    }
+    let body = serde_json::to_string_pretty(val).map_err(|e| e.to_string())? + "\n";
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("private");
+    let tmp_path = parent.join(format!(
+        ".{file_name}.tmp-{}-{:016x}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+
+    let mut open = fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = open.open(&tmp_path)?;
+        std::io::Write::write_all(&mut f, body.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+    // Atomic rename replaces `path` (even if a symlink was planted there) without ever following it.
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.to_string());
     }
     Ok(())
 }
@@ -466,7 +497,12 @@ pub fn active_provider_label(model: &str, org: Option<&Value>, theme: &Theme, c:
             if explicit_proj.is_empty() && (org_summary.contains("vertex") || org_summary.contains("gemini")) {
                 if org_summary.contains("vertex") {
                     if let Some(wif_proj) = &org_summary.vertex_wif_project {
-                        return format!("{} {}", accent("Vertex AI", theme, c), dim(&format!("(Org WIF · {wif_proj})"), c));
+                        let meta = if wif_proj.is_empty() {
+                            "(Org WIF)".to_string()
+                        } else {
+                            format!("(Org WIF · {wif_proj})")
+                        };
+                        return format!("{} {}", accent("Vertex AI", theme, c), dim(&meta, c));
                     }
                     return format!("{} {}", accent("Vertex AI", theme, c), dim("(Org Vault)", c));
                 }
@@ -1148,5 +1184,30 @@ mod snapshot_tests {
             }
         });
         assert_eq!(org_vault_summary(Some(&org)), vec!["vertex", "bedrock"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_json_is_atomic_0600_and_never_follows_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = env::temp_dir().join(format!("ofch-priv-{:x}", rand::random::<u64>()));
+        let cfg_dir = tmp.join("cfg");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let victim = tmp.join("victim.txt");
+        fs::write(&victim, "DO_NOT_TOUCH").unwrap();
+        let target = cfg_dir.join("session.json");
+        std::os::unix::fs::symlink(&victim, &target).unwrap();
+
+        write_private_json(&target, &json!({ "token": "secret" })).unwrap();
+
+        // Victim file must remain completely untouched
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "DO_NOT_TOUCH");
+        // Target must now be a regular 0600 file, not a symlink
+        let meta = fs::symlink_metadata(&target).unwrap();
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&cfg_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(load_json_obj(&target).get("token").and_then(|v| v.as_str()), Some("secret"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

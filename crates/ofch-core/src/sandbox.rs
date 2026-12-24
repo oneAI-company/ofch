@@ -242,6 +242,8 @@ fn seatbelt_profile(home: Option<&Path>, data_dir: &Path, readonly_dirs: &[PathB
         join_all(&data, &["bin"])
             .chain(join_all(&homes, HOST_STARTUP_FILES))
             .chain(join_all(&homes, RUNS_LATER))
+            .chain(join_all(&homes, &[".config/ofch/config.json"]))
+            .chain(home.is_some().then(|| crate::mcp::config_dir().join("config.json")))
             .chain(join_all(&homebrew, HOMEBREW_RUNS_LATER))
             .chain(readonly_dirs.iter().cloned()),
     );
@@ -260,6 +262,51 @@ fn seatbelt_profile(home: Option<&Path>, data_dir: &Path, readonly_dirs: &[PathB
     rules.push(")".to_string());
     push_ancestor_rename_rules(&mut rules, &[&denied_dirs, &denied_files, &read_only]);
     rules.join("\n")
+}
+
+/// Returns true when `path` points to (or inside) a sensitive credential store,
+/// harness secret/config file, or private browser/approval directory.
+/// Reuses the canonical sandbox credential lists so upload and Seatbelt boundaries stay in lockstep.
+pub fn is_sensitive_path(path: &Path, real_home: &Path, data_dir: &Path) -> bool {
+    let candidates = with_resolved([path.to_path_buf()]);
+    let homes = bases(real_home);
+    let data = bases(data_dir);
+
+    let sensitive_dirs = with_resolved(
+        join_all(&homes, CREDENTIAL_DIRS)
+            .chain(join_all(&homes, LINUX_CREDENTIAL_DIRS))
+            .chain(join_all(&data, PRIVATE_DATA_SUBDIRS)),
+    );
+    if candidates
+        .iter()
+        .any(|c| sensitive_dirs.iter().any(|d| c.starts_with(d)))
+    {
+        return true;
+    }
+
+    let sensitive_files = with_resolved(
+        join_all(&homes, CREDENTIAL_FILES)
+            .chain(join_all(&homes, LINUX_CREDENTIAL_FILES))
+            .chain(join_all(
+                &homes,
+                &[
+                    ".config/ofch/config.json",
+                    ".config/ofch/mcp.json",
+                    ".config/ofch/mcp-auth.json",
+                ],
+            ))
+            .chain(join_all(&data, PRIVATE_DATA_FILES))
+            .chain([
+                crate::mcp::config_path(),
+                crate::mcp_auth::store_path(),
+                crate::mcp::config_dir().join("config.json"),
+                crate::mcp::config_dir().join("session.json"),
+                crate::mcp::config_dir().join("keys.json"),
+            ]),
+    );
+    candidates
+        .iter()
+        .any(|c| sensitive_files.iter().any(|f| c == f || c.starts_with(f)))
 }
 
 /// Build a macOS XNU kernel Seatbelt (`sandbox-exec`) profile denying agent bash access
@@ -750,7 +797,13 @@ mod tests {
         };
         let in_dirs: Vec<String> = CREDENTIAL_DIRS.iter().map(|d| format!("{d}/x")).collect();
         let logins: Vec<&str> = CREDENTIAL_FILES.iter().copied().chain(in_dirs.iter().map(String::as_str)).collect();
-        let runs_later: Vec<&str> = HOST_STARTUP_FILES.iter().chain(RUNS_LATER).copied().filter(|p| !home.join(p).exists()).collect();
+        let runs_later: Vec<&str> = HOST_STARTUP_FILES
+            .iter()
+            .chain(RUNS_LATER)
+            .chain(&[".config/ofch/config.json"])
+            .copied()
+            .filter(|p| !home.join(p).exists())
+            .collect();
         for path in &logins {
             write(home.join(path), "LEAK\n");
         }
@@ -809,5 +862,51 @@ mod tests {
         assert!(!server[2].contains("lsopen") && server[2].contains(".pgpass"));
         assert!(Command::new(&server[0]).args(&server[1..]).arg("/usr/bin/true").status().unwrap().success());
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn is_sensitive_path_blocks_canonical_credentials_and_symlinks() {
+        let tmp = std::env::temp_dir().join(format!("ofch-sens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let home = tmp.join("home");
+        let data = tmp.join("data");
+        let work = tmp.join("work");
+        for d in [
+            home.join(".config/ofch"),
+            home.join(".codex"),
+            home.join(".docker"),
+            data.join("browser_profile"),
+            work.clone(),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let blocked = [
+            home.join(".config/ofch/session.json"),
+            home.join(".config/ofch/keys.json"),
+            home.join(".config/ofch/config.json"),
+            home.join(".claude.json"),
+            home.join(".codex/auth.json"),
+            home.join(".netrc"),
+            home.join(".npmrc"),
+            home.join(".docker/config.json"),
+            data.join("browser_profile/Cookies"),
+            data.join(".secrets.json"),
+            data.join("settings.json"),
+        ];
+        for p in &blocked {
+            std::fs::write(p, "secret").unwrap();
+            assert!(is_sensitive_path(p, &home, &data), "must block {}", p.display());
+        }
+        let safe = work.join("README.md");
+        std::fs::write(&safe, "ok").unwrap();
+        assert!(!is_sensitive_path(&safe, &home, &data));
+
+        #[cfg(unix)]
+        {
+            let link = work.join("sneaky.txt");
+            std::os::unix::fs::symlink(home.join(".config/ofch/session.json"), &link).unwrap();
+            assert!(is_sensitive_path(&link, &home, &data), "must block symlink to sensitive file");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

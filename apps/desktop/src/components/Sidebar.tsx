@@ -654,17 +654,20 @@ export function Sidebar({
             {activeDailyCap > 0 ? ` / $${activeDailyCap.toFixed(0)}` : " today"}
             {compactSaved && <span className="foot-saved"> · {compactSaved}</span>}
           </span>
-          {cloudStatus?.signed_in ? (
-            <button
-              type="button"
-              className="foot-action"
-              onClick={() => openExternalUrl(cloudStatus.admin_url)}
-              title="Open Company Admin & SSO Console"
-            >
-              <span>Admin</span>
-              <ExternalLink size={11} />
-            </button>
-          ) : (
+          {cloudStatus?.signed_in ? (() => {
+            const isOrgAdmin = cloudStatus.user?.role === "owner" || cloudStatus.user?.role === "admin";
+            return (
+              <button
+                type="button"
+                className="foot-action"
+                onClick={() => openExternalUrl(cloudStatus.admin_url)}
+                title={isOrgAdmin ? "Open Company Admin & SSO Console" : "Open Gateway Portal"}
+              >
+                <span>{isOrgAdmin ? "Admin" : "Portal"}</span>
+                <ExternalLink size={11} />
+              </button>
+            );
+          })() : (
             <button type="button" className="foot-action" onClick={onOpenCloudLogin}>
               <span>Sign in</span>
             </button>

@@ -45,6 +45,8 @@ export function SettingsModal({
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [form, setForm] = useState<DeskSettings>({ ...settings });
   const [saving, setSaving] = useState(false);
+  const userRole = cloudStatus?.user?.role || "member";
+  const isOrgAdmin = userRole === "owner" || userRole === "admin";
 
   useEffect(() => {
     setForm((prev) => ({
@@ -180,7 +182,7 @@ export function SettingsModal({
               {cloudStatus?.signed_in ? (
                 <div style={{ display: "flex", gap: 8, flexShrink: 0 }}>
                   <button type="button" className="ghost-btn" style={{ whiteSpace: "nowrap" }} onClick={() => openExternalUrl(cloudStatus.admin_url)}>
-                    Admin ↗
+                    {isOrgAdmin ? "Admin ↗" : "Portal ↗"}
                   </button>
                   <button type="button" className="ghost-btn" style={{ whiteSpace: "nowrap" }} onClick={onSyncCloudSkills}>
                     Sync skills
@@ -219,7 +221,9 @@ export function SettingsModal({
                   >
                     {orgProviders.length > 0
                       ? `Active in workspace: ${orgProviders.join(", ")}`
-                      : "No workspace provider configured yet in Admin Console"}
+                      : isOrgAdmin
+                        ? "No workspace provider configured yet in Admin Console"
+                        : "No workspace provider configured yet (ask your workspace admin)"}
                   </span>
                 </span>
                 <input

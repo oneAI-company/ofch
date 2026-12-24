@@ -90,13 +90,27 @@ test("keeps Step 02 open after fresh sign-in so user can choose org WIF vs local
   assert.equal(state.needsOnboarding, true);
 });
 
-test("requires GCP project ID for Vertex WIF to count as configured", () => {
+test("detects Vertex WIF from wif_configured boolean even when project is omitted for member role", () => {
+  const { labels, hasKeyless } = summarizeOrgProviders({
+    vertex: {
+      enabled: true,
+      auth_mode: "wif",
+      wif_configured: true,
+      sa_configured: false,
+    },
+  });
+  assert.deepEqual(labels, ["Vertex AI (WIF Keyless)"]);
+  assert.equal(hasKeyless, true);
+});
+
+test("requires GCP project ID when only wif_provider is set without wif_configured", () => {
   const { labels } = summarizeOrgProviders({
     vertex: {
       enabled: true,
       auth_mode: "wif",
+      wif_provider: "projects/123/locations/global/workloadIdentityPools/p/providers/q",
       project: "",
-      wif_configured: true,
+      wif_configured: false,
       sa_configured: false,
     },
   });
