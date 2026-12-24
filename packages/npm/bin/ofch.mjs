@@ -14,7 +14,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { spawn, spawnSync } from "node:child_process";
 
-const VERSION = "0.6.1";
+const VERSION = "0.6.2";
 const DEFAULT_API_URL = "https://ofch.oneai.company";
 const DEFAULT_MODEL = "gemini-4-neon";
 const DEFAULT_MAX_TURNS = 40;
