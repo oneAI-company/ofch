@@ -367,7 +367,7 @@ class ThreadSummary {
       branch: (j['branch'] ?? '').toString(),
       turns: (j['turns'] is num) ? (j['turns'] as num).toInt() : 0,
       costUsd: (j['cost_usd'] is num) ? (j['cost_usd'] as num).toDouble() : 0,
-      maxCostUsd: (j['max_cost_usd'] is num) ? (j['max_cost_usd'] as num).toDouble() : 1.0,
+      maxCostUsd: (j['max_cost_usd'] is num) ? (j['max_cost_usd'] as num).toDouble() : 0.0,
       ctxTokens: (j['ctx_tokens'] is num) ? (j['ctx_tokens'] as num).toInt() : 0,
       cachePct: (j['cache_pct'] is num) ? (j['cache_pct'] as num).toDouble() : 0,
       timers: rawTimers is List
