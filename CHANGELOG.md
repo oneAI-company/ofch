@@ -2,6 +2,11 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.3
+
+- Volume seat pricing in onboarding ($69.99 down to $49.99)
+- Clear tier breakdown for 1-4, 5-24, 25-99 and 100+ seats
+
 ## 0.6.2
 
 - Model list now shows only models your keys can reach
