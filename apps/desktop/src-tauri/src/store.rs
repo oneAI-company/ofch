@@ -174,6 +174,25 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Open a file in a folder that the agent can write to. A link there could lead to a file that is closed to the
+/// agent, so the file must really be below `root`, and no link is followed after this check.
+pub fn open_inside(root: &Path, path: &Path, opts: &mut fs::OpenOptions) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(target_os = "macos")]
+    const NO_LINKS: i32 = libc::O_NOFOLLOW_ANY;
+    #[cfg(not(target_os = "macos"))]
+    const NO_LINKS: i32 = libc::O_NOFOLLOW;
+    // A new file has no real path yet, but its folder has one
+    let real = fs::canonicalize(path).or_else(|_| {
+        let dir = fs::canonicalize(path.parent().unwrap_or(root))?;
+        Ok::<_, std::io::Error>(dir.join(path.file_name().unwrap_or_default()))
+    })?;
+    if !real.starts_with(root) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    opts.custom_flags(NO_LINKS).open(real)
+}
+
 pub fn atomic_write_json(path: &Path, value: &Value) -> std::io::Result<()> {
     let mut s = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string());
     s.push('\n');

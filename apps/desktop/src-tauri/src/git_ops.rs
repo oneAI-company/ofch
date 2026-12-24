@@ -1,19 +1,20 @@
 //! Git repository, isolated worktree, binary-safe diff, and local shell helpers.
 
 use crate::models::{DiffFile, DiffLine, DiffPayload};
-use crate::store::{get_real_home_dir, random_hex};
+use crate::store::{get_real_home_dir, open_inside, random_hex};
+use ofch_core::diag::git_command;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn run_git_with_timeout(args: &[&str], cwd: &Path, timeout: Duration) -> (i32, String, String) {
-    let mut child = match Command::new("git")
+/// `wrap` holds the words that start the sandbox. It is empty for what the user asked for with a click.
+fn run_git_with_timeout(args: &[&str], cwd: &Path, wrap: &[String], timeout: Duration) -> (i32, String, String) {
+    let mut child = match git_command(cwd, wrap)
         .args(args)
-        .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -77,13 +78,18 @@ fn run_git_with_timeout(args: &[&str], cwd: &Path, timeout: Duration) -> (i32, S
 }
 
 fn run_git(args: &[&str], cwd: &Path) -> (i32, String, String) {
-    run_git_with_timeout(args, cwd, Duration::from_secs(12))
+    run_git_sandboxed(args, cwd, &[])
+}
+
+fn run_git_sandboxed(args: &[&str], cwd: &Path, wrap: &[String]) -> (i32, String, String) {
+    run_git_with_timeout(args, cwd, wrap, Duration::from_secs(12))
 }
 
 pub fn is_git_repo(path: &Path) -> bool {
     let (rc, out, _) = run_git_with_timeout(
         &["rev-parse", "--is-inside-work-tree"],
         path,
+        &[],
         Duration::from_secs(3),
     );
     rc == 0 && out.trim() == "true"
@@ -97,7 +103,7 @@ fn parse_github_repo(remote_url: &str) -> String {
         .unwrap_or_default()
 }
 
-pub fn get_git_freshness(path: &Path) -> Value {
+pub fn get_git_freshness(path: &Path, wrap: &[String]) -> Value {
     if !is_git_repo(path) {
         return json!({
             "is_git": false,
@@ -111,21 +117,22 @@ pub fn get_git_freshness(path: &Path) -> Value {
             "behind": 0,
         });
     }
-    let (_, branch_raw, _) = run_git(&["rev-parse", "--abbrev-ref", "HEAD"], path);
-    let (_, head_sha_raw, _) = run_git(&["rev-parse", "--short", "HEAD"], path);
-    let (_, head_date_raw, _) = run_git(&["log", "-1", "--format=%cs", "HEAD"], path);
+    let git = |args: &[&str]| run_git_sandboxed(args, path, wrap);
+    let (_, branch_raw, _) = git(&["rev-parse", "--abbrev-ref", "HEAD"]);
+    let (_, head_sha_raw, _) = git(&["rev-parse", "--short", "HEAD"]);
+    let (_, head_date_raw, _) = git(&["log", "-1", "--format=%cs", "HEAD"]);
     let branch = branch_raw.trim().to_string();
     let head_sha = head_sha_raw.trim().to_string();
     let head_date = head_date_raw.trim().to_string();
 
     // Find upstream tracking ref first; fallback to origin/main or origin/master (important for detached/worktree branches)
     let mut remote_ref = String::new();
-    let (u_rc, u_out, _) = run_git(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], path);
+    let (u_rc, u_out, _) = git(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
     if u_rc == 0 && !u_out.trim().is_empty() {
         remote_ref = u_out.trim().to_string();
     } else {
         for cand in ["origin/main", "origin/master"] {
-            let (c_rc, _, _) = run_git(&["rev-parse", "--verify", "--quiet", cand], path);
+            let (c_rc, _, _) = git(&["rev-parse", "--verify", "--quiet", cand]);
             if c_rc == 0 {
                 remote_ref = cand.to_string();
                 break;
@@ -139,16 +146,16 @@ pub fn get_git_freshness(path: &Path) -> Value {
     let mut behind: u64 = 0;
 
     if !remote_ref.is_empty() {
-        let (s_rc, s_out, _) = run_git(&["rev-parse", "--short", &remote_ref], path);
+        let (s_rc, s_out, _) = git(&["rev-parse", "--short", &remote_ref]);
         if s_rc == 0 {
             remote_sha = s_out.trim().to_string();
         }
-        let (d_rc, d_out, _) = run_git(&["log", "-1", "--format=%cs", &remote_ref], path);
+        let (d_rc, d_out, _) = git(&["log", "-1", "--format=%cs", &remote_ref]);
         if d_rc == 0 {
             remote_date = d_out.trim().to_string();
         }
         let range = format!("HEAD...{remote_ref}");
-        let (ab_rc, ab_out, _) = run_git(&["rev-list", "--left-right", "--count", &range], path);
+        let (ab_rc, ab_out, _) = git(&["rev-list", "--left-right", "--count", &range]);
         if ab_rc == 0 {
             let parts: Vec<&str> = ab_out.split_whitespace().collect();
             if parts.len() == 2 {
@@ -171,8 +178,8 @@ pub fn get_git_freshness(path: &Path) -> Value {
     })
 }
 
-pub fn format_git_freshness_note(path: &Path) -> Option<String> {
-    let f = get_git_freshness(path);
+pub fn format_git_freshness_note(path: &Path, wrap: &[String]) -> Option<String> {
+    let f = get_git_freshness(path, wrap);
     let behind = f.get("behind").and_then(|v| v.as_u64()).unwrap_or(0);
     if behind == 0 {
         return None;
@@ -240,7 +247,7 @@ pub fn list_sibling_directories(project_dir: &Path) -> Vec<Value> {
         .collect()
 }
 
-pub fn get_repo_info(path: &Path) -> Value {
+pub fn get_repo_info(path: &Path, wrap: &[String]) -> Value {
     if !is_git_repo(path) {
         return json!({
             "is_git": false,
@@ -255,8 +262,8 @@ pub fn get_repo_info(path: &Path) -> Value {
             "behind": 0,
         });
     }
-    let fresh = get_git_freshness(path);
-    let (_, remote, _) = run_git(&["remote", "get-url", "origin"], path);
+    let fresh = get_git_freshness(path, wrap);
+    let (_, remote, _) = run_git_sandboxed(&["remote", "get-url", "origin"], path, wrap);
     let rem = remote.trim().to_string();
     json!({
         "is_git": true,
@@ -297,7 +304,7 @@ pub fn create_worktree(repo_dir: &Path, worktrees_root: &Path, slug_hint: &str) 
     let wt_str = wt_dir.to_string_lossy().to_string();
     // Checking out a large repository takes far longer than the default git timeout
     let (rc, _, err) =
-        run_git_with_timeout(&["worktree", "add", "-b", &branch, &wt_str, "HEAD"], repo_dir, Duration::from_secs(180));
+        run_git_with_timeout(&["worktree", "add", "-b", &branch, &wt_str, "HEAD"], repo_dir, &[], Duration::from_secs(180));
     if rc != 0 {
         // Clear the half-created checkout and branch; both names are unique to this call
         let _ = run_git(&["worktree", "remove", "--force", "--force", &wt_str], repo_dir);
@@ -430,7 +437,7 @@ pub fn parse_unified_diff(diff_text: &str) -> Vec<DiffFile> {
     files
 }
 
-pub fn get_workspace_diff(workspace_dir: &Path, base_sha: &str) -> DiffPayload {
+pub fn get_workspace_diff(workspace_dir: &Path, base_sha: &str, wrap: &[String]) -> DiffPayload {
     if !is_git_repo(workspace_dir) {
         return DiffPayload {
             is_git: false,
@@ -441,18 +448,19 @@ pub fn get_workspace_diff(workspace_dir: &Path, base_sha: &str) -> DiffPayload {
             total_del: 0,
         };
     }
-    let info = get_repo_info(workspace_dir);
+    let git = |args: &[&str]| run_git_sandboxed(args, workspace_dir, wrap);
+    let info = get_repo_info(workspace_dir, wrap);
     let target = if base_sha.trim().is_empty() { "HEAD" } else { base_sha.trim() };
-    let (rc, mut diff_out, _) = run_git(&["diff", "--no-color", target], workspace_dir);
+    let (rc, mut diff_out, _) = git(&["diff", "--no-color", target]);
     if rc != 0 {
-        let (_, fallback_out, _) = run_git(&["diff", "--no-color"], workspace_dir);
+        let (_, fallback_out, _) = git(&["diff", "--no-color"]);
         diff_out = fallback_out;
     }
 
     let mut files = parse_unified_diff(&diff_out);
     let seen: std::collections::HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
 
-    let (_, untracked, _) = run_git(&["ls-files", "--others", "--exclude-standard"], workspace_dir);
+    let (_, untracked, _) = git(&["ls-files", "--others", "--exclude-standard"]);
     for rel in untracked.lines().take(40) {
         let rel = rel.trim();
         if rel.is_empty() || seen.contains(rel) {
@@ -575,7 +583,7 @@ pub fn commit_all(workspace_dir: &Path, message: &str) -> Result<Value, String> 
 }
 
 pub fn push_and_open_pr(workspace_dir: &Path, title: &str, draft: bool) -> Result<Value, String> {
-    let info = get_repo_info(workspace_dir);
+    let info = get_repo_info(workspace_dir, &[]);
     let branch = info["branch"].as_str().unwrap_or("").to_string();
     if branch.is_empty() || branch == "main" || branch == "master" {
         return Err("Switch to a feature or worktree branch before opening a PR.".into());
@@ -644,9 +652,13 @@ pub fn run_local_shell(workspace_dir: &Path, session_dir: &Path, command: &str) 
         entry.push('\n');
     }
     entry.push_str(&format!("[exit {rc} · {dur:.1}s]\n\n"));
-    let mut existing = fs::read_to_string(&shell_log).unwrap_or_default();
+    let mut existing = String::new();
+    let root = fs::canonicalize(session_dir).unwrap_or_else(|_| session_dir.to_path_buf());
+    if let Ok(mut f) = open_inside(&root, &shell_log, fs::OpenOptions::new().read(true).create(true).append(true)) {
+        let _ = f.read_to_string(&mut existing);
+        let _ = f.write_all(entry.as_bytes());
+    }
     existing.push_str(&entry);
-    let _ = fs::write(&shell_log, &existing);
     crate::executor::append_pending_shell_event(session_dir, cmd, rc, dur, &combined);
     let tail: String = if existing.len() > 24000 {
         existing.chars().rev().take(24000).collect::<String>().chars().rev().collect()
@@ -693,12 +705,12 @@ mod tests {
         assert_eq!(run_git(&["push", "origin", "main"], &work).0, 0);
         assert_eq!(run_git(&["reset", "--hard", "HEAD~2"], &work).0, 0);
 
-        let f = get_git_freshness(&work);
+        let f = get_git_freshness(&work, &[]);
         assert_eq!(f["is_git"], json!(true));
         assert_eq!(f["behind"], json!(2));
         assert_eq!(f["remote_ref"], json!("origin/main"));
 
-        let note = format_git_freshness_note(&work).expect("stale repo should emit freshness note");
+        let note = format_git_freshness_note(&work, &[]).expect("stale repo should emit freshness note");
         assert!(note.contains("2 commits behind"));
         assert!(note.contains("origin/main"));
 
@@ -715,7 +727,7 @@ mod tests {
         assert_eq!(updated["readonly_folders"].as_array().unwrap().len(), 1);
 
         let ro_dirs = store.get_project_readonly_folders(pid);
-        let ctx = build_turn1_workspace_context(&work, &[], &ro_dirs).expect("context should be built");
+        let ctx = build_turn1_workspace_context(&work, &[], &ro_dirs, &[]).expect("context should be built");
         assert!(ctx.contains("2 commits behind"));
         assert!(ctx.contains("reference-docs"));
         assert!(ctx.contains("kernel-enforced read-only"));

@@ -32,8 +32,10 @@ jobs:
           cargo build -p ofch && cp target/debug/ofch out/plain/ofch
           OFCH_BWRAP="$RUNNER_TEMP/bwrap/bwrap" cargo build -p ofch && cp target/debug/ofch out/bundled/ofch
           strip out/*/ofch
-      - name: Unit tests
-        run: cargo test -p ofch-core -p ofch
+      - name: Unit tests, with a working sandbox
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          OFCH_BWRAP="$RUNNER_TEMP/bwrap/bwrap" cargo test -p ofch-core -p ofch
       - uses: actions/upload-artifact@v4
         with:
           name: test-${{ runner.arch }}

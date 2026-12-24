@@ -104,7 +104,7 @@ npm i -g @oneai-company/ofch
 pipx install ofch
 ```
 
-Windows, Alpine, and Linux systems older than about 2022 get a simple version without the sandbox, skills, MCP and undo.
+Windows, Alpine, and Linux systems older than about 2022 get a simple version without the sandbox, skills, MCP and undo. In a terminal, it asks before every command.
 
 **Or build from source with Cargo:**
 ```bash
@@ -292,6 +292,7 @@ cd apps/desktop && pnpm install && pnpm tauri dev
 - **CLI sandbox on macOS and Linux:** Commands cannot read files with keys and passwords, such as `~/.ssh`, `~/.aws`, `~/.npmrc`, your MCP logins or the settings of other AI tools. They also cannot change your shell's startup files. If a command needs one of them, the CLI asks you first. `--trust` or `/trust` turns the sandbox off.
 - **Linux uses [Bubblewrap](https://github.com/containers/bubblewrap):** `ofch` takes the one from your system, or its own copy if there is none. Docker, your SSH agent and `sudo` don't work inside the sandbox, so the CLI asks you before it runs such a command without it. While `ofch` runs, you may see a few empty files in your home folder, such as `.bash_profile`. They keep commands from creating these files and go away when `ofch` ends.
 - **If Linux blocks the sandbox,** as Ubuntu 24.04 and many containers do, `ofch doctor` tells you how to allow it. Until then, the CLI asks before every command in a terminal. `ofch exec` and piped runs can't ask, so they stop. In a container that is your protection anyway, use `ofch exec --trust`.
+- **The simple version has no sandbox.** In a terminal, it asks before every command until you turn that off with `--trust` or `/confirm`. `ofch exec` and piped runs don't ask.
 
 ---
 

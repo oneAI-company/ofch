@@ -13,7 +13,7 @@ use crate::executor::{
     clear_pending_host_approval, clear_pending_shell_events, exec_bash_host_approved, exec_bash_scrubbed,
     prune_transcript_entry, read_pending_host_approval, read_pending_shell_events, read_plan_steps, truncate_for_fork,
     rollback_transcript, run_thin_turn_loop, save_uploaded_attachment, stage_pending_user_attachments,
-    summarize_transcript, write_plan_steps, RunControl,
+    sandbox_wrap, summarize_transcript, write_plan_steps, RunControl, HOST_COMMAND_MAX_SECS,
 };
 use crate::timers::{build_wakeup_prompt, format_duration_short, now_ms, ThreadTimer};
 use crate::git_ops::{
@@ -104,6 +104,11 @@ impl AppState {
             ipc_token,
             daemon_url,
         })
+    }
+
+    /// The sandbox for git calls that the app makes on its own.
+    fn git_wrap(&self) -> Vec<String> {
+        sandbox_wrap(&self.store.data_dir, &[], false)
     }
 
     pub fn invalidate_models_cache(&self) {
@@ -472,7 +477,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/threads/:thread_id/uploads",
             post(h_upload_thread_attachment).layer(axum::extract::DefaultBodyLimit::max(70 * 1024 * 1024)),
         )
-        .route("/api/threads/:thread_id/queued/:idx", delete(h_delete_queued_message))
+        .route("/api/threads/:thread_id/queued/:idx", delete(h_delete_queued_message).post(h_send_queued_message))
         .route("/api/threads/:thread_id/timers", get(h_list_timers).post(h_create_timer))
         .route("/api/threads/:thread_id/timers/:timer_id", delete(h_cancel_timer))
         .route("/api/threads/:thread_id/timers/:timer_id/wake", post(h_wake_timer))
@@ -638,9 +643,9 @@ async fn h_reload_themes(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(Value::Object(fresh))
 }
 
-fn enrich_project_json(mut p: Value) -> Value {
+fn enrich_project_json(mut p: Value, git_wrap: &[String]) -> Value {
     let path_s = p.get("path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let info = get_repo_info(Path::new(&path_s));
+    let info = get_repo_info(Path::new(&path_s), git_wrap);
     if let (Some(po), Some(io)) = (p.as_object_mut(), info.as_object()) {
         for (k, v) in io {
             po.insert(k.clone(), v.clone());
@@ -652,9 +657,10 @@ fn enrich_project_json(mut p: Value) -> Value {
 
 async fn h_list_projects(State(state): State<Arc<AppState>>) -> Json<Value> {
     let projects = state.store.list_projects();
+    let wrap = Arc::new(state.git_wrap());
     let tasks = projects.into_iter().map(|p| {
-        let fallback = p.clone();
-        tokio::task::spawn_blocking(move || enrich_project_json(p))
+        let (fallback, wrap) = (p.clone(), wrap.clone());
+        tokio::task::spawn_blocking(move || enrich_project_json(p, &wrap))
             .map(move |res| res.unwrap_or(fallback))
     });
     let out: Vec<Value> = futures_util::future::join_all(tasks).await;
@@ -670,8 +676,8 @@ struct ProjectCreateReq {
 async fn h_add_project(State(state): State<Arc<AppState>>, Json(req): Json<ProjectCreateReq>) -> Response {
     match state.store.add_project(&req.path, req.name.as_deref()) {
         Ok(p) => {
-            let fallback = p.clone();
-            let enriched = tokio::task::spawn_blocking(move || enrich_project_json(p))
+            let (fallback, wrap) = (p.clone(), state.git_wrap());
+            let enriched = tokio::task::spawn_blocking(move || enrich_project_json(p, &wrap))
                 .await
                 .unwrap_or(fallback);
             Json(enriched).into_response()
@@ -705,7 +711,7 @@ async fn h_add_project_readonly_folder(
     Json(req): Json<ReadonlyFolderReq>,
 ) -> Response {
     match state.store.add_project_readonly_folder(&project_id, &req.path) {
-        Ok(p) => Json(enrich_project_json(p)).into_response(),
+        Ok(p) => Json(enrich_project_json(p, &state.git_wrap())).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -716,7 +722,7 @@ async fn h_remove_project_readonly_folder(
     Json(req): Json<ReadonlyFolderReq>,
 ) -> Response {
     match state.store.remove_project_readonly_folder(&project_id, &req.path) {
-        Ok(p) => Json(enrich_project_json(p)).into_response(),
+        Ok(p) => Json(enrich_project_json(p, &state.git_wrap())).into_response(),
         Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
     }
 }
@@ -1058,7 +1064,7 @@ async fn h_create_thread(State(state): State<Arc<AppState>>, Json(req): Json<Thr
     let mut base_sha = String::new();
 
     if is_git_repo(&repo_path) {
-        let info = get_repo_info(&repo_path);
+        let info = get_repo_info(&repo_path, &state.git_wrap());
         branch = info["branch"].as_str().unwrap_or("").to_string();
         base_sha = info["head_sha"].as_str().unwrap_or("").to_string();
         if ws_mode == "worktree" && !has_commits(&repo_path) {
@@ -1204,10 +1210,18 @@ async fn h_patch_thread(
         let cur_wm = t.get("workspace_mode").and_then(|v| v.as_str()).unwrap_or("local");
         if (wm == "local" || wm == "worktree") && wm != cur_wm {
             let repo_path = PathBuf::from(t.get("repo_path").and_then(|v| v.as_str()).unwrap_or(""));
+            let saved = t.get("saved_worktree_path").and_then(|v| v.as_str()).unwrap_or("");
             if wm == "local" {
+                // The work in the worktree is still there when the user switches back
+                t["saved_worktree_path"] = t["workspace_path"].clone();
+                t["saved_worktree_branch"] = t["branch"].clone();
                 t["workspace_path"] = Value::String(repo_path.to_string_lossy().to_string());
                 t["workspace_mode"] = Value::String("local".into());
-                t["branch"] = get_repo_info(&repo_path)["branch"].clone();
+                t["branch"] = get_repo_info(&repo_path, &state.git_wrap())["branch"].clone();
+            } else if !saved.is_empty() && Path::new(saved).is_dir() {
+                t["workspace_path"] = t["saved_worktree_path"].clone();
+                t["workspace_mode"] = Value::String("worktree".into());
+                t["branch"] = t["saved_worktree_branch"].clone();
             } else if is_git_repo(&repo_path) {
                 let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("task");
                 if !has_commits(&repo_path) {
@@ -1263,6 +1277,7 @@ fn build_thread_folder_entry(
     worktrees_root: &Path,
     thread_title: &str,
     existing_worktree: Option<(&str, &str)>,
+    git_wrap: &[String],
 ) -> Result<Value, String> {
     let name = resolved
         .file_name()
@@ -1273,7 +1288,7 @@ fn build_thread_folder_entry(
     let mut workspace_path = path_str.clone();
     let mut eff_mode = "local".to_string();
     let mut branch = if is_git {
-        get_repo_info(resolved)["branch"].as_str().unwrap_or("").to_string()
+        get_repo_info(resolved, git_wrap)["branch"].as_str().unwrap_or("").to_string()
     } else {
         String::new()
     };
@@ -1353,9 +1368,10 @@ async fn h_add_thread_folder(
     };
     let title = thr.get("title").and_then(|v| v.as_str()).unwrap_or("task").to_string();
     let worktrees_root = state.store.data_dir.join("worktrees");
+    let git_wrap = state.git_wrap();
 
     let entry = tokio::task::spawn_blocking(move || {
-        build_thread_folder_entry(&resolved, &access, &desired_mode, &worktrees_root, &title, None)
+        build_thread_folder_entry(&resolved, &access, &desired_mode, &worktrees_root, &title, None, &git_wrap)
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
@@ -1439,10 +1455,11 @@ async fn h_patch_thread_folder(
         .to_string();
     let title = thr.get("title").and_then(|v| v.as_str()).unwrap_or("task").to_string();
     let worktrees_root = state.store.data_dir.join("worktrees");
+    let git_wrap = state.git_wrap();
 
     let entry = tokio::task::spawn_blocking(move || {
         let wt_ref = saved_wt_path.as_deref().map(|p| (p, saved_wt_branch.as_str()));
-        build_thread_folder_entry(&resolved, &next_access, &desired_mode, &worktrees_root, &title, wt_ref)
+        build_thread_folder_entry(&resolved, &next_access, &desired_mode, &worktrees_root, &title, wt_ref, &git_wrap)
     })
     .await
     .unwrap_or_else(|e| Err(e.to_string()));
@@ -1565,19 +1582,22 @@ fn new_run_control(state: &AppState, thread_id: &str) -> Arc<RunControl> {
     ctrl
 }
 
+/// Keep a message until the active run has ended. After Stop it starts then, and otherwise it waits its turn.
+fn queue_behind(state: &AppState, ctrl: &RunControl, thread_id: &str, prompt: String) {
+    if ctrl.abort_flag.load(Ordering::Relaxed) {
+        ctrl.push_after_stop(prompt);
+    } else {
+        state.followups.lock().unwrap().entry(thread_id.to_string()).or_default().push_back(prompt);
+    }
+}
+
 /// Claim the thread for a new run, or queue `prompt` when one is already active. Check and claim
 /// happen under one `active_runs` lock, so two quick sends can never start two runs.
 fn claim_or_queue_run(state: &AppState, thread_id: &str, prompt: &str) -> Option<Arc<RunControl>> {
     let ctrl = new_run_control(state, thread_id);
     let mut active = state.active_runs.lock().unwrap();
-    if active.contains_key(thread_id) {
-        state
-            .followups
-            .lock()
-            .unwrap()
-            .entry(thread_id.to_string())
-            .or_default()
-            .push_back(prompt.to_string());
+    if let Some(running) = active.get(thread_id) {
+        queue_behind(state, running, thread_id, prompt.to_string());
         return None;
     }
     active.insert(thread_id.to_string(), ctrl.clone());
@@ -1586,9 +1606,15 @@ fn claim_or_queue_run(state: &AppState, thread_id: &str, prompt: &str) -> Option
 
 /// Returns true when a run was started, false when the prompt was queued behind the active run.
 fn spawn_background_run(state: Arc<AppState>, thread_id: String, initial_prompt: String) -> bool {
-    let Some(mut ctrl) = claim_or_queue_run(&state, &thread_id, &initial_prompt) else {
+    let Some(ctrl) = claim_or_queue_run(&state, &thread_id, &initial_prompt) else {
         return false;
     };
+    spawn_claimed_run(state, thread_id, initial_prompt, ctrl);
+    true
+}
+
+/// The caller has claimed the thread with `ctrl`.
+fn spawn_claimed_run(state: Arc<AppState>, thread_id: String, initial_prompt: String, mut ctrl: Arc<RunControl>) {
     tokio::spawn(async move {
         let mut cur_prompt = initial_prompt;
         loop {
@@ -1598,17 +1624,8 @@ fn spawn_background_run(state: Arc<AppState>, thread_id: String, initial_prompt:
             };
             let settings = state.store.get_settings(false);
             let daily_cap = effective_daily_cap_usd(&settings);
-            if daily_cap > 0.0 && state.store.today_spend_usd() >= daily_cap {
-                t["status"] = Value::String("cost_cap".into());
-                state.store.save_thread(t);
-                state.active_runs.lock().unwrap().remove(&thread_id);
-                state.broadcast(json!({
-                    "type": "error",
-                    "thread_id": thread_id,
-                    "error": format!("Daily spend cap reached (${daily_cap:.2})"),
-                }));
-                break;
-            }
+            // Over the daily cap the message is only saved, so that Continue can take it up later
+            let over_cap = daily_cap > 0.0 && state.store.today_spend_usd() >= daily_cap;
 
             if t.get("title").and_then(|v| v.as_str()) == Some("New thread") {
                 let line = cur_prompt.trim().lines().next().unwrap_or("Thread").trim();
@@ -1662,7 +1679,7 @@ fn spawn_background_run(state: Arc<AppState>, thread_id: String, initial_prompt:
             let sess_dir = state.store.session_dir_for(&thread_id);
             let btok = state.browser_token_for(&thread_id);
             let ttok = state.timer_token_for(&thread_id);
-            let res = run_thin_turn_loop(
+            let mut res = run_thin_turn_loop(
                 &state.cloud,
                 &cur_prompt,
                 &ws_path,
@@ -1677,10 +1694,18 @@ fn spawn_background_run(state: Arc<AppState>, thread_id: String, initial_prompt:
                 &btok,
                 &ttok,
                 max_cost,
-                40,
+                if over_cap { 0 } else { 40 },
                 on_ev,
             )
             .await;
+            if over_cap {
+                res["status"] = json!("daily_cap");
+                state.broadcast(json!({
+                    "type": "error",
+                    "thread_id": thread_id,
+                    "error": format!("Daily spend cap reached (${daily_cap:.2})"),
+                }));
+            }
             record_run_spend(&state.store, &recorded, res.get("cost_usd").and_then(|v| v.as_f64()).unwrap_or(0.0));
 
             if let Some(mut latest) = state.store.get_thread(&thread_id) {
@@ -1710,6 +1735,14 @@ fn spawn_background_run(state: Arc<AppState>, thread_id: String, initial_prompt:
                 state.store.save_thread(latest);
             }
 
+            // An approved command can outlast the run. The thread stays busy until then, so that Stop can end it
+            if let Some(command) = ctrl.approved_command() {
+                show_approved_command(&state, &thread_id, &command);
+                while ctrl.approved_command().is_some() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+
             let done_ok = res.get("status").and_then(|v| v.as_str()) == Some("done");
             let has_armed_timer = !state.store.list_armed_timers(Some(&thread_id)).is_empty();
             let next_ctrl = new_run_control(&state, &thread_id);
@@ -1717,11 +1750,16 @@ fn spawn_background_run(state: Arc<AppState>, thread_id: String, initial_prompt:
             // is either queued before we look, or sees the thread as free.
             let next = {
                 let mut active = state.active_runs.lock().unwrap();
-                let queued = if done_ok && !has_armed_timer {
-                    state.followups.lock().unwrap().get_mut(&thread_id).and_then(|q| q.pop_front())
-                } else {
-                    None
-                };
+                let mut followups = state.followups.lock().unwrap();
+                let queue = followups.entry(thread_id.clone()).or_default();
+                let after_stop = ctrl.pop_after_stop();
+                let stopped = ctrl.abort_flag.load(Ordering::Relaxed);
+                let go_on = !after_stop.is_empty() || (done_ok && !stopped && !has_armed_timer);
+                // What the run has not read comes before the rest of the queue
+                for p in after_stop.into_iter().chain(ctrl.pop_steers()).rev() {
+                    queue.push_front(p);
+                }
+                let queued = if go_on { queue.pop_front() } else { None };
                 if queued.is_some() {
                     active.insert(thread_id.clone(), next_ctrl.clone());
                 } else {
@@ -1739,7 +1777,19 @@ fn spawn_background_run(state: Arc<AppState>, thread_id: String, initial_prompt:
             }
         }
     });
-    true
+}
+
+/// Shows an approved command in the chat while it runs.
+fn show_approved_command(state: &AppState, thread_id: &str, command: &str) {
+    let turn = state.store.get_thread(thread_id).map_or(json!(0), |t| t["turns"].clone());
+    state.broadcast(json!({
+        "type": "tool_start",
+        "thread_id": thread_id,
+        "turn": turn,
+        "tool": "bash",
+        "command": command.chars().take(400).collect::<String>(),
+        "summary": "Running the approved command",
+    }));
 }
 
 /// Record the part of this run's running total that is not in the daily ledger yet.
@@ -1988,18 +2038,12 @@ async fn h_send_message(
             if let Some(e) = req.effort {
                 ctrl.set_effort(e);
             }
-            if req.mode == "steer" {
+            if req.mode == "steer" && !ctrl.abort_flag.load(Ordering::Relaxed) {
                 ctrl.push_steer(prompt.clone());
                 state.broadcast(json!({ "type": "steered", "thread_id": thread_id, "text": prompt }));
                 return Json(json!({ "queued": false, "steered": true })).into_response();
             }
-            state
-                .followups
-                .lock()
-                .unwrap()
-                .entry(thread_id.clone())
-                .or_default()
-                .push_back(prompt);
+            queue_behind(&state, ctrl, &thread_id, prompt);
             state.broadcast(json!({ "type": "thread_updated", "thread_id": thread_id }));
             return Json(json!({ "queued": true, "steered": false })).into_response();
         }
@@ -2046,6 +2090,19 @@ async fn h_delete_queued_message(
         state.broadcast(json!({ "type": "thread_updated", "thread_id": thread_id }));
     }
     Json(json!({ "ok": true, "removed": removed })).into_response()
+}
+
+/// Start a run with a message that is on hold.
+async fn h_send_queued_message(
+    State(state): State<Arc<AppState>>,
+    AxPath((thread_id, idx)): AxPath<(String, usize)>,
+) -> Response {
+    let prompt = state.followups.lock().unwrap().get_mut(&thread_id).and_then(|q| q.remove(idx));
+    let Some(prompt) = prompt else {
+        return err_resp(StatusCode::NOT_FOUND, "Queued message not found");
+    };
+    let started = spawn_background_run(state, thread_id, prompt);
+    Json(json!({ "started": started })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -2190,12 +2247,13 @@ async fn h_abort_thread(State(state): State<Arc<AppState>>, AxPath(thread_id): A
         let map = state.active_runs.lock().unwrap();
         if let Some(ctrl) = map.get(&thread_id) {
             ctrl.abort_flag.store(true, Ordering::Relaxed);
+            // Queued messages stay, but none of them starts on its own after Stop
+            state.followups.lock().unwrap().entry(thread_id.clone()).or_default().extend(ctrl.pop_after_stop());
             true
         } else {
             false
         }
     };
-    state.followups.lock().unwrap().remove(&thread_id);
     if !had_active {
         if let Some(mut t) = state.store.get_thread(&thread_id) {
             if t.get("status").and_then(|v| v.as_str()) == Some("running") {
@@ -2242,7 +2300,7 @@ async fn h_fork_thread(
     let full_len = history.len();
     let (contents, history) = truncate_for_fork(read_arr("transcript.json"), history, req.turn);
     if history.len() == full_len {
-        let _ = fs::copy(src_sess.join("plan_steps.json"), dst_sess.join("plan_steps.json"));
+        write_plan_steps(&dst_sess, &read_plan_steps(&src_sess));
     } else {
         // The checklist and context size describe turns this fork does not have
         src["turns"] = json!(req.turn);
@@ -2279,7 +2337,7 @@ async fn h_approve_host_command(
     AxPath((thread_id, approval_id)): AxPath<(String, String)>,
     Query(query): Query<ApproveQuery>,
 ) -> Response {
-    let Some(t) = state.store.get_thread(&thread_id) else {
+    let Some(mut t) = state.store.get_thread(&thread_id) else {
         return err_resp(StatusCode::NOT_FOUND, "Thread not found");
     };
     let sess = state.store.session_dir_for(&thread_id);
@@ -2299,7 +2357,6 @@ async fn h_approve_host_command(
     if !clear_pending_host_approval(&sess) {
         return err_resp(StatusCode::CONFLICT, "Approval ID mismatch or already consumed");
     }
-    state.broadcast(json!({ "type": "thread_updated", "thread_id": thread_id }));
 
     let ws_dir = PathBuf::from(t.get("workspace_path").and_then(|v| v.as_str()).unwrap_or("."));
     let logs_dir = sess.join("logs");
@@ -2310,38 +2367,78 @@ async fn h_approve_host_command(
     extra_env.insert("ONEAI_DAEMON_URL".into(), state.daemon_url.clone());
     extra_env.insert("ONEAI_THREAD_ID".into(), thread_id.clone());
 
-    let cmd_clone = command.clone();
-    let is_mcp = approval["kind"] == "mcp";
-    let sess_dir = sess.clone();
-    let (rc, out_str, truncated) = tokio::task::spawn_blocking(move || {
-        if is_mcp {
-            let (rc, out) = crate::mcp::run_approved(&approval, query.always, &sess_dir, &data_dir);
-            return (rc, out, false);
+    // The thread is busy while the command runs, so that Stop can end it
+    let new_ctrl = new_run_control(&state, &thread_id);
+    let (ctrl, claimed) = {
+        let mut active = state.active_runs.lock().unwrap();
+        match active.get(&thread_id) {
+            Some(running) => {
+                running.approved_started(command.clone());
+                (running.clone(), false)
+            }
+            None => {
+                active.insert(thread_id.clone(), new_ctrl.clone());
+                (new_ctrl, true)
+            }
         }
-        exec_bash_host_approved(&cmd_clone, &ws_dir, &logs_dir, &data_dir, &extra_env, 120)
-    })
-    .await
-    .unwrap_or((1, "[host approval task panic]".into(), false));
-
-    let resume_prompt = if is_mcp {
-        format!("[User approved one-shot MCP call. It has already run, do not repeat it]\nCall: `{command}`\nExit code: {rc}\nAnswer:\n{out_str}\n\nContinue with the user's request.")
-    } else {
-        format!(
-        "[User approved one-shot host command execution]\nCommand: `{command}`\nExit code: {rc}\nOutput:\n{out_str}\n\nContinue with the user's request based on this live host output."
-        )
     };
-    spawn_background_run(state.clone(), thread_id.clone(), resume_prompt);
+    if claimed {
+        t["status"] = json!("running");
+        state.store.save_thread(t);
+    }
     state.broadcast(json!({ "type": "thread_updated", "thread_id": thread_id }));
+    show_approved_command(&state, &thread_id, &command);
 
-    Json(json!({
-        "ok": rc == 0,
-        "exit_code": rc,
-        "output": out_str,
-        "truncated": truncated,
-        "command": command,
-        "resumed": true,
-    }))
-    .into_response()
+    // Its own task, because the agent needs the result even when nobody waits for this answer any more
+    let cmd_clone = command.clone();
+    let mut task = tokio::spawn(async move {
+        let is_mcp = approval["kind"] == "mcp";
+        let (cmd, stop) = (cmd_clone.clone(), ctrl.abort_flag.clone());
+        let (rc, out_str, truncated) = tokio::task::spawn_blocking(move || {
+            if is_mcp {
+                let (rc, out) = crate::mcp::run_approved(&approval, query.always, &sess, &data_dir, &stop);
+                return (rc, out, false);
+            }
+            exec_bash_host_approved(&cmd, &ws_dir, &logs_dir, &data_dir, &extra_env, HOST_COMMAND_MAX_SECS, &stop)
+        })
+        .await
+        .unwrap_or((1, "[host approval task panic]".into(), false));
+
+        let resume_prompt = if is_mcp {
+            format!("[User approved one-shot MCP call. It has already run, do not repeat it]\nCall: `{cmd_clone}`\nExit code: {rc}\nAnswer:\n{out_str}\n\nContinue with the user's request.")
+        } else {
+            format!("[User approved one-shot host command execution]\nCommand: `{cmd_clone}`\nExit code: {rc}\nOutput:\n{out_str}\n\nContinue with the user's request based on this live host output.")
+        };
+        if claimed {
+            // After Stop this only saves the result, and the model is not asked
+            spawn_claimed_run(state, thread_id, resume_prompt, ctrl);
+        } else {
+            if ctrl.abort_flag.load(Ordering::Relaxed) {
+                state.followups.lock().unwrap().entry(thread_id).or_default().push_back(resume_prompt);
+            } else {
+                spawn_background_run(state, thread_id, resume_prompt);
+            }
+            ctrl.approved_ended();
+        }
+        (rc, out_str, truncated)
+    });
+
+    // The window does not wait up to an hour for this answer
+    match tokio::time::timeout(Duration::from_secs(30), &mut task).await {
+        Ok(res) => {
+            let (rc, out_str, truncated) = res.unwrap_or((1, "[host approval task panic]".into(), false));
+            Json(json!({
+                "ok": rc == 0,
+                "exit_code": rc,
+                "output": out_str,
+                "truncated": truncated,
+                "command": command,
+                "resumed": true,
+            }))
+            .into_response()
+        }
+        Err(_) => Json(json!({ "ok": true, "running": true, "command": command })).into_response(),
+    }
 }
 
 async fn h_deny_host_command(
@@ -2367,7 +2464,8 @@ async fn h_thread_diff(State(state): State<Arc<AppState>>, AxPath(thread_id): Ax
     };
     let ws = PathBuf::from(t.get("workspace_path").and_then(|v| v.as_str()).unwrap_or("."));
     let base_sha = t.get("base_sha").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let payload = tokio::task::spawn_blocking(move || get_workspace_diff(&ws, &base_sha))
+    let wrap = state.git_wrap();
+    let payload = tokio::task::spawn_blocking(move || get_workspace_diff(&ws, &base_sha, &wrap))
         .await
         .unwrap_or_else(|_| crate::models::DiffPayload {
             is_git: false,
@@ -2917,8 +3015,9 @@ async fn h_voice_ws(
 async fn h_cloud_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     let s = state.store.get_settings(false);
     let cloud_url = CloudClient::resolve_base_url(&s);
-    let signed_in = !s.get("cloud_token").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty();
-    let (org_detail, org_error) = if signed_in {
+    let has_token = !s.get("cloud_token").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty();
+    // 401 means that the session has ended. Any other error says nothing about the session
+    let (org_detail, session_expired, org_error) = if has_token {
         match state.cloud.fetch_org(&s).await {
             Ok(opt) => {
                 if cfg!(debug_assertions) {
@@ -2933,16 +3032,18 @@ async fn h_cloud_status(State(state): State<Arc<AppState>>) -> Json<Value> {
                         prov_summary
                     );
                 }
-                (opt, None)
+                (opt, false, None)
             }
             Err(e) => {
                 eprintln!("[cloud] fetch_org failed (HTTP {}): {}", e.status, e.message);
-                (None, Some(e.message))
+                (None, e.status == 401, Some(e.message))
             }
         }
     } else {
-        (None, None)
+        (None, false, None)
     };
+    let signed_in = has_token && !session_expired;
+    let org_lookup_failed = org_error.is_some() && !session_expired;
     let user = if signed_in {
         json!({
             "email": s.get("cloud_user_email").and_then(|v| v.as_str()).unwrap_or(""),
@@ -2965,6 +3066,8 @@ async fn h_cloud_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     });
     Json(json!({
         "signed_in": signed_in,
+        "session_expired": session_expired,
+        "org_lookup_failed": org_lookup_failed,
         "cloud_url": cloud_url,
         "admin_url": format!("{cloud_url}/admin"),
         "use_managed_llm": s.get("cloud_use_managed_llm").and_then(|v| v.as_bool()).unwrap_or(true),
@@ -3034,7 +3137,10 @@ async fn h_cloud_device_poll(
             p.insert("cloud_user_role".into(), u.get("role").cloned().unwrap_or_else(|| Value::String("member".into())));
             p.insert("cloud_org_id".into(), org.get("id").or_else(|| u.get("org_id")).cloned().unwrap_or_else(|| Value::String(String::new())));
             p.insert("cloud_org_name".into(), org.get("name").cloned().unwrap_or_else(|| Value::String(String::new())));
-            p.insert("cloud_use_managed_llm".into(), json!(true));
+            // Signing in again after a session has ended keeps the user's choice
+            if s.get("cloud_token").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() {
+                p.insert("cloud_use_managed_llm".into(), json!(true));
+            }
             state.store.update_settings(&p);
             state.invalidate_models_cache();
             let fresh = state.store.get_settings(false);
@@ -3261,6 +3367,468 @@ pub fn default_cloud_url() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cloud on 127.0.0.1. `reply` gets the number of the step and the request, and returns the delay in
+    /// milliseconds, the HTTP status and the body. The second value collects all requests.
+    async fn mock_cloud(
+        reply: impl Fn(usize, &Value) -> (u64, u16, Value) + Send + Sync + 'static,
+    ) -> (String, Arc<Mutex<Vec<Value>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (log, reply) = (seen.clone(), Arc::new(reply));
+        let app = Router::new().route(
+            "/api/v1/agent/step",
+            post(move |Json(body): Json<Value>| {
+                let (log, reply) = (log.clone(), reply.clone());
+                async move {
+                    let (delay, status, out) = {
+                        let mut log = log.lock().unwrap();
+                        log.push(body);
+                        reply(log.len() - 1, &log[log.len() - 1])
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    (StatusCode::from_u16(status).unwrap(), Json(out))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, seen)
+    }
+
+    /// An answer of the model: text, or a list of calls as `(name, args)`.
+    fn model_says(text: &str, calls: &[(&str, Value)]) -> Value {
+        let calls: Vec<Value> = calls.iter().map(|(name, args)| json!({ "name": name, "args": args })).collect();
+        let parts: Vec<Value> = match text {
+            "" => calls.iter().map(|c| json!({ "functionCall": c })).collect(),
+            t => vec![json!({ "text": t })],
+        };
+        json!({
+            "text": text,
+            "tool_calls": calls,
+            "raw_model_content": { "role": "model", "parts": parts },
+            "cost_usd": 0.001,
+            "turn_state": { "v": 1 },
+        })
+    }
+
+    /// The app with one local thread, `thr-1`, signed in to `cloud_url`.
+    fn app_with_thread(cloud_url: &str) -> (Arc<AppState>, PathBuf) {
+        let tmp = std::env::temp_dir().join(format!("oneai-run-{}", random_hex(4)));
+        let ws = tmp.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let state = AppState::new(Some(tmp.join("desk")), random_hex(32), "http://127.0.0.1:0".into());
+        let mut p = Map::new();
+        p.insert("cloud_url".into(), json!(cloud_url));
+        p.insert("cloud_token".into(), json!("test-jwt"));
+        p.insert("cloud_org_id".into(), json!("org-1"));
+        state.store.update_settings(&p);
+        state.store.save_thread(json!({
+            "id": "thr-1", "title": "T", "workspace_path": ws.to_string_lossy(), "workspace_mode": "local",
+            "model": "gemini-2.5-pro", "effort": "auto", "max_cost_usd": 1.0, "status": "idle",
+        }));
+        (state, tmp)
+    }
+
+    async fn send(state: &Arc<AppState>, prompt: &str, mode: &str) {
+        let req = serde_json::from_value(json!({ "prompt": prompt, "mode": mode })).unwrap();
+        let res = h_send_message(State(state.clone()), AxPath("thr-1".into()), Json(req)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    /// Wait until nothing runs, and return the thread as the window sees it.
+    async fn when_idle(state: &Arc<AppState>) -> Value {
+        for _ in 0..300 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if !state.active_runs.lock().unwrap().contains_key("thr-1") {
+                return state.enrich_thread(state.store.get_thread("thr-1").unwrap());
+            }
+        }
+        panic!("the run did not end");
+    }
+
+    fn transcript(state: &Arc<AppState>) -> String {
+        fs::read_to_string(state.store.session_dir_for("thr-1").join("transcript.json")).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn test_every_call_gets_an_answer_even_when_it_was_blocked() {
+        let wipe = json!({ "command": "wipe the disk" });
+        let list = json!({ "command": "echo LISTED" });
+        let steps = json!({ "steps": [{ "title": "Look", "status": "in_progress" }] });
+        let (url, seen) = mock_cloud(move |n, _| {
+            let mut out = match n {
+                0 => model_says("", &[("bash", wipe.clone()), ("update_steps", steps.clone()), ("bash", list.clone())]),
+                1 => model_says("", &[("bash", wipe.clone())]),
+                _ => model_says("Understood.", &[]),
+            };
+            if n < 2 {
+                // The server holds back the first call and says why
+                out["tool_calls"].as_array_mut().unwrap().remove(0);
+                out["safety_notice"] = json!("Too dangerous");
+            }
+            (0, 200, out)
+        })
+        .await;
+        let (state, tmp) = app_with_thread(&url);
+        send(&state, "clean up", "send").await;
+        assert_eq!(when_idle(&state).await["status"], "done");
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "the model must hear that its only call was blocked, and go on");
+        let answers = |n: usize| -> Vec<(String, i64, String)> {
+            let parts = seen[n]["contents"].as_array().unwrap().last().unwrap()["parts"].as_array().unwrap().clone();
+            parts
+                .iter()
+                .map(|p| {
+                    let r = &p["functionResponse"];
+                    let out = r["response"]["output"].as_str().unwrap().lines().next().unwrap().to_string();
+                    (r["name"].as_str().unwrap().to_string(), r["response"]["exit_code"].as_i64().unwrap(), out)
+                })
+                .collect()
+        };
+        let blocked = ("bash".to_string(), 126, "[Not run: blocked by a safety policy. Too dangerous]".to_string());
+        assert_eq!(answers(1), [blocked.clone(), ("update_steps".into(), 0, "ok".into()), ("bash".into(), 0, "LISTED".into())]);
+        assert_eq!(answers(2), [blocked]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_ended_session_counts_as_signed_out_but_an_outage_does_not() {
+        let answer = Arc::new(Mutex::new(401u16));
+        let code = answer.clone();
+        let app = Router::new()
+            .route(
+                "/api/v1/orgs/:org",
+                get(move || {
+                    let code = StatusCode::from_u16(*code.lock().unwrap()).unwrap();
+                    async move { (code, Json(json!({ "id": "org-1", "detail": "no" }))) }
+                }),
+            )
+            .route(
+                "/api/v1/auth/device/poll",
+                post(|| async { Json(json!({ "status": "approved", "token": "new-jwt", "org": { "id": "org-1" } })) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (state, tmp) = app_with_thread(&url);
+        let own_key = json!({ "cloud_use_managed_llm": false }).as_object().cloned().unwrap();
+        state.store.update_settings(&own_key);
+
+        let mut seen = Vec::new();
+        for http in [401, 503, 200] {
+            *answer.lock().unwrap() = http;
+            let Json(st) = h_cloud_status(State(state.clone())).await;
+            seen.push((http, st["signed_in"] == true, st["session_expired"] == true, st["org_lookup_failed"] == true));
+        }
+        assert_eq!(seen, [(401, false, true, false), (503, true, false, true), (200, true, false, false)]);
+
+        // Signing in again keeps the choice to use an own key
+        h_cloud_device_poll(State(state.clone()), Json(json!({ "device_code": "d" }))).await;
+        let s = state.store.get_settings(false);
+        assert_eq!((&s["cloud_token"], &s["cloud_use_managed_llm"]), (&json!("new-jwt"), &json!(false)));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Git starts programs that a repository's settings name. They get the same limits as the agent's commands.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_git_calls_of_the_app_run_in_the_sandbox() {
+        use std::os::unix::fs::PermissionsExt;
+        let (url, _) = mock_cloud(|_, _| (0, 200, model_says("Hi.", &[]))).await;
+        let (state, tmp) = app_with_thread(&url);
+        let (ws, tool, notes) = (tmp.join("ws"), tmp.join("tool.sh"), tmp.join("notes"));
+        // Signs a commit when asked to. Otherwise it notes whether it can read the app's settings
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in *-bsau*) cat > /dev/null; echo '-----BEGIN PGP SIGNATURE-----'\n\
+             printf '\\n[GNUPG:] SIG_CREATED \\n' >&2; exit;; esac\n\
+             if cat '{}' > /dev/null 2>&1; then echo open; else echo closed; fi >> '{}'\n",
+            state.store.data_dir.join("settings.json").display(),
+            notes.display()
+        );
+        fs::write(&tool, script).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        let tool = tool.to_string_lossy().to_string();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").args(args).current_dir(&ws).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "gpg.program", &tool]);
+        fs::write(ws.join("a.txt"), "a\n").unwrap();
+        git(&["add", "."]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-S", "-m", "x"]);
+        git(&["config", "log.showSignature", "true"]);
+        git(&["config", "diff.external", &tool]);
+        fs::write(ws.join("a.txt"), "b\n").unwrap();
+
+        let checked = |what: &str| {
+            let seen = fs::read_to_string(&notes).unwrap_or_default();
+            let _ = fs::remove_file(&notes);
+            assert!(seen.contains("closed") && !seen.contains("open"), "{what}: {seen:?}");
+        };
+        let add = json!({ "path": ws.to_string_lossy() });
+        h_add_project(State(state.clone()), Json(serde_json::from_value(add).unwrap())).await;
+        checked("adding a project");
+        let new = json!({ "project_id": state.store.list_projects()[0]["id"], "workspace_mode": "local" });
+        h_create_thread(State(state.clone()), Json(serde_json::from_value(new).unwrap())).await;
+        checked("a new thread");
+        h_thread_diff(State(state.clone()), AxPath("thr-1".into())).await;
+        checked("the diff");
+        send(&state, "hi", "send").await;
+        when_idle(&state).await;
+        checked("the start of a run");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_session_files_are_not_reached_through_links() {
+        use std::os::unix::fs::symlink;
+        let (url, _) = mock_cloud(|_, _| (0, 200, model_says("Hi.", &[]))).await;
+        let (state, tmp) = app_with_thread(&url);
+        let sess = state.store.session_dir_for("thr-1");
+        let other = tmp.join("other.txt");
+        fs::write(&other, "OTHER").unwrap();
+        let link = |name: &str| {
+            let _ = fs::remove_file(sess.join(name));
+            symlink(&other, sess.join(name)).unwrap();
+        };
+
+        for name in ["events.jsonl", "folders_sig.txt", "shell.log"] {
+            link(name);
+        }
+        send(&state, "hi", "send").await;
+        assert_eq!(when_idle(&state).await["status"], "done");
+        run_local_shell(&tmp.join("ws"), &sess, "echo hi").unwrap();
+        assert_eq!(fs::read_to_string(&other).unwrap(), "OTHER");
+
+        // Copies that the app makes stay free of it too
+        link("transcript.last_good.json");
+        rollback_transcript(&sess);
+        link("plan_steps.json");
+        h_fork_thread(State(state.clone()), AxPath("thr-1".into()), Json(ForkReq { turn: 1 })).await;
+        for t in state.store.list_threads() {
+            for name in ["transcript.json", "plan_steps.json"] {
+                let file = state.store.session_dir_for(t["id"].as_str().unwrap()).join(name);
+                let own = !file.is_symlink() && file.exists();
+                assert!(!own || fs::read_to_string(&file).unwrap() != "OTHER", "{}", file.display());
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// Wait until the cloud has been asked `n` times.
+    async fn when_asked(seen: &Mutex<Vec<Value>>, n: usize) {
+        for _ in 0..200 {
+            if seen.lock().unwrap().len() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the cloud was not asked {n} times");
+    }
+
+    fn prompts(seen: &Mutex<Vec<Value>>) -> Vec<String> {
+        seen.lock().unwrap().iter().map(|r| r["prompt"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn test_stop_cancels_the_step_and_keeps_every_message() {
+        // Answers to "slow ..." take far longer than this test waits
+        let slow = |p: &Value| if p["prompt"].as_str().unwrap().starts_with("slow") { 20_000 } else { 0 };
+        let (url, seen) = mock_cloud(move |_, p| (slow(p), 200, model_says("Done.", &[]))).await;
+        let (state, tmp) = app_with_thread(&url);
+        let stop = || async { drop(h_abort_thread(State(state.clone()), AxPath("thr-1".into())).await) };
+
+        send(&state, "slow start", "send").await;
+        when_asked(&seen, 1).await;
+        send(&state, "a steer", "steer").await;
+        send(&state, "a follow-up", "queue").await;
+        let t = Instant::now();
+        stop().await;
+        let thread = when_idle(&state).await;
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        // Nothing starts on its own, and both messages are still there
+        assert_eq!(thread["status"], "aborted");
+        assert_eq!(thread["queued_prompts"], json!(["a steer", "a follow-up"]));
+        assert_eq!(prompts(&seen), ["slow start"]);
+        send(&state, "next", "send").await;
+        assert_eq!(when_idle(&state).await["queued_prompts"], json!([]));
+        assert_eq!(prompts(&seen)[1..], ["next", "a steer", "a follow-up"]);
+
+        // A message that comes after Stop, while the run is still ending, starts a new run
+        send(&state, "slow again", "send").await;
+        when_asked(&seen, 5).await;
+        send(&state, "before", "queue").await;
+        stop().await;
+        send(&state, "after", "steer").await;
+        assert_eq!(when_idle(&state).await["queued_prompts"], json!([]));
+        assert_eq!(prompts(&seen)[5..], ["after", "before"]);
+
+        // Unless Stop is pressed once more
+        send(&state, "slow end", "send").await;
+        when_asked(&seen, 8).await;
+        stop().await;
+        send(&state, "too late", "send").await;
+        stop().await;
+        assert_eq!(when_idle(&state).await["queued_prompts"], json!(["too late"]));
+        assert_eq!(prompts(&seen).len(), 8);
+        h_send_queued_message(State(state.clone()), AxPath(("thr-1".into(), 0))).await;
+        assert_eq!(when_idle(&state).await["queued_prompts"], json!([]));
+        assert_eq!(prompts(&seen)[8..], ["too late"]);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_a_steer_is_never_lost() {
+        let (url, seen) = mock_cloud(|n, _| match n {
+            0 => (1000, 200, model_says("Done.", &[])),
+            2 => (1000, 200, model_says("", &[("bash", json!({ "command": "echo hi" }))])),
+            3 => (0, 500, json!({ "detail": "out of order" })),
+            _ => (0, 200, model_says("Done.", &[])),
+        })
+        .await;
+        let (state, tmp) = app_with_thread(&url);
+
+        // Sent while the model writes its last answer: it becomes the next message
+        send(&state, "one", "send").await;
+        when_asked(&seen, 1).await;
+        send(&state, "two", "steer").await;
+        assert_eq!(when_idle(&state).await["status"], "done");
+        assert_eq!(prompts(&seen), ["one", "two"]);
+
+        // Read by the run just before a step that fails: it is in the saved history
+        send(&state, "three", "send").await;
+        when_asked(&seen, 3).await;
+        send(&state, "four", "steer").await;
+        assert_eq!(when_idle(&state).await["status"], "error_500");
+        assert!(transcript(&state).contains("four"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_a_run_that_stops_early_says_so_and_holds_the_queue() {
+        let (url, seen) = mock_cloud(|_, p| {
+            let out = match p["prompt"].as_str().unwrap() {
+                "endless" => model_says("", &[("update_steps", json!({ "steps": [] }))]),
+                "silent" => model_says("", &[]),
+                "long" => {
+                    let mut out = model_says("Half of it. The answer was cut off.", &[]);
+                    out["stop_reason"] = json!("output_limit");
+                    out
+                }
+                _ => model_says("Done.", &[]),
+            };
+            // Long enough for "later" to arrive before the run ends
+            (if p["prompt"] == "endless" { 25 } else { 1000 }, 200, out)
+        })
+        .await;
+        let (state, tmp) = app_with_thread(&url);
+        let mut events = state.sse_tx.subscribe();
+        for (prompt, status, steps) in [("endless", "step_limit", 40), ("silent", "empty_reply", 1), ("long", "incomplete_reply", 1)] {
+            seen.lock().unwrap().clear();
+            send(&state, prompt, "send").await;
+            when_asked(&seen, 1).await;
+            send(&state, "later", "queue").await;
+            let thread = when_idle(&state).await;
+            assert_eq!((&thread["status"], &thread["queued_prompts"]), (&json!(status), &json!(["later"])));
+            assert_eq!(prompts(&seen), vec![prompt; steps]);
+            // The next message gets an answer, and then the queue goes on
+            send(&state, "go on", "send").await;
+            assert_eq!(when_idle(&state).await["status"], "done");
+            assert_eq!(prompts(&seen)[steps..], ["go on", "later"]);
+        }
+        let mut said = Vec::new();
+        while let Ok(ev) = events.try_recv() {
+            said.extend(ev["error"].as_str().map(String::from));
+        }
+        let early = ["Stopped after 40 steps. Continue to go on.", "The model sent an empty answer.", "The answer is not complete."];
+        assert_eq!(said, early);
+        // Providers refuse an empty message in the history
+        let saved: Vec<Value> = serde_json::from_str(&transcript(&state)).unwrap();
+        assert!(saved.iter().all(|e| e["parts"].as_array().is_some_and(|p| !p.is_empty())));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_daily_cap_keeps_the_message_for_later() {
+        let (url, seen) = mock_cloud(|_, _| (0, 200, model_says("Done.", &[]))).await;
+        let (state, tmp) = app_with_thread(&url);
+        let cap = |usd: f64| state.store.update_settings(json!({ "cost_caps_enabled": true, "daily_cost_cap_usd": usd }).as_object().unwrap());
+        cap(0.5);
+        state.store.record_spend(0.5);
+
+        send(&state, "fix the login", "send").await;
+        assert_eq!(when_idle(&state).await["status"], "daily_cap");
+        // The same when a timer takes the waiting messages along
+        let timer = json!({ "duration_secs": 600, "prompt": "look again" });
+        h_create_timer(State(state.clone()), AxPath("thr-1".into()), Json(serde_json::from_value(timer).unwrap())).await;
+        send(&state, "and the logout", "queue").await;
+        let id = state.store.list_armed_timers(Some("thr-1"))[0].id.clone();
+        h_wake_timer(State(state.clone()), AxPath(("thr-1".into(), id))).await;
+        when_idle(&state).await;
+        assert_eq!(prompts(&seen).len(), 0);
+
+        cap(5.0);
+        send(&state, "Continue", "send").await;
+        assert_eq!(when_idle(&state).await["status"], "done");
+        let asked = seen.lock().unwrap()[0]["contents"].to_string();
+        assert!(asked.contains("fix the login") && asked.contains("and the logout"), "{asked}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_stop_ends_an_approved_command() {
+        let (url, seen) = mock_cloud(|_, _| (300, 200, model_says("Done.", &[]))).await;
+        let (state, tmp) = app_with_thread(&url);
+        let ws = tmp.join("ws");
+        let approve = |command: &str| {
+            let approval = json!({ "id": "apr-1", "command": command });
+            crate::executor::write_pending_host_approval(&state.store.session_dir_for("thr-1"), &approval);
+            let path = AxPath(("thr-1".to_string(), "apr-1".to_string()));
+            tokio::spawn(h_approve_host_command(State(state.clone()), path, Query(ApproveQuery { always: false })))
+        };
+        let busy = || state.active_runs.lock().unwrap().contains_key("thr-1");
+        let started = || async {
+            for _ in 0..500 {
+                if fs::remove_file(ws.join("started")).is_ok() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("the command did not start");
+        };
+        let long = "trap 'echo cleaned up; exit 0' TERM; touch started; while :; do sleep 0.1; done";
+
+        // The thread is busy, so the Stop button is there. The command may clean up, and the model is not asked
+        approve(long);
+        started().await;
+        assert!(busy());
+        let _ = h_abort_thread(State(state.clone()), AxPath("thr-1".into())).await;
+        assert_eq!(when_idle(&state).await["status"], "aborted");
+        assert!(transcript(&state).contains("cleaned up") && prompts(&seen).is_empty());
+
+        // Approved while the model still writes: the thread stays busy after that run, and then gets the result
+        send(&state, "one", "send").await;
+        when_asked(&seen, 1).await;
+        approve("touch started; sleep 3; echo RESULT");
+        started().await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(busy());
+        assert_eq!(when_idle(&state).await["status"], "done");
+        assert!(prompts(&seen).len() == 2 && prompts(&seen)[1].contains("RESULT"), "{:?}", prompts(&seen));
+
+        // The same, but Stop is pressed: the result waits in the queue
+        send(&state, "two", "send").await;
+        when_asked(&seen, 3).await;
+        approve(long);
+        started().await;
+        let _ = h_abort_thread(State(state.clone()), AxPath("thr-1".into())).await;
+        let queued = when_idle(&state).await["queued_prompts"].to_string();
+        assert!(queued.contains("cleaned up") && prompts(&seen).len() == 3, "{queued}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
 
     #[tokio::test]
     async fn test_ipc_auth_origin_and_scoped_browser_token() {
@@ -4752,7 +5320,7 @@ mod tests {
         assert_eq!(create().await.status(), StatusCode::CONFLICT);
         assert_eq!(state.store.list_threads().len(), 1, "no thread may be created on the real checkout");
         assert!(!git(&["branch"]).contains("oneai/"), "leftover branch");
-        assert!(build_thread_folder_entry(&repo, "rw", "worktree", &wt_root, "t", None).is_err());
+        assert!(build_thread_folder_entry(&repo, "rw", "worktree", &wt_root, "t", None, &[]).is_err());
 
         fs::remove_file(&wt_root).unwrap();
         assert_eq!(create().await.status(), StatusCode::OK);
@@ -4766,6 +5334,42 @@ mod tests {
         patch.insert("trust_mode".into(), json!(true));
         let _ = h_patch_settings(State(state.clone()), Json(patch)).await;
         assert!(read_pending_host_approval(&sess).is_some());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_switching_to_local_and_back_keeps_the_worktree() {
+        let tmp = std::env::temp_dir().join(format!("oneai-switch-{}", random_hex(4)));
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        for args in [&["init", "-q", "-b", "main"][..], &["commit", "-q", "--allow-empty", "-m", "x"]] {
+            let user = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            assert!(std::process::Command::new("git").args(user).args(args).current_dir(&repo).status().unwrap().success());
+        }
+        let state = AppState::new(Some(tmp.join("desk")), random_hex(32), "http://127.0.0.1:0".into());
+        let proj = state.store.add_project(&repo.to_string_lossy(), None).unwrap();
+        let req = json!({ "project_id": proj["id"], "workspace_mode": "worktree" });
+        h_create_thread(State(state.clone()), Json(serde_json::from_value(req).unwrap())).await;
+        let first = state.store.list_threads()[0].clone();
+        let id = first["id"].as_str().unwrap();
+        let switch = |mode: &str| {
+            let req = serde_json::from_value(json!({ "workspace_mode": mode })).unwrap();
+            h_patch_thread(State(state.clone()), AxPath(id.to_string()), Json(req))
+        };
+        let place = |t: &Value| [t["workspace_mode"].clone(), t["workspace_path"].clone(), t["branch"].clone()];
+
+        switch("local").await;
+        assert_eq!(state.store.get_thread(id).unwrap()["branch"], "main");
+        switch("worktree").await;
+        assert_eq!(place(&state.store.get_thread(id).unwrap()), place(&first));
+
+        // Without the folder there is nothing to go back to
+        switch("local").await;
+        fs::remove_dir_all(first["workspace_path"].as_str().unwrap()).unwrap();
+        switch("worktree").await;
+        let last = state.store.get_thread(id).unwrap();
+        assert!(last["workspace_mode"] == "worktree" && last["workspace_path"] != first["workspace_path"]);
+        assert!(Path::new(last["workspace_path"].as_str().unwrap()).is_dir());
         let _ = fs::remove_dir_all(&tmp);
     }
 

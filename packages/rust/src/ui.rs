@@ -4,6 +4,7 @@
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
 };
+use crate::config::UndoPlan;
 use crossterm::execute;
 use crossterm::terminal::{self, disable_raw_mode, enable_raw_mode};
 use std::io::{self, IsTerminal, Write};
@@ -1175,23 +1176,27 @@ where
 }
 
 /// Interactive HTTP 429 countdown: waits `secs` seconds, or retries immediately on Enter, or cancels on Esc/Ctrl+C.
-pub fn wait_rate_limit_countdown(secs: u64, theme: &Theme) -> bool {
+pub fn wait_rate_limit_countdown(secs: u64, theme: &Theme, cancel: &AtomicBool) -> bool {
     let ec = stderr_color();
     let wait = secs.clamp(1, 300);
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         eprintln!("  {} Rate limited (HTTP 429) — retrying in {wait}s…", amber("!", ec));
-        thread::sleep(Duration::from_secs(wait));
-        return true;
-    }
-    if enable_raw_mode().is_err() {
-        thread::sleep(Duration::from_secs(wait));
-        return true;
     }
     let deadline = Instant::now() + Duration::from_secs(wait);
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() || enable_raw_mode().is_err() {
+        while Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(100));
+        }
+        return !cancel.load(Ordering::Relaxed);
+    }
     let mut should_retry = true;
     loop {
         let now = Instant::now();
         if now >= deadline {
+            break;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            should_retry = false;
             break;
         }
         let rem = (deadline - now).as_secs() + 1;
@@ -1263,19 +1268,20 @@ fn visible_text(s: &str) -> String {
 
 /// Confirmation prompt (`--confirm` / `/confirm`). Shows the whole command: anything left out
 /// would be approved without being seen.
-pub fn confirm_bash_command(summary: &str, command: &str, theme: &Theme) -> ConfirmChoice {
+pub fn confirm_bash_command(summary: &str, command: &str, theme: &Theme, cancel: &AtomicBool) -> ConfirmChoice {
     let title = if summary.is_empty() { "Approve command?" } else { summary };
-    confirm(title, "$", command, "approve rest of session", theme)
+    confirm(title, "$", command, "approve rest of session", theme, cancel)
 }
 
 /// Asks before an MCP tool changes something. Shows everything that would be sent.
-pub fn confirm_mcp_change(server: &str, tool: &str, args: &serde_json::Value, theme: &Theme) -> ConfirmChoice {
+pub fn confirm_mcp_change(server: &str, tool: &str, args: &serde_json::Value, theme: &Theme, cancel: &AtomicBool) -> ConfirmChoice {
     let title = format!("{tool} can change something in {server}. Run it?");
     let text = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
-    confirm(&title, " ", &text, &format!("always allow {} in this session", visible_text(tool)), theme)
+    confirm(&title, " ", &text, &format!("always allow {} in this session", visible_text(tool)), theme, cancel)
 }
 
-fn confirm(title: &str, mark: &str, text: &str, always: &str, theme: &Theme) -> ConfirmChoice {
+/// Ctrl+C also sets `cancel`, which stops the whole turn.
+fn confirm(title: &str, mark: &str, text: &str, always: &str, theme: &Theme, cancel: &AtomicBool) -> ConfirmChoice {
     let ec = stderr_color();
     if !io::stdin().is_terminal() {
         return ConfirmChoice::Skip;
@@ -1284,17 +1290,44 @@ fn confirm(title: &str, mark: &str, text: &str, always: &str, theme: &Theme) -> 
     for (i, line) in visible_text(text).lines().enumerate() {
         eprintln!("    {} {line}", dim(if i == 0 { mark } else { " " }, ec));
     }
-    let mut err = io::stderr();
-    let _ = write!(
-        err,
-        "  {} [{}] run · [{}] skip · [{}] {always}: ",
-        accent("›", theme, ec),
-        bold("y", ec),
-        bold("n", ec),
-        bold("a", ec)
-    );
-    let _ = err.flush();
+    eprint!("  {} [{}] run · [{}] skip · [{}] {always}: ", accent("›", theme, ec), bold("y", ec), bold("n", ec), bold("a", ec));
+    read_choice(cancel)
+}
 
+/// Shows what going back does to the files, and asks for it.
+pub fn confirm_undo(label: &str, plan: &UndoPlan, theme: &Theme) -> bool {
+    const MAX_SHOWN: usize = 40;
+    let ec = stderr_color();
+    eprintln!("  {} {}", amber("?", ec), bold(&format!("Going back to before \"{}\" changes these files:", visible_text(label)), ec));
+    let restore = plan.restore();
+    let files = restore.iter().map(|f| ("restore", *f)).chain(plan.delete.iter().map(|f| ("delete ", f)));
+    for (what, file) in files.take(MAX_SHOWN) {
+        eprintln!("    {} {}", dim(what, ec), visible_text(file));
+    }
+    let more = (restore.len() + plan.delete.len()).saturating_sub(MAX_SHOWN);
+    if more > 0 {
+        eprintln!("    … and {more} more");
+    }
+    print_kept_files(plan);
+    eprint!("  {} [{}] go back · [{}] cancel: ", accent("›", theme, ec), bold("y", ec), bold("n", ec));
+    matches!(read_choice(&AtomicBool::new(false)), ConfirmChoice::Run)
+}
+
+/// Says which files `/undo` leaves as they are.
+pub fn print_kept_files(plan: &UndoPlan) {
+    if !plan.keep.is_empty() {
+        let names: Vec<String> = plan.keep.iter().take(5).map(|f| visible_text(f)).collect();
+        let more = if plan.keep.len() > 5 { format!(" and {} more", plan.keep.len() - 5) } else { String::new() };
+        eprintln!("  Left alone, because they changed while no command was running: {}{more}", names.join(", "));
+    }
+    if plan.incomplete {
+        eprintln!("  There are too many untracked files to record. New ones that the agent created stay.");
+    }
+}
+
+/// Reads the answer to a question. Everything but a clear yes means no.
+fn read_choice(cancel: &AtomicBool) -> ConfirmChoice {
+    let _ = io::stderr().flush();
     if enable_raw_mode().is_err() {
         return ConfirmChoice::Skip;
     }
@@ -1314,7 +1347,10 @@ fn confirm(title: &str, mark: &str, text: &str, always: &str, theme: &Theme) -> 
                 KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => break ConfirmChoice::Run,
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => break ConfirmChoice::Skip,
                 KeyCode::Char('a') | KeyCode::Char('A') => break ConfirmChoice::ApproveAll,
-                KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => break ConfirmChoice::Skip,
+                KeyCode::Char('c') if modifiers.contains(KeyModifiers::CONTROL) => {
+                    cancel.store(true, Ordering::Relaxed);
+                    break ConfirmChoice::Skip;
+                }
                 _ => {}
             }
         }

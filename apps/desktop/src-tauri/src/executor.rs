@@ -11,7 +11,9 @@ use crate::artifacts::{artifacts_dir_for, sync_artifacts};
 use crate::git_ops::{format_git_freshness_note, get_git_freshness};
 use crate::security::{build_seatbelt_profile, build_trust_seatbelt_profile, redact_secrets};
 use crate::skills::discover_skills;
-use crate::store::{atomic_write_bytes, atomic_write_json, get_real_home_dir, random_hex, safe_read_json, utc_now_iso};
+use crate::store::{
+    atomic_write_bytes, atomic_write_json, get_real_home_dir, open_inside, random_hex, safe_read_json, utc_now_iso,
+};
 use crate::transport::CloudClient;
 use base64::Engine;
 use ofch_core::mcp_host::LongAnswers;
@@ -31,6 +33,8 @@ use std::time::{Duration, Instant};
 const DEFAULT_OUTPUT_MAX_CHARS: usize = 128_000;
 const UI_OUTPUT_MAX_CHARS: usize = 12_000;
 const SPILL_OUTPUT_THRESHOLD_CHARS: usize = 16_000;
+/// Deploys and migrations can take long, and Stop can end them.
+pub const HOST_COMMAND_MAX_SECS: u64 = 3600;
 const MAX_UPLOAD_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_UPLOAD_FILE_BYTES: usize = 50 * 1024 * 1024;
 
@@ -44,6 +48,8 @@ struct RunControlInner {
     active_model: String,
     active_effort: String,
     steer_queue: Vec<String>,
+    after_stop: Vec<String>,
+    approved: Vec<String>,
 }
 
 impl RunControl {
@@ -55,6 +61,8 @@ impl RunControl {
                 active_model: model,
                 active_effort: effort,
                 steer_queue: Vec::new(),
+                after_stop: Vec::new(),
+                approved: Vec::new(),
             }),
         }
     }
@@ -93,6 +101,28 @@ impl RunControl {
     pub fn pop_steers(&self) -> Vec<String> {
         let mut g = self.inner.lock().unwrap();
         std::mem::take(&mut g.steer_queue)
+    }
+
+    /// A message that came after Stop, while this run was still ending. It starts the next run.
+    pub fn push_after_stop(&self, text: String) {
+        self.inner.lock().unwrap().after_stop.push(text);
+    }
+
+    pub fn pop_after_stop(&self) -> Vec<String> {
+        std::mem::take(&mut self.inner.lock().unwrap().after_stop)
+    }
+
+    /// A command that the user approved while this run was active, and that runs next to it.
+    pub fn approved_started(&self, command: String) {
+        self.inner.lock().unwrap().approved.push(command);
+    }
+
+    pub fn approved_ended(&self) {
+        self.inner.lock().unwrap().approved.pop();
+    }
+
+    pub fn approved_command(&self) -> Option<String> {
+        self.inner.lock().unwrap().approved.last().cloned()
     }
 }
 
@@ -140,57 +170,70 @@ fn normalize_contents(contents: Vec<Value>) -> Vec<Value> {
         cleaned.push(json!({ "role": if role.is_empty() { "user" } else { role }, "parts": valid_parts }));
     }
 
-    // Ensure every model turn with functionCall(s) is immediately followed by functionResponse(s)
-    let mut out = Vec::with_capacity(cleaned.len());
-    for i in 0..cleaned.len() {
-        let cur = cleaned[i].clone();
-        let is_model = cur.get("role").and_then(|v| v.as_str()) == Some("model");
-        out.push(cur.clone());
-        if is_model {
-            let fc_names: Vec<String> = cur
-                .get("parts")
-                .and_then(|v| v.as_array())
-                .map(|parts| {
-                    parts
-                        .iter()
-                        .filter_map(|p| p.get("functionCall"))
-                        .map(|fc| fc.get("name").and_then(|v| v.as_str()).unwrap_or("bash").to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !fc_names.is_empty() {
-                let next_has_fr = cleaned
-                    .get(i + 1)
-                    .map(|nxt| {
-                        nxt.get("role").and_then(|v| v.as_str()) == Some("user")
-                            && nxt
-                                .get("parts")
-                                .and_then(|v| v.as_array())
-                                .map(|ps| ps.iter().any(|p| p.get("functionResponse").is_some()))
-                                .unwrap_or(false)
-                    })
-                    .unwrap_or(false);
-                if !next_has_fr {
-                    let synth: Vec<Value> = fc_names
-                        .into_iter()
-                        .map(|name| {
-                            json!({
-                                "functionResponse": {
-                                    "name": name,
-                                    "response": {
-                                        "exit_code": 130,
-                                        "output": "[Previous tool call was interrupted before completing]"
-                                    }
-                                }
-                            })
-                        })
-                        .collect();
-                    out.push(json!({ "role": "user", "parts": synth }));
-                }
-            }
+    // Every call of the model needs one answer directly after it. Fill in the ones that are missing
+    let mut out: Vec<Value> = Vec::with_capacity(cleaned.len());
+    let mut rest = cleaned.into_iter().peekable();
+    while let Some(cur) = rest.next() {
+        let calls: Vec<String> = match cur["role"].as_str() {
+            Some("model") => function_calls(&cur).iter().map(|c| tool_name(c).to_string()).collect(),
+            _ => Vec::new(),
+        };
+        out.push(cur);
+        if calls.is_empty() {
+            continue;
         }
+        let is_answer = |c: &Value| c["role"] == "user" && c["parts"][0].get("functionResponse").is_some();
+        let mut answers = match rest.next_if(is_answer) {
+            Some(c) => c["parts"].as_array().cloned().unwrap_or_default(),
+            None => Vec::new(),
+        };
+        if answers.len() != calls.len() {
+            answers = calls
+                .iter()
+                .map(|name| match answers.iter().position(|a| tool_name(&a["functionResponse"]) == name) {
+                    Some(i) => answers.remove(i),
+                    None => function_response(name, 130, "[Previous tool call was interrupted before completing]"),
+                })
+                .collect();
+        }
+        out.push(json!({ "role": "user", "parts": answers }));
     }
     out
+}
+
+fn tool_name(call: &Value) -> &str {
+    call.get("name").and_then(|v| v.as_str()).unwrap_or("bash")
+}
+
+fn function_calls(content: &Value) -> Vec<&Value> {
+    let parts = content.get("parts").and_then(|v| v.as_array());
+    parts.into_iter().flatten().filter_map(|p| p.get("functionCall")).collect()
+}
+
+fn function_response(name: &str, exit_code: i32, output: &str) -> Value {
+    json!({ "functionResponse": { "name": name, "response": { "exit_code": exit_code, "output": output } } })
+}
+
+/// One answer for every call in `model_content`, in the same order, because providers refuse anything else.
+/// `answers[i]` belongs to `ran[i]`. A call that is not in `ran` was blocked, and `notice` says why.
+fn answer_every_call(model_content: &Value, ran: &[Value], answers: Vec<Value>, notice: &str) -> Vec<Value> {
+    let args = |c: &Value| c.get("args").filter(|a| !a.is_null()).cloned().unwrap_or_else(|| json!({}));
+    let calls = function_calls(model_content);
+    let mut left: Vec<(&Value, Value)> = ran.iter().zip(answers).collect();
+    let mut found: Vec<Option<Value>> = vec![None; calls.len()];
+    // Two calls of the same tool differ only in their arguments, so these decide first
+    for with_args in [true, false] {
+        for (slot, call) in found.iter_mut().zip(&calls).filter(|(slot, _)| slot.is_none()) {
+            let same = |c: &Value| tool_name(c) == tool_name(call) && (!with_args || args(c) == args(call));
+            *slot = left.iter().position(|(c, _)| same(c)).map(|i| left.remove(i).1);
+        }
+    }
+    let blocked = match notice {
+        "" => "[Not run]".to_string(),
+        why => format!("[Not run: blocked by a safety policy. {why}]"),
+    };
+    let answered = found.into_iter().zip(calls);
+    answered.map(|(a, c)| a.unwrap_or_else(|| function_response(tool_name(c), 126, &blocked))).collect()
 }
 
 fn validate_transcript_json(raw: &[u8]) -> Option<Vec<Value>> {
@@ -798,6 +841,7 @@ pub fn exec_bash_scrubbed_logged(
     let _ = fs::create_dir_all(logs_dir);
 
     let bin_dir = ensure_cli_trampolines(data_dir);
+    crate::shell_path::ready();
     let base_path = std::env::var("PATH").unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".into());
 
     let script_path = home_dir.join(format!("exec-{}.sh", random_hex(4)));
@@ -842,6 +886,14 @@ pub fn exec_bash_scrubbed_logged(
     if trust_mode {
         if let Ok(user) = std::env::var("USER") {
             cmd.env("USER", user);
+        }
+    } else {
+        // These look for the installed versions below HOME, which is a folder of the session here
+        for (var, dir) in [("RUSTUP_HOME", ".rustup"), ("VOLTA_HOME", ".volta")] {
+            let dir = real_home.join(dir);
+            if dir.is_dir() {
+                cmd.env(var, dir);
+            }
         }
     }
 
@@ -1119,8 +1171,8 @@ pub fn prune_transcript_entry(session_dir: &Path, index: usize) -> Result<Value,
 pub fn rollback_transcript(session_dir: &Path) -> Vec<Value> {
     let tpath = session_dir.join("transcript.json");
     let lpath = session_dir.join("transcript.last_good.json");
-    if let Ok(bytes) = fs::read(&lpath) {
-        let _ = atomic_write_bytes(&tpath, &bytes);
+    if let Value::Array(entries) = safe_read_json(&lpath, Value::Null) {
+        write_transcript_atomic(&tpath, &entries);
     }
     summarize_transcript(session_dir)
 }
@@ -1295,6 +1347,8 @@ pub fn format_pending_shell_context(events: &[Value]) -> Option<String> {
 /// Execute ONE explicitly human-approved command on the host with real user credentials
 /// (bypassing macOS Seatbelt for this single command only), while STILL enforcing timeout,
 /// process-group cleanup, 12K truncation, and real-time outbound secret redaction.
+/// A deploy must not be cut off in the middle, so after Stop or the timeout it first gets time to clean up.
+#[allow(clippy::too_many_arguments)]
 pub fn exec_bash_host_approved(
     command: &str,
     workspace_dir: &Path,
@@ -1302,14 +1356,16 @@ pub fn exec_bash_host_approved(
     data_dir: &Path,
     extra_env: &HashMap<String, String>,
     timeout_seconds: u64,
+    abort_flag: &AtomicBool,
 ) -> (i32, String, bool) {
     if command.trim().is_empty() {
         return (2, "[error: empty bash command]".into(), false);
     }
-    let timeout = timeout_seconds.clamp(10, 300);
+    let timeout = timeout_seconds.clamp(10, HOST_COMMAND_MAX_SECS);
     let _ = fs::create_dir_all(logs_dir);
     let real_home = get_real_home_dir();
     let bin_dir = ensure_cli_trampolines(data_dir);
+    crate::shell_path::ready();
     let base_path = std::env::var("PATH")
         .unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".into());
 
@@ -1362,33 +1418,37 @@ pub fn exec_bash_host_approved(
     ];
 
     let start = Instant::now();
-    let mut timed_out = false;
-    let mut rc = 0i32;
+    let mut exit = None;
+    let mut ending: Option<Instant> = None;
+    let mut stopped = false;
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                rc = status.code().unwrap_or(1);
-                break;
-            }
-            Ok(None) => {
-                if start.elapsed() >= Duration::from_secs(timeout) {
-                    timed_out = true;
-                    #[cfg(unix)]
-                    unsafe {
-                        libc::killpg(pid, libc::SIGKILL);
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(60));
-            }
-            Err(_) => {
-                rc = 1;
-                break;
-            }
+        if exit.is_none() {
+            exit = match child.try_wait() {
+                Ok(status) => status.map(|s| s.code().unwrap_or(1)),
+                Err(_) => Some(1),
+            };
         }
+        match ending {
+            None if exit.is_some() => break,
+            None => {
+                stopped = abort_flag.load(Ordering::Relaxed);
+                if stopped || start.elapsed() >= Duration::from_secs(timeout) {
+                    unsafe { libc::killpg(pid, libc::SIGTERM) };
+                    ending = Some(Instant::now());
+                }
+            }
+            // Bash ends at once, but what it started may still be cleaning up
+            Some(_) if exit.is_some() && unsafe { libc::killpg(pid, 0) } != 0 => break,
+            Some(since) if since.elapsed() >= Duration::from_secs(10) => {
+                unsafe { libc::killpg(pid, libc::SIGKILL) };
+                let _ = child.wait();
+                break;
+            }
+            Some(_) => {}
+        }
+        std::thread::sleep(Duration::from_millis(60));
     }
+    let mut rc = exit.unwrap_or(1);
 
     let pipes_closed = finish_pipe_readers(&readers, &detached);
 
@@ -1396,7 +1456,10 @@ pub fn exec_bash_host_approved(
     if !pipes_closed {
         raw.push_str(BACKGROUND_PROCESS_NOTE);
     }
-    if timed_out {
+    if stopped {
+        rc = 130;
+        raw.push_str("\n[stopped by user]");
+    } else if ending.is_some() {
         rc = 124;
         raw.push_str(&format!("\n[timed out after {timeout}s]"));
     }
@@ -1490,7 +1553,7 @@ fn auto_complete_final_steps(steps: &mut [Value]) -> bool {
     changed
 }
 
-fn format_extra_folders_lines(writable_folders: &[Value], readonly_folders: &[PathBuf]) -> Vec<String> {
+fn format_extra_folders_lines(writable_folders: &[Value], readonly_folders: &[PathBuf], wrap: &[String]) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     if !writable_folders.is_empty() {
         lines.push(
@@ -1519,7 +1582,7 @@ fn format_extra_folders_lines(writable_folders: &[Value], readonly_folders: &[Pa
             if mode == "worktree" {
                 meta.push("isolated worktree".to_string());
             }
-            if let Some(note) = format_git_freshness_note(Path::new(ws_str)) {
+            if let Some(note) = format_git_freshness_note(Path::new(ws_str), wrap) {
                 meta.push(note);
             }
             if meta.is_empty() {
@@ -1536,7 +1599,7 @@ fn format_extra_folders_lines(writable_folders: &[Value], readonly_folders: &[Pa
         );
         for ro in readonly_folders {
             let mut line = format!("- {}", ro.display());
-            if let Some(ro_note) = format_git_freshness_note(ro) {
+            if let Some(ro_note) = format_git_freshness_note(ro, wrap) {
                 line.push_str(&format!(" ({ro_note})"));
             }
             lines.push(line);
@@ -1549,12 +1612,13 @@ pub fn build_turn1_workspace_context(
     ws: &Path,
     writable_folders: &[Value],
     readonly_folders: &[PathBuf],
+    wrap: &[String],
 ) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
-    if let Some(note) = format_git_freshness_note(ws) {
+    if let Some(note) = format_git_freshness_note(ws, wrap) {
         lines.push(note);
     }
-    lines.extend(format_extra_folders_lines(writable_folders, readonly_folders));
+    lines.extend(format_extra_folders_lines(writable_folders, readonly_folders, wrap));
     if lines.is_empty() {
         None
     } else {
@@ -1644,8 +1708,7 @@ pub async fn run_thin_turn_loop(
             obj.entry("ts".to_string()).or_insert_with(|| Value::String(utc_now_iso()));
         }
         if let Ok(line) = serde_json::to_string(&ev) {
-            let mut f = fs::OpenOptions::new().create(true).append(true).open(&events_path).ok();
-            if let Some(ref mut file) = f {
+            if let Ok(mut file) = open_inside(&sess, &events_path, fs::OpenOptions::new().create(true).append(true)) {
                 use std::io::Write;
                 let _ = writeln!(file, "{line}");
             }
@@ -1663,7 +1726,8 @@ pub async fn run_thin_turn_loop(
         Value::Array(a) => normalize_contents(a),
         _ => Vec::new(),
     };
-    let git_freshness = get_git_freshness(&ws);
+    let wrap = sandbox_wrap(data_dir, readonly_folders, control.trust_mode());
+    let git_freshness = get_git_freshness(&ws, &wrap);
     let project_rules = ofch_core::rules::discover_project_rules(&ws);
     let ro_paths_str: Vec<String> = readonly_folders
         .iter()
@@ -1684,7 +1748,7 @@ pub async fn run_thin_turn_loop(
     let folders_sig_path = sess.join("folders_sig.txt");
     let cur_folders_sig = compute_folders_signature(writable_folders, readonly_folders);
     let prev_folders_sig = fs::read_to_string(&folders_sig_path).unwrap_or_default();
-    let _ = fs::write(&folders_sig_path, &cur_folders_sig);
+    let _ = atomic_write_bytes(&folders_sig_path, cur_folders_sig.as_bytes());
 
     let pending_shell = read_pending_shell_events(&sess);
     if !pending_shell.is_empty() {
@@ -1695,11 +1759,11 @@ pub async fn run_thin_turn_loop(
 
     let mut prompt_sections: Vec<String> = Vec::new();
     if contents.is_empty() {
-        if let Some(ctx) = build_turn1_workspace_context(&ws, writable_folders, readonly_folders) {
+        if let Some(ctx) = build_turn1_workspace_context(&ws, writable_folders, readonly_folders, &wrap) {
             prompt_sections.push(ctx);
         }
     } else if cur_folders_sig != prev_folders_sig {
-        let extra_lines = format_extra_folders_lines(writable_folders, readonly_folders);
+        let extra_lines = format_extra_folders_lines(writable_folders, readonly_folders, &wrap);
         if extra_lines.is_empty() {
             prompt_sections.push(format!(
                 "[Workspace folders updated]\nAll additional attached folders were detached; only the primary workspace {} is active.",
@@ -1785,7 +1849,8 @@ pub async fn run_thin_turn_loop(
     let mut total_out: u64 = 0;
     let mut run_cost: f64 = 0.0;
     let mut local_turns: usize = 0;
-    let mut status = "done".to_string();
+    // Every other end of the loop sets its own status
+    let mut status = "step_limit".to_string();
     let mut final_text = String::new();
     let mut turn1_tokens: u64 = 0;
     let mut skills_loaded: BTreeSet<String> = BTreeSet::new();
@@ -1867,6 +1932,9 @@ pub async fn run_thin_turn_loop(
                 }
             }
             contents.push(json!({ "role": "user", "parts": steer_content_parts }));
+            // The next step can fail, so save it now
+            write_transcript_atomic(&transcript_path, &contents);
+            write_transcript_atomic(&last_good_path, &contents);
             let mut steer_hist = json!({
                 "kind": "user",
                 "text": steers.iter().map(|s| format!("[User steer]: {s}")).collect::<Vec<_>>().join("\n"),
@@ -1930,9 +1998,24 @@ pub async fn run_thin_turn_loop(
             project_rules.add_to(meta);
         }
 
-        let step_res = match cloud.agent_step(settings, &step_payload, &model_id).await {
-            Ok(v) => v,
-            Err(err) => {
+        let stopped = async {
+            while !control.abort_flag.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let answer = tokio::select! {
+            biased;
+            res = cloud.agent_step(settings, &step_payload, &model_id) => Some(res),
+            _ = stopped => None,
+        };
+        let step_res = match answer {
+            Some(Ok(v)) => v,
+            None => {
+                status = "aborted".into();
+                emit(json!({ "type": "aborted" }));
+                break;
+            }
+            Some(Err(err)) => {
                 status = format!("error_{}", err.status);
                 final_text = err.message.clone();
                 ui_history.push(json!({
@@ -2023,7 +2106,22 @@ pub async fn run_thin_turn_loop(
             turn_record["transcript_reset"] = json!(true);
         }
 
-        if tool_calls.is_empty() {
+        // When all calls were blocked, the model has to hear it and goes on
+        if tool_calls.is_empty() && function_calls(&model_content).is_empty() {
+            if resp_text.trim().is_empty() {
+                // An empty message must not get into the history, because providers refuse it
+                status = "empty_reply".into();
+                final_text = "The model sent an empty answer.".into();
+                turn_record["transcript_len"] = json!(contents.len());
+                ui_history.push(turn_record.clone());
+                let _ = atomic_write_json(&history_path, &Value::Array(ui_history.clone()));
+                emit(json!({ "type": "turn_end", "turn_record": turn_record, "_prev_cost": prev_cost }));
+                emit(json!({ "type": "error", "turn": turn_num, "error": final_text }));
+                break;
+            }
+            // For an answer that is cut off or refused, the text already says why and what the user can do
+            let complete = step_res.get("stop_reason").and_then(|v| v.as_str()).unwrap_or("").is_empty();
+            status = if complete { "done" } else { "incomplete_reply" }.into();
             contents.push(model_content);
             turn_record["transcript_len"] = json!(contents.len());
             write_transcript_atomic(&transcript_path, &contents);
@@ -2032,7 +2130,7 @@ pub async fn run_thin_turn_loop(
             // Auto-mark final in_progress step(s) done when no pending/failed steps remain,
             // and clear stale checklists from earlier runs when this run finished cleanly without
             // touching update_steps or pausing for host approval.
-            let mut cur_steps = read_plan_steps(&sess);
+            let mut cur_steps = if complete { read_plan_steps(&sess) } else { Vec::new() };
             if !cur_steps.is_empty() && !steps_updated_this_run && read_pending_host_approval(&sess).is_none() {
                 write_plan_steps(&sess, &[]);
                 emit(json!({ "type": "steps_updated", "turn": turn_num, "steps": [] }));
@@ -2043,7 +2141,11 @@ pub async fn run_thin_turn_loop(
             ui_history.push(turn_record.clone());
             let _ = atomic_write_json(&history_path, &Value::Array(ui_history.clone()));
             emit(json!({ "type": "turn_end", "turn_record": turn_record, "_prev_cost": prev_cost }));
-            emit(json!({ "type": "final", "turn": turn_num, "cost_usd": run_cost, "text": final_text.chars().take(300).collect::<String>() }));
+            if complete {
+                emit(json!({ "type": "final", "turn": turn_num, "cost_usd": run_cost, "text": final_text.chars().take(300).collect::<String>() }));
+            } else {
+                emit(json!({ "type": "error", "turn": turn_num, "error": "The answer is not complete." }));
+            }
             break;
         }
 
@@ -2160,17 +2262,18 @@ pub async fn run_thin_turn_loop(
                     let tn = turn_num;
 
                     tokio::task::spawn_blocking(move || {
-                        let dirty_before = ofch_core::diag::snapshot_dirty_files(&ws_c);
+                        let own_wrap = sandbox_wrap(&data_c, &ro_c, trust_now);
+                        let dirty_before = ofch_core::diag::snapshot_dirty_files(&ws_c, &own_wrap);
                         let (rc, mut out_s, timed_out, lp) = exec_bash_scrubbed_logged(&cmd_c, &ws_c, &home_c, &logs_c, &data_c, &ro_c, &env_c, tout, trust_now, answers_c.as_deref(), &abort_c, &|tail| {
                             on_ev_c(json!({ "type": "tool_output", "turn": tn, "tail": tail, "ts": utc_now_iso() }));
                         });
                         if rc == 0 && !timed_out {
-                            let dirty_after = ofch_core::diag::snapshot_dirty_files(&ws_c);
+                            let dirty_after = ofch_core::diag::snapshot_dirty_files(&ws_c, &own_wrap);
                             if let Some(errs) = ofch_core::diag::maybe_run_post_edit_diagnostics(
                                 &ws_c,
                                 &dirty_before,
                                 &dirty_after,
-                                &sandbox_wrap(&data_c, &ro_c, trust_now),
+                                &own_wrap,
                             ) {
                                 out_s = format!("{out_s}\n\n{errs}");
                             }
@@ -2260,11 +2363,12 @@ pub async fn run_thin_turn_loop(
         emit(json!({ "type": "turn_end", "turn_record": turn_record, "_prev_cost": prev_cost }));
 
         // If aborted before ANY tool executed, never persist an orphan functionCall + empty parts:[] turn
-        if fn_responses.is_empty() {
+        if fn_responses.is_empty() && !tool_calls.is_empty() {
             status = "aborted".into();
             emit(json!({ "type": "aborted" }));
             break;
         }
+        let fn_responses = answer_every_call(&model_content, &tool_calls, fn_responses, safety_notice);
 
         let mut fallback_contents = contents.clone();
         fallback_contents.push(model_content.clone());
@@ -2298,6 +2402,11 @@ pub async fn run_thin_turn_loop(
             emit(json!({ "type": "cost_cap", "turn": turn_num, "cost_usd": run_cost }));
             break;
         }
+    }
+
+    if status == "step_limit" && max_turns > 0 {
+        final_text = format!("Stopped after {max_turns} steps. Continue to go on.");
+        emit(json!({ "type": "error", "turn": prior_turns + local_turns, "error": final_text }));
     }
 
     let cache_pct = if total_in > 0 {
@@ -2367,6 +2476,37 @@ mod tests {
     }
 
     #[test]
+    fn test_saved_history_with_missing_answers_is_repaired() {
+        let call = |name: &str| json!({ "functionCall": { "name": name, "args": {} } });
+        let answer = |name: &str, out: &str| json!({ "functionResponse": { "name": name, "response": { "exit_code": 0, "output": out } } });
+        let entry = |role: &str, parts: Vec<Value>| json!({ "role": role, "parts": parts });
+        let outputs = |e: &Value| -> Vec<String> {
+            e["parts"].as_array().unwrap().iter().map(|p| p["functionResponse"]["response"]["output"].as_str().unwrap_or("text").to_string()).collect()
+        };
+        let lost = "[Previous tool call was interrupted before completing]";
+
+        // One of two calls was never answered. The answer that exists stays with its own call
+        let fixed = normalize_contents(vec![
+            entry("model", vec![call("bash"), call("update_steps")]),
+            entry("user", vec![answer("update_steps", "ok")]),
+            entry("user", vec![json!({ "text": "go on" })]),
+        ]);
+        assert_eq!(fixed.len(), 3);
+        assert_eq!(outputs(&fixed[1]), [lost, "ok"]);
+
+        // No answer at all, also at the very end
+        let fixed = normalize_contents(vec![entry("model", vec![call("bash"), call("bash")])]);
+        assert_eq!(outputs(&fixed[1]), [lost, lost]);
+
+        // A complete history stays as it is, even if a name differs
+        let fine = vec![
+            entry("model", vec![call("shell"), call("bash")]),
+            entry("user", vec![answer("bash", "a"), answer("bash", "b")]),
+        ];
+        assert_eq!(normalize_contents(fine.clone()), fine);
+    }
+
+    #[test]
     fn test_detect_sandbox_credential_denial_and_host_approved_redaction() {
         // 1. Detects macOS Seatbelt denial on gcloud / gh / ssh
         let d1 = detect_sandbox_credential_denial(
@@ -2397,11 +2537,28 @@ mod tests {
             &tmp,
             &HashMap::new(),
             15,
+            &AtomicBool::new(false),
         );
         assert_eq!(rc, 0);
         assert!(out.contains("OK_HOST"));
         assert!(!out.contains(concat!("sk-ant-", "api03")));
         assert!(out.contains("[REDACTED_SECRET]"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_version_managers_use_the_users_own_tools() {
+        let tmp = std::env::temp_dir().join(format!("oneai-vm-{}", random_hex(4)));
+        fs::create_dir_all(&tmp).unwrap();
+        let (_, out, _) = exec_bash_scrubbed(
+            "echo \"$RUSTUP_HOME|$VOLTA_HOME\"", &tmp, &tmp.join("home"), &tmp.join("logs"), &tmp.join("data"), &[], &HashMap::new(), 10,
+            false, None, &Arc::default(), &|_| {},
+        );
+        let own = |dir: &str| match get_real_home_dir().join(dir) {
+            d if d.is_dir() => d.display().to_string(),
+            _ => String::new(),
+        };
+        assert_eq!(out.trim(), format!("{}|{}", own(".rustup"), own(".volta")));
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -2430,9 +2587,39 @@ mod tests {
         assert!(out.contains("started") && out.contains("background process"), "{out}");
 
         let t = Instant::now();
-        let (rc, out, _) = exec_bash_host_approved(cmd, &tmp, &tmp.join("logs"), &tmp.join("data"), &env, 10);
+        let (rc, out, _) = exec_bash_host_approved(cmd, &tmp, &tmp.join("logs"), &tmp.join("data"), &env, 10, &abort);
         assert!(t.elapsed() < Duration::from_secs(8), "blocked for {:?}", t.elapsed());
         assert!(rc == 0 && out.contains("started"), "{out}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_an_approved_command_that_ignores_stop_is_killed_after_ten_seconds() {
+        let tmp = std::env::temp_dir().join(format!("oneai-kill-{}", random_hex(4)));
+        fs::create_dir_all(&tmp).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (press, started) = (stop.clone(), tmp.join("started"));
+        let pressed = std::thread::spawn(move || {
+            while !started.exists() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            press.store(true, Ordering::Relaxed);
+            Instant::now()
+        });
+        // Bash itself ends at once, but the loop that it started does not listen
+        let cmd = "echo $$ > pid; (trap '' TERM; touch started; while :; do sleep 1; done) & wait";
+        let (rc, out, _) = exec_bash_host_approved(cmd, &tmp, &tmp.join("logs"), &tmp.join("data"), &HashMap::new(), 60, &stop);
+        let took = pressed.join().unwrap().elapsed();
+        assert!((10..20).contains(&took.as_secs()), "{took:?}");
+        assert!(rc == 130 && out.contains("[stopped by user]"), "{out}");
+        let group = fs::read_to_string(tmp.join("pid")).unwrap().trim().parse().unwrap();
+        let left = || unsafe { libc::killpg(group, 0) } == 0;
+        for _ in 0..100 {
+            if left() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        assert!(!left(), "nothing of it may be left");
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -2473,7 +2660,7 @@ mod tests {
     fn test_host_approved_path_prefers_real_tools_over_data_dir() {
         let data = std::env::temp_dir().join(format!("oneai-path-{}", random_hex(4)));
         fs::create_dir_all(data.join("bin")).unwrap();
-        let (_, out, _) = exec_bash_host_approved("echo \"$PATH\"", &data, &data.join("logs"), &data, &HashMap::new(), 10);
+        let (_, out, _) = exec_bash_host_approved("echo \"$PATH\"", &data, &data.join("logs"), &data, &HashMap::new(), 10, &AtomicBool::new(false));
         let bin = data.join("bin").to_string_lossy().to_string();
         // The user's own profile may print warnings, and may add folders of its own after ours
         let path: Vec<&str> = out.lines().find(|l| l.contains(&bin)).unwrap_or_default().split(':').collect();

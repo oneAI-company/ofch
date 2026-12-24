@@ -12,6 +12,7 @@ pub mod models;
 pub mod remote;
 pub mod security;
 pub mod server;
+pub mod shell_path;
 pub mod skills;
 pub mod store;
 pub mod timers;
@@ -198,6 +199,8 @@ pub fn run() {
         let code = mcp::run_mcp_cli(&args[2..]);
         std::process::exit(code);
     }
+
+    shell_path::start();
 
     // 2. Ephemeral 256-bit per-launch IPC token & OS-assigned ephemeral loopback port (prevents port squatting)
     let ipc_token = if cfg!(debug_assertions) {

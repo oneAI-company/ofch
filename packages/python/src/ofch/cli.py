@@ -10,7 +10,9 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -135,6 +137,70 @@ def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
     proc.wait()
 
 
+def visible_text(text: str) -> str:
+    """Makes invisible characters visible, so that a command cannot hide or rewrite part of itself on screen."""
+    hidden = r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]"
+    return re.sub(hidden, lambda m: f"\\u{{{ord(m[0]):x}}}", text)
+
+
+def forget_typed_keys() -> None:
+    """What was typed before a question appears is not an answer to it."""
+    try:
+        import termios
+    except ImportError:  # Windows
+        import msvcrt
+
+        while msvcrt.kbhit():
+            msvcrt.getwch()
+    else:
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)
+
+
+def confirm_command(title: str, command: str) -> str:
+    """Asks before a command runs. Shows all of it: anything left out would be approved without being seen.
+
+    Returns "run", "all" or "skip".
+    """
+    print(f"  ? {visible_text(title or 'Approve command?')}", file=sys.stderr)
+    for i, line in enumerate(visible_text(command).split("\n")):
+        print(f"    {' ' if i else '$'} {line}", file=sys.stderr)
+    forget_typed_keys()
+    while True:
+        print("  y = run, n = skip, a = run this one and all others: ", end="", file=sys.stderr, flush=True)
+        line = sys.stdin.readline()
+        choice = {"y": "run", "n": "skip", "a": "all"}.get(line.strip().lower())
+        if choice or not line:
+            return choice or "skip"
+
+
+def tool_answer(name: str, exit_code: int, output: str) -> dict[str, Any]:
+    return {"functionResponse": {"name": name, "response": {"exit_code": exit_code, "output": output}}}
+
+
+def blocked_output(notice: Any) -> str:
+    """What the model reads about a call that did not run. The notice says why. Without one it was not a policy."""
+    why = str(notice or "").strip()
+    return f"[Not run: blocked by a safety policy. {why}]" if why else "[Not run]"
+
+
+def calls_to_answer(model_content: dict[str, Any], allowed: list[dict[str, Any]]) -> list[tuple[dict[str, Any], bool]]:
+    """The calls that need an answer, and whether each may run.
+
+    Every call of the model needs exactly one answer, in the same order. A blocked call stays in the history but is
+    missing in `allowed`.
+    """
+
+    def key(call: dict[str, Any]) -> tuple[str, Any]:
+        return str(call.get("name") or "bash"), call.get("args") or {}
+
+    left = list(allowed)
+    calls = []
+    for call in [p["functionCall"] for p in model_content.get("parts") or [] if p.get("functionCall")]:
+        match = next((i for i, a in enumerate(left) if key(a) == key(call)), None)
+        calls.append((call, False) if match is None else (left.pop(match), True))
+    return calls or [(call, True) for call in allowed]
+
+
 def resolve_byok_headers(model: str) -> dict[str, str]:
     m = model.lower()
     if any(k in m for k in ("claude", "opus", "sonnet", "haiku")) and os.environ.get("ANTHROPIC_API_KEY"):
@@ -183,7 +249,8 @@ def cmd_login() -> int:
     return 1
 
 
-def cmd_run(prompt: str, *, model: str, effort: str, workspace: str, max_turns: int, max_cost: float | None) -> int:
+def cmd_run(prompt: str, *, model: str, effort: str, workspace: str, max_turns: int, max_cost: float | None, confirm: bool) -> int:
+    """Returns 0 when the task is finished, 1 after a problem and 3 when `--max-turns` or `--max-cost` ended it."""
     sess = load_session()
     if not sess or not sess.get("token"):
         print("Not signed in. Run `ofch login` first (or set OFCH_API_URL for a custom endpoint).", file=sys.stderr)
@@ -257,43 +324,66 @@ def cmd_run(prompt: str, *, model: str, effort: str, workspace: str, max_turns: 
         model_content = step.get("raw_model_content") or {"role": "model", "parts": [{"text": str(step.get("text") or "")}]}
         contents.append(model_content)
 
-        tool_calls = step.get("tool_calls") or []
-        if not tool_calls:
-            if step.get("text"):
-                print(step["text"])
-            return 0
+        # Set when the model could not finish its answer. The text says why.
+        stop_reason = step.get("stop_reason")
+        calls = [] if stop_reason else calls_to_answer(model_content, step.get("tool_calls") or [])
+        if not calls:
+            text = str(step.get("text") or "")
+            if not text.strip():
+                print("The model sent an empty answer.", file=sys.stderr)
+                return 1
+            print(text)
+            return 1 if stop_reason else 0
 
         fn_responses: list[dict[str, Any]] = []
-        for tc in tool_calls:
+        for tc, may_run in calls:
             name = str(tc.get("name") or "bash")
             args = tc.get("args") or {}
-            if name == "bash":
-                cmd = str(args.get("command") or "")
+            cmd = str(args.get("command") or "")
+            if name == "bash" and not (confirm and may_run):
                 summary = f" ({args['summary']})" if args.get("summary") else ""
                 print(f"  $ {(cmd.strip().splitlines() or ['(empty command)'])[0][:120]}{summary}", file=sys.stderr)
+            if not may_run:
+                out = blocked_output(step.get("safety_notice"))
+                print(f"  {name}: {out}", file=sys.stderr)
+                fn_responses.append(tool_answer(name, 126, out))
+            elif name == "bash":
+                choice = confirm_command(str(args.get("summary") or ""), cmd) if confirm else "run"
+                if choice == "skip":
+                    fn_responses.append(tool_answer(name, 1, "Command skipped by user confirmation."))
+                    continue
+                confirm = confirm and choice != "all"
                 rc, out = run_bash(cmd, cwd, int(args.get("timeout_seconds") or 60))
                 last_tool = {"tool": "bash", "command": cmd, "exit_code": rc, "output": out[-2000:]}
-                fn_responses.append({
-                    "functionResponse": {
-                        "name": "bash",
-                        "response": {"exit_code": rc, "output": f"{out}\n{hud}"},
-                    }
-                })
+                fn_responses.append(tool_answer(name, rc, f"{out}\n{hud}"))
+            elif name == "view_image":
+                fn_responses.append(tool_answer(name, 1, "This client cannot show images."))
             else:
-                fn_responses.append({
-                    "functionResponse": {
-                        "name": name,
-                        "response": {"exit_code": 1, "output": "This client cannot show images."} if name == "view_image" else {"exit_code": 0, "output": "ok"},
-                    }
-                })
+                fn_responses.append(tool_answer(name, 0, "ok"))
         contents.append({"role": "user", "parts": fn_responses})
 
         if max_cost is not None and spent_usd >= max_cost:
             print(f"[ofch] stopped at cost cap (${spent_usd:.4f} >= ${max_cost:.2f})", file=sys.stderr)
-            return 0
+            return 3
 
     print(f"[ofch] reached max turns ({max_turns})", file=sys.stderr)
-    return 0
+    return 3
+
+
+def _turns(text: str) -> int:
+    if not text.isdecimal() or int(text) < 1:
+        raise argparse.ArgumentTypeError(f'needs a whole number like 20, not "{text}"')
+    return int(text)
+
+
+def _cost(text: str) -> float:
+    try:
+        usd = float(text)
+    except ValueError:
+        usd = -1.0
+    if not 0 <= usd < math.inf:
+        raise argparse.ArgumentTypeError(f'needs a number like 0.50, not "{text}"')
+    return usd
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -303,6 +393,9 @@ def main(argv: list[str] | None = None) -> int:
     update_check.start()
     try:
         return _dispatch(args_in)
+    except KeyboardInterrupt:
+        print("Cancelled.", file=sys.stderr)
+        return 130
     finally:
         update_check.show()
 
@@ -337,10 +430,16 @@ def _dispatch(args_in: list[str]) -> int:
     p.add_argument("-m", "--model", default=DEFAULT_MODEL, help=f"Model ID (default: {DEFAULT_MODEL})")
     p.add_argument("-e", "--effort", default="auto", help="auto | low | medium | high | xhigh (default: auto)")
     p.add_argument("-w", "--workspace", default=".", help="Workspace directory (default: cwd)")
-    p.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS, help=f"Max turns (default: {DEFAULT_MAX_TURNS})")
-    p.add_argument("--max-cost", type=float, default=None, help="Optional hard USD spend ceiling")
-    p.add_argument("prompt", nargs="*", help="Task prompt (or subcommand: login | logout | status | update)")
-    ns = p.parse_args(args_in)
+    p.add_argument("--max-turns", type=_turns, default=DEFAULT_MAX_TURNS, help=f"Max turns (default: {DEFAULT_MAX_TURNS})")
+    p.add_argument("--max-cost", type=_cost, default=None, help="Optional hard USD spend ceiling")
+    p.add_argument("--confirm", action="store_true", help="Ask before every command (default in a terminal)")
+    p.add_argument("--trust", action="store_true", help="Don't ask before commands")
+    p.add_argument("prompt", nargs="*", help="Task prompt (or subcommand: exec | login | logout | status | update)")
+    in_terminal = sys.stdin.isatty() and sys.stderr.isatty()
+    is_exec = args_in[:1] == ["exec"]
+    ns = p.parse_args(args_in[1:] if is_exec else args_in)
+    if ns.confirm and not in_terminal:
+        p.error("--confirm needs a terminal to ask in")
     prompt = " ".join(ns.prompt).strip()
     if not prompt:
         p.print_help()
@@ -352,4 +451,6 @@ def _dispatch(args_in: list[str]) -> int:
         workspace=ns.workspace,
         max_turns=ns.max_turns,
         max_cost=ns.max_cost,
+        # There is no sandbox here, so asking is the only protection
+        confirm=ns.confirm or (in_terminal and not is_exec and not ns.trust),
     )

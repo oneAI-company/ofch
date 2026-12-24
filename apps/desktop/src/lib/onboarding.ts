@@ -160,9 +160,10 @@ export function computeOnboardingState(
     };
   }
 
+  // Without an answer from the cloud nobody knows if the vault has a key, so do not ask for one
   const ready =
     !options?.requireProviderConfirmation &&
-    ((usingOrgVault && hasOrgVaultKey) || (!usingOrgVault && hasLocalKey));
+    (usingOrgVault ? hasOrgVaultKey || Boolean(cloudStatus?.org_lookup_failed) : hasLocalKey);
   return {
     signedIn,
     subscriptionActive: true,

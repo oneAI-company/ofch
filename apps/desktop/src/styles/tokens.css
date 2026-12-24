@@ -2053,11 +2053,19 @@ button { background: none; border: 0; padding: 0; cursor: pointer; }
   color: var(--ink-primary);
 }
 .queued-tray-text {
+  flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.queued-tray-send {
+  flex-shrink: 0;
+  color: var(--accent-pine);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.queued-tray-send:hover { text-decoration: underline; }
 .queued-tray-rm {
   flex-shrink: 0;
   color: var(--ink-muted);

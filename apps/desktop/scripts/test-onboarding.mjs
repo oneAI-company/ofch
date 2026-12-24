@@ -160,3 +160,10 @@ test("prefers shared ofch-core org_providers summary from /api/cloud/status", ()
   assert.equal(state.orgProviderSummary, "Vertex AI (WIF Keyless · two-bed-one-gpu)");
   assert.equal(state.step, "ready");
 });
+
+test("asks a returning user for nothing when the cloud gives no answer", () => {
+  const status = baseCloudStatus({}, { org_error: "The cloud did not answer", org_lookup_failed: true });
+  assert.equal(computeOnboardingState(baseSettings(), status).step, "ready");
+  const afterSignIn = { requireProviderConfirmation: true };
+  assert.equal(computeOnboardingState(baseSettings(), status, afterSignIn).step, "provider");
+});

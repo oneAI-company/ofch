@@ -142,6 +142,7 @@ export default function App() {
   const [cloudStatus, setCloudStatus] = useState<CloudStatus | null>(null);
   const [cloudLoaded, setCloudLoaded] = useState(false);
   const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const wasSignedInRef = useRef(false);
   const [confirmProviderChoice, setConfirmProviderChoice] = useState(false);
   const [cloudAgents, setCloudAgents] = useState<AutopilotAgent[]>([]);
   const openSignInScreen = () => {
@@ -269,10 +270,18 @@ export default function App() {
     setActiveThread(null);
   }, []);
 
+  const loadCloudStatus = useCallback(async () => {
+    const cs = await api.cloudStatus();
+    // A session that ends while the app is open must not cover the chat. The bar above the composer says so
+    if (cs.session_expired && wasSignedInRef.current) setOnboardingDismissed(true);
+    wasSignedInRef.current = cs.signed_in;
+    setCloudStatus(cs);
+    return cs;
+  }, []);
+
   const refreshCloud = useCallback(async () => {
     try {
-      const cs = await api.cloudStatus();
-      setCloudStatus(cs);
+      const cs = await loadCloudStatus();
       if (cs.signed_in) {
         const [res, liveModels] = await Promise.all([
           api.autopilotAgents().catch(() => ({ agents: [] as AutopilotAgent[] })),
@@ -289,7 +298,7 @@ export default function App() {
     } finally {
       setCloudLoaded(true);
     }
-  }, []);
+  }, [loadCloudStatus]);
 
   const selectCloudAgent = useCallback(
     async (slug: string) => {
@@ -423,10 +432,14 @@ export default function App() {
                 : prev,
             );
           }
-          api.cloudStatus().then(setCloudStatus).catch(() => {});
-        } else if (data.type === "error" && data.thread_id === activeIdRef.current) {
-          notify(String(data.error || "Run error"));
-          setLiveActivity(null);
+          loadCloudStatus().catch(() => {});
+        } else if (data.type === "error") {
+          if (data.thread_id === activeIdRef.current) {
+            notify(String(data.error || "Run error"));
+            setLiveActivity(null);
+          }
+          // The session may have ended
+          loadCloudStatus().catch(() => {});
         } else if (data.type === "artifacts_changed" && data.thread_id === activeIdRef.current) {
           api
             .listArtifacts(data.thread_id)
@@ -475,7 +488,7 @@ export default function App() {
           if (data.thread_id === activeIdRef.current) {
             setLiveActivity(null);
           }
-          api.cloudStatus().then(setCloudStatus).catch(() => {});
+          loadCloudStatus().catch(() => {});
         }
 
         // Proactive Voice Director reporting when ANY background agent finishes or errors
@@ -547,7 +560,7 @@ export default function App() {
       cancelled = true;
       es?.close();
     };
-  }, [refreshActiveDetails, refreshCloud, notify]);
+  }, [refreshActiveDetails, refreshCloud, loadCloudStatus, notify]);
 
   const handleRunInTerminal = useCallback(
     async (command: string) => {
@@ -979,7 +992,13 @@ export default function App() {
     setApprovingId(apr.id);
     try {
       const res = await api.approveHostCommand(threadId, apr.id, always);
-      notify(res.ok ? `${apr.tool} done: agent continuing` : `${apr.tool} failed: agent continuing`);
+      notify(
+        res.running
+          ? `${apr.tool} is still running`
+          : res.ok
+            ? `${apr.tool} done: agent continuing`
+            : `${apr.tool} failed: agent continuing`,
+      );
       await refreshActiveDetails(threadId);
     } catch (err) {
       notify(err instanceof Error ? err.message : "Approval failed");
@@ -1641,12 +1660,19 @@ export default function App() {
               const res = await api.approveHostCommand(tid, apr.id);
               void api.listThreads().then(setThreads).catch(() => {});
               void refreshActiveDetails(tid);
-              notify(res.ok ? "Host command approved & executed" : `Host command exited ${res.exit_code}`);
+              notify(
+                res.running
+                  ? "Host command is still running"
+                  : res.ok
+                    ? "Host command approved & executed"
+                    : `Host command exited ${res.exit_code}`,
+              );
               return {
                 ok: res.ok,
                 _displayLabel: "host command approved",
                 _displayDetail: apr.command.slice(0, 110),
                 executed: true,
+                still_running: res.running,
                 exit_code: res.exit_code,
                 output: (res.output || "").slice(-600),
                 resumed: res.resumed,
@@ -2103,7 +2129,7 @@ export default function App() {
               <div className="thread-header">
                 <div className="thread-header-top">
                   <div className="thread-kicker" style={{ minWidth: 0 }}>
-                    <span className="badge-pine">{activeThread.status}</span>
+                    <span className="badge-pine">{activeThread.status.replace(/_/g, " ")}</span>
                     {activeThread.archived && (
                       <button
                         type="button"
@@ -2285,7 +2311,8 @@ export default function App() {
                           notify(err instanceof Error ? err.message : "Failed to continue run");
                         }
                       }}
-                      onSignIn={() => setOnboardingDismissed(false)}
+                      signedIn={Boolean(cloudStatus?.signed_in)}
+                      onSignIn={openSignInScreen}
                       onRunCommand={handleRunInTerminal}
                       onCopyCode={() => notify("Copied to clipboard")}
                       onOpenArtifact={(name) => {
@@ -2436,9 +2463,11 @@ export default function App() {
                                 await toggleTrustMode(true);
                                 const res = await api.approveHostCommand(activeThread.id, apr.id);
                                 notify(
-                                  res.ok
-                                    ? "Trust Mode enabled & command ran: continuing"
-                                    : `Trust Mode enabled (command exited ${res.exit_code}): continuing`,
+                                  res.running
+                                    ? "Trust Mode enabled: command still running, Stop ends it"
+                                    : res.ok
+                                      ? "Trust Mode enabled & command ran: continuing"
+                                      : `Trust Mode enabled (command exited ${res.exit_code}): continuing`,
                                 );
                                 await refreshActiveDetails(activeThread.id);
                               } catch (err) {
@@ -2465,9 +2494,11 @@ export default function App() {
                               try {
                                 const res = await api.approveHostCommand(activeThread.id, apr.id);
                                 notify(
-                                  res.ok
-                                    ? "Ran once on host: agent continuing"
-                                    : `Host command exited ${res.exit_code}: agent continuing`,
+                                  res.running
+                                    ? "Still running on host: Stop ends it"
+                                    : res.ok
+                                      ? "Ran once on host: agent continuing"
+                                      : `Host command exited ${res.exit_code}: agent continuing`,
                                 );
                                 await refreshActiveDetails(activeThread.id);
                               } catch (err) {
@@ -2492,12 +2523,34 @@ export default function App() {
                         <div className="queued-tray-head">
                           <span>
                             Queued ({activeThread.queued_prompts!.length}) ·{" "}
-                            {isWaiting ? "Waiting on timer" : "Waiting on active run"}
+                            {isRunning
+                              ? "Waiting on active run"
+                              : isWaiting
+                                ? "Waiting on timer"
+                                : "On hold until your next message"}
                           </span>
                         </div>
                         {activeThread.queued_prompts!.map((qp, qIdx) => (
                           <div key={qIdx} className="queued-tray-row">
                             <span className="queued-tray-text">{qp}</span>
+                            {!isRunning && !isWaiting && (
+                              <button
+                                type="button"
+                                className="queued-tray-send"
+                                title="Send this message now"
+                                onClick={async () => {
+                                  if (!cloudStatus?.signed_in) return openSignInScreen();
+                                  try {
+                                    await api.sendQueuedMessage(activeThread.id, qIdx);
+                                  } catch (err) {
+                                    notify(err instanceof Error ? err.message : "Failed sending message");
+                                  }
+                                  await refreshActiveDetails(activeThread.id);
+                                }}
+                              >
+                                Send
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="queued-tray-rm"
@@ -2606,7 +2659,8 @@ export default function App() {
                     {!cloudStatus?.signed_in && (
                       <div className="signed-out-bar">
                         <span>
-                          <strong>Preview mode</strong> · Sign in to One AI Company to run agents in this workspace.
+                          <strong>{cloudStatus?.session_expired ? "Sign-in expired" : "Preview mode"}</strong> · Sign in
+                          to One AI Company to run agents in this workspace.
                         </span>
                         <button
                           type="button"

@@ -1,6 +1,7 @@
 //! Native Rust Chrome DevTools Protocol (CDP) browser controller & `--browser-cli` mode.
 //! Zero Electron bloat and zero Python runtime required.
 
+use crate::store::atomic_write_bytes;
 use base64::Engine;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -926,7 +927,7 @@ impl BrowserSession {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .map_err(|e| e.to_string())?;
-        fs::write(&out_path, raw).map_err(|e| e.to_string())?;
+        atomic_write_bytes(&out_path, &raw).map_err(|e| e.to_string())?;
         Ok(out_path.to_string_lossy().to_string())
     }
 

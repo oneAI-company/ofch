@@ -22,6 +22,11 @@ pub fn wrap() -> Vec<String> {
     sandboxed_argv(&build_cli_seatbelt_profile(&home, &data_dir, &[session_path(), keys_path()], &[config_path()]))
 }
 
+/// The same for programs that we start by ourselves, unless the user turned the sandbox off.
+pub fn own_wrap(trust: bool) -> Vec<String> {
+    if trust { Vec::new() } else { wrap() }
+}
+
 /// Undoes what the last command did around the rules, and returns a note about it for the agent.
 pub fn after_command() -> Option<String> {
     #[cfg(target_os = "linux")]
@@ -54,10 +59,14 @@ fn path_for(exe: &Path, path: &OsStr) -> Option<OsString> {
 pub fn command(program: &str, wrap: &[String]) -> Command {
     let mut cmd = match wrap.split_first() {
         Some((first, rest)) => {
-            #[cfg(target_os = "linux")]
-            bubblewrap::before_command();
             let mut c = Command::new(first);
             c.args(rest).arg(program);
+            #[cfg(target_os = "linux")]
+            {
+                bubblewrap::before_command();
+                // Ctrl+C in the terminal would only end Bubblewrap, and the command in it would go on. So we stop both.
+                std::os::unix::process::CommandExt::process_group(&mut c, 0);
+            }
             if env::var_os("NPM_CONFIG_USERCONFIG").is_none() {
                 // npm stops when it cannot read ~/.npmrc, even for `npm test`
                 c.env("NPM_CONFIG_USERCONFIG", "/dev/null");

@@ -160,13 +160,24 @@ fn tool_command(tool: &DiagTool, bin: &Path, cwd: &Path, wrap: &[String]) -> Com
     cmd
 }
 
+/// A git call of our own. Git follows the project's config, so it gets the same sandbox as the agent's own commands.
+/// `wrap` holds the words to put in front, and is empty when there is no sandbox.
+pub fn git_command(cwd: &Path, wrap: &[String]) -> Command {
+    let mut cmd = match wrap.split_first() {
+        Some((first, rest)) => {
+            let mut c = Command::new(first);
+            c.args(rest).arg("git");
+            c
+        }
+        None => Command::new("git"),
+    };
+    cmd.args(["-c", "core.fsmonitor=false"]).current_dir(cwd);
+    cmd
+}
+
 /// Snapshot of modified/untracked file paths + mtimes via fast `git status --porcelain` (~5ms).
-pub fn snapshot_dirty_files(cwd: &Path) -> BTreeSet<String> {
-    let Ok(out) = Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(cwd)
-        .output()
-    else {
+pub fn snapshot_dirty_files(cwd: &Path, wrap: &[String]) -> BTreeSet<String> {
+    let Ok(out) = git_command(cwd, wrap).args(["status", "--porcelain"]).output() else {
         return BTreeSet::new();
     };
     if !out.status.success() {
@@ -281,6 +292,31 @@ mod tests {
         let diff = changed_paths(&before, &after);
         assert!(diff.contains(&"src/a.rs".to_string()));
         assert!(diff.contains(&"README.md".to_string()));
+    }
+
+    #[test]
+    fn our_git_calls_ignore_programs_in_the_project_config() {
+        let dir = std::env::temp_dir().join(format!("ofch-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&dir).output().unwrap().status.success());
+        git(&["init", "-q"]);
+        let marker = dir.join("started");
+        git(&["config", "core.fsmonitor", &format!("touch '{}'; false", marker.display())]);
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        let seen = snapshot_dirty_files(&dir, &[]);
+        assert!(seen.iter().any(|e| e.starts_with("a.txt|")), "{seen:?}");
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn our_git_calls_start_behind_the_sandbox() {
+        let wrap = ["sandbox-exec".to_string(), "-p".to_string(), "profile".to_string()];
+        let cmd = git_command(Path::new("/"), &wrap);
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(cmd.get_program(), "sandbox-exec");
+        assert_eq!(args[..3], ["-p", "profile", "git"]);
     }
 
     #[test]

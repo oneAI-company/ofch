@@ -2,21 +2,23 @@
 //! Zero proprietary prompts, thresholds, or compaction logic live in this binary.
 
 mod config;
+mod history;
 mod sandbox;
 mod tier3;
 mod ui;
 mod update;
 
 use config::{
-    active_provider_label, api_base_url, base64_encode, capture_git_snapshot, clear_local_keys,
+    active_provider_label, api_base_url, base64_encode, changed_names, clear_local_keys,
     clear_session, cli_sessions_dir, detect_gcloud_project, discover_skills,
     extract_meaningful_commands, fetch_gcloud_access_token, fmt_usd_short, format_savings_compact,
-    get_git_info, index_workspace_files, list_cli_sessions, load_config, load_local_keys,
+    get_git_info, index_workspace_files, last_session_in, list_cli_sessions, load_config, load_local_keys,
     load_session, make_session_id, mime_for_path, notify_completion, org_vault_summary,
-    persist_cli_session, print_git_diff, resolve_byok_headers, resolve_savings_policy,
-    restore_git_snapshot, save_config_key, save_local_keys, save_session,
-    summarize_local_providers, GitSnapshot, DEFAULT_API_URL, DEFAULT_MODEL,
+    persist_cli_session, plan_undo, print_git_diff, resolve_byok_headers, resolve_savings_policy,
+    save_config_key, save_local_keys, save_piped_text, save_session, summarize_local_providers,
+    undo_files, GitSnapshot, Snapshots, DEFAULT_API_URL, DEFAULT_MODEL,
 };
+use history::{add_missing_answers, answer, blocked_output, call_name, calls_to_answer};
 use ofch_core::images::read_image;
 use ofch_core::mcp::Launch;
 use ofch_core::mcp_host::{Change, McpHost};
@@ -25,7 +27,7 @@ use ofch_core::sandbox::{detect_sandbox_credential_denial, linux_sandbox_problem
 use reqwest::blocking::Client;
 use serde_json::{json, Value};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -36,8 +38,8 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ui::{
-    accent, all_themes, amber, badge1, bold, confirm_bash_command, confirm_mcp_change, cyan, dim, draw_box, find_theme,
-    has_theme, hyperlink, read_interactive_prompt, read_line_masked, red, render_halftone_emblem,
+    accent, all_themes, amber, badge1, bold, confirm_bash_command, confirm_mcp_change, confirm_undo, cyan, dim, draw_box, find_theme,
+    has_theme, hyperlink, print_kept_files, read_interactive_prompt, read_line_masked, red, render_halftone_emblem,
     render_markdown, select_menu, stderr_color, stdout_color, term_cols, truncate_visible,
     wait_rate_limit_countdown, ConfirmChoice, MenuItem, Spinner, Suggestion, Theme,
 };
@@ -46,6 +48,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_MAX_TURNS: usize = 40;
 /// Cap for user-attached `@file` blocks and piped stdin.
 const MAX_OUTPUT_CHARS: usize = 12_000;
+const EMPTY_ANSWER: &str = "The model sent an empty answer.";
 /// Wire transport cap for bash tool outputs sent to the hosted optimization engine.
 const MAX_BASH_OUTPUT_CHARS: usize = 128_000;
 /// Spill full redacted bash output to a local temp file above this size so the agent can `sed`/`rg` omitted lines.
@@ -216,7 +219,7 @@ fn spawn_pipe_reader<R: Read + Send + 'static>(
     (handle, buf)
 }
 
-/// Kill bash and everything it started. The child stays in our process group so that Ctrl-C in the
+/// Kill bash and everything it started. On a Mac the child stays in our process group so that Ctrl-C in the
 /// terminal still reaches it, which is why this walks the process tree instead of using killpg.
 fn kill_process_tree(child: &mut Child) {
     #[cfg(unix)]
@@ -265,6 +268,19 @@ struct McpDoor<'a> {
     ask: &'a mut dyn FnMut(&Change) -> bool,
 }
 
+/// A command that Ctrl+C ended can be gone a moment before our own handler has set the flag.
+fn wait_for_ctrl_c(status: &process::ExitStatus, cancel: &AtomicBool) {
+    #[cfg(unix)]
+    if std::os::unix::process::ExitStatusExt::signal(status) == Some(signal_hook::consts::SIGINT) {
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (status, cancel);
+}
+
 fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBool, wrap: &[String], mut mcp: Option<McpDoor>) -> (i32, String, Option<String>) {
     let timeout_s = match timeout_s {
         Some(t) if t > 0.0 => t.clamp(5.0, 300.0) as u64,
@@ -294,7 +310,7 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
 
     let mut deadline = Instant::now() + Duration::from_secs(timeout_s);
     let mut note = None;
-    let code = loop {
+    let mut code = loop {
         if let Some(q) = mcp.as_ref().and_then(|m| m.questions.try_recv().ok()) {
             let asked = Instant::now();
             let yes = mcp.as_mut().is_some_and(|m| (m.ask)(&q.change));
@@ -302,7 +318,10 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
             deadline += asked.elapsed(); // the command does not pay for the time the user needs
         }
         match child.try_wait() {
-            Ok(Some(status)) => break status.code().unwrap_or(1),
+            Ok(Some(status)) => {
+                wait_for_ctrl_c(&status, cancel);
+                break status.code().unwrap_or(1);
+            }
             Ok(None) if cancel.load(Ordering::Relaxed) => {
                 kill_process_tree(&mut child);
                 note = Some("[cancelled]".to_string());
@@ -317,6 +336,11 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
             Err(_) => break 1,
         }
     };
+    // Without Bubblewrap, the terminal sends Ctrl+C to the command too, so it can be gone before we stop it
+    if code != 0 && note.is_none() && cancel.load(Ordering::Relaxed) {
+        code = 130;
+        note = Some("[cancelled]".to_string());
+    }
     // Background children (`server &`) inherit the pipes; do not wait for them to exit
     let deadline = Instant::now() + Duration::from_secs(1);
     while !(t_out.is_finished() && t_err.is_finished()) {
@@ -380,9 +404,26 @@ fn read_piped_stdin() -> String {
     if io::stdin().is_terminal() {
         return String::new();
     }
-    let mut s = String::new();
-    let _ = io::stdin().read_to_string(&mut s);
-    s.trim().to_string()
+    let mut bytes = Vec::new();
+    let _ = io::stdin().read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).trim().to_string()
+}
+
+/// Puts piped text below the prompt. What is too long for that goes to a file that the agent can read.
+fn add_piped(prompt: &str, piped: &str) -> String {
+    let short = truncate_middle(piped, MAX_OUTPUT_CHARS);
+    let mut out = if prompt.is_empty() { short } else { format!("{prompt}\n\n<stdin>\n{short}\n</stdin>") };
+    let chars = piped.chars().count();
+    if chars > MAX_OUTPUT_CHARS {
+        match save_piped_text(piped) {
+            Ok(path) => {
+                eprintln!("The piped text has {chars} characters. The agent gets the start and the end, and can read the rest in {}", path.display());
+                out.push_str(&format!("\n\nThe piped text is shortened here. All {chars} characters are in the file {}", path.display()));
+            }
+            Err(e) => eprintln!("The piped text has {chars} characters. The agent only gets the start and the end, because it could not be saved: {e}"),
+        }
+    }
+    out
 }
 
 fn print_tool_error_preview(output: &str) {
@@ -764,9 +805,10 @@ fn cmd_doctor(theme: &Theme) {
     let admin = format!("{base}/admin");
     ok("Account / Admin", &hyperlink(&admin, &admin, theme, c));
 
+    let trust = trust_setting(&[], &load_config());
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        if load_config().get("trust").and_then(|v| v.as_bool()).unwrap_or(false) {
+        if trust {
             warn("Sandbox", "off — /trust turns it back on");
         } else if sandbox_available() {
             ok("Sandbox", &dim("on: blocks files with keys and passwords", c));
@@ -775,7 +817,7 @@ fn cmd_doctor(theme: &Theme) {
         }
     }
 
-    if let Some((br, dirty)) = get_git_info(&cwd) {
+    if let Some((br, dirty)) = get_git_info(&cwd, &sandbox::own_wrap(trust)) {
         let tag = if dirty { amber(" (uncommitted changes)", c) } else { dim(" (clean)", c) };
         ok("Git Workspace", &format!("{br}{tag}"));
     } else {
@@ -806,6 +848,8 @@ struct RunOpts {
     mcp_allowed: HashSet<(String, String)>,
     show_timestamps: bool,
     auto_check: bool,
+    /// Record what the commands change. Only the interactive session has `/undo`.
+    undo: bool,
     files: Vec<PathBuf>,
     /// ACP mode: stdout carries JSON-RPC only, so progress events go to stderr
     events_to_stderr: bool,
@@ -821,8 +865,33 @@ struct Checkpoint {
     pre_compaction: Option<Rc<Vec<Value>>>,
     turn_state: Value,
     base_thinking: String,
-    git_before: Option<GitSnapshot>,
-    git_after: Option<GitSnapshot>,
+    /// The files before and after each command that changed some
+    commands: Vec<(GitSnapshot, GitSnapshot)>,
+    /// A command ran and its changes could not be recorded, for example outside of a git repository
+    unrecorded: bool,
+}
+
+/// How a run ended. A one-shot run ends with the matching exit code.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Outcome {
+    Finished,
+    Failed,
+    /// The model could not finish its answer. The user sees what there is.
+    Incomplete,
+    /// Stopped early by `--max-cost` or `--max-turns`
+    Limit,
+    Cancelled,
+}
+
+impl Outcome {
+    fn exit_code(self) -> i32 {
+        match self {
+            Outcome::Finished => 0,
+            Outcome::Failed | Outcome::Incomplete => 1,
+            Outcome::Limit => 3,
+            Outcome::Cancelled => 130,
+        }
+    }
 }
 
 struct SessionState {
@@ -839,29 +908,18 @@ struct SessionState {
 }
 
 impl SessionState {
-    /// Go back to just before checkpoint `idx`: chat history plus the files the agent changed.
-    /// Returns what to tell the user about the files.
-    fn rewind_to(&mut self, idx: usize, workspace: &Path) -> String {
-        let undone = self.checkpoints.split_off(idx);
-        let mut restored = 0;
-        let mut skipped: Vec<String> = Vec::new();
-        let mut problem = None;
-        let mut partial = false;
-        // Newest turn first, so each step sees the files as that turn left them
-        for cp in undone.iter().rev() {
-            let (Some(before), Some(after)) = (&cp.git_before, &cp.git_after) else { continue };
-            match restore_git_snapshot(workspace, before, after) {
-                Ok(r) => {
-                    restored += r.restored;
-                    partial |= r.untracked_skipped;
-                    skipped.extend(r.skipped);
-                }
-                Err(e) => {
-                    problem = Some(e);
-                    break;
-                }
-            }
+    fn record_command(&mut self, before: Option<GitSnapshot>, after: Option<GitSnapshot>) {
+        let Some(cp) = self.checkpoints.last_mut() else { return };
+        match (before, after) {
+            (Some(before), Some(after)) if before == after => {}
+            (Some(before), Some(after)) => cp.commands.push((before, after)),
+            _ => cp.unrecorded = true,
         }
+    }
+
+    /// Take the chat history back to just before checkpoint `idx`. The files are up to `rewind`.
+    fn rewind_to(&mut self, idx: usize) {
+        let undone = self.checkpoints.split_off(idx);
         if let Some(cp) = undone.into_iter().next() {
             match cp.pre_compaction {
                 Some(full) => self.contents = full[..cp.contents_len.min(full.len())].to_vec(),
@@ -870,22 +928,6 @@ impl SessionState {
             self.turn_state = cp.turn_state;
             self.base_thinking = cp.base_thinking;
         }
-
-        skipped.sort();
-        skipped.dedup();
-        let mut note = if restored > 0 { format!(" + restored {restored} file(s)") } else { String::new() };
-        if !skipped.is_empty() {
-            let names = skipped.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
-            let more = if skipped.len() > 5 { ", …" } else { "" };
-            note.push_str(&format!("; left {} file(s) alone because they may hold your own edits: {names}{more}", skipped.len()));
-        }
-        if partial {
-            note.push_str("; too many untracked files to track, so new files were not removed");
-        }
-        if let Some(e) = problem {
-            note.push_str(&format!(" (file restore stopped: {e})"));
-        }
-        note
     }
 
     /// Swap in server-compacted history while keeping older checkpoints restorable.
@@ -912,10 +954,12 @@ impl SessionState {
     }
 
     fn from_record(rec: &Value) -> Self {
+        let mut contents = rec.get("contents").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        add_missing_answers(&mut contents);
         Self {
             id: rec.get("id").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(make_session_id),
             title: rec.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            contents: rec.get("contents").and_then(|v| v.as_array()).cloned().unwrap_or_default(),
+            contents,
             turn_state: rec.get("turn_state").cloned().unwrap_or_else(|| json!({})),
             base_thinking: rec.get("base_thinking_level").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             spent_usd: rec.get("spent_usd").and_then(|v| v.as_f64()).unwrap_or(0.0),
@@ -925,6 +969,10 @@ impl SessionState {
             checkpoints: Vec::new(),
         }
     }
+}
+
+fn save_state(state: &SessionState, opts: &RunOpts) {
+    persist_cli_session(&state.id, &state.title, &opts.workspace, &opts.model, &opts.effort, state.spent_usd, state.total_turns, &state.base_thinking, &state.turn_state, &state.contents);
 }
 
 fn format_utc_hms() -> String {
@@ -952,27 +1000,105 @@ fn build_user_parts(prompt: &str, files: &[PathBuf]) -> Vec<Value> {
     parts
 }
 
-fn run_turn_loop(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &Theme) -> bool {
-    let depth = state.checkpoints.len();
-    let ok = run_turn_loop_inner(prompt, opts, state, theme);
-    // Record what the turn left behind, so `/undo` can tell agent edits from later user edits
-    if state.checkpoints.len() > depth {
-        if let Some(cp) = state.checkpoints.last_mut().filter(|c| c.git_before.is_some()) {
-            cp.git_after = capture_git_snapshot(&opts.workspace);
-        }
+fn print_event(event: Value, to_stderr: bool) {
+    if to_stderr {
+        eprintln!("{event}");
+    } else {
+        println!("{event}");
     }
-    ok
 }
 
-fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &Theme) -> bool {
-    let events_to_stderr = opts.events_to_stderr;
-    let emit_json = |v: Value| {
-        if events_to_stderr {
-            eprintln!("{v}");
+fn done_event(reason: &str, state: &SessionState, turns: usize) -> Value {
+    json!({ "type": "done", "reason": reason, "session_id": state.id, "spent_usd": state.spent_usd, "turns": turns })
+}
+
+/// The flag that stops a turn. While it is set, Ctrl+C ends the program. `run_turn` clears it, so the first Ctrl+C
+/// only sets it again and the next one ends the program.
+fn ctrl_c_flag() -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(true));
+    #[cfg(unix)]
+    if let Ok(mut signals) = signal_hook::iterator::Signals::new([signal_hook::consts::SIGINT]) {
+        let flag = flag.clone();
+        thread::spawn(move || {
+            for _ in signals.forever() {
+                if flag.swap(true, Ordering::Relaxed) {
+                    sandbox::clean_up();
+                    process::exit(Outcome::Cancelled.exit_code());
+                }
+            }
+        });
+    }
+    flag
+}
+
+/// Runs a turn that Ctrl+C can stop.
+fn run_turn(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &Theme) -> Outcome {
+    opts.cancel.store(false, Ordering::Relaxed);
+    let outcome = run_turn_loop(prompt, opts, state, theme);
+    opts.cancel.store(true, Ordering::Relaxed);
+    outcome
+}
+
+fn run_turn_loop(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &Theme) -> Outcome {
+    let turns_before = state.total_turns;
+    let outcome = run_turn_loop_inner(prompt, opts, state, theme);
+    if outcome == Outcome::Cancelled {
+        save_state(state, opts);
+        if opts.json_mode {
+            print_event(done_event("cancelled", state, state.total_turns - turns_before), opts.events_to_stderr);
         } else {
-            println!("{v}");
+            eprintln!("  {} Cancelled. The session is kept.", amber("!", stderr_color()));
         }
-    };
+    }
+    outcome
+}
+
+/// Goes back to just before checkpoint `idx`, with the chat and the files that the agent changed. Shows what happens to
+/// the files and asks first.
+fn rewind(state: &mut SessionState, idx: usize, opts: &RunOpts, theme: &Theme) {
+    let c = stdout_color();
+    let wrap = sandbox::own_wrap(opts.trust);
+    let undone = &state.checkpoints[idx..];
+    let label = undone[0].label.clone();
+    let commands: Vec<_> = undone.iter().flat_map(|cp| cp.commands.clone()).collect();
+    let mut note = String::new();
+    if undone.iter().any(|cp| cp.unrecorded) {
+        note = " What its commands changed could not be recorded, so those files stay as they are.".to_string();
+    }
+    let mut shown = None;
+    while !commands.is_empty() {
+        let plan = match plan_undo(&opts.workspace, &wrap, &commands) {
+            Ok(plan) => plan,
+            Err(e) => {
+                println!("{} The files could not be compared: {e}. Nothing was changed.\n", red("✗", c));
+                return;
+            }
+        };
+        if plan.is_empty() {
+            print_kept_files(&plan);
+            break;
+        }
+        // Files can change while the question is open, so only do what is still the same
+        if shown.as_ref() == Some(&plan) {
+            note = match undo_files(&opts.workspace, &wrap, &plan) {
+                Ok(()) => format!(" Restored {} file(s), deleted {}.{note}", plan.restore().len(), plan.delete.len()),
+                Err(e) => format!(" Not all files could be restored: {e}.{note}"),
+            };
+            break;
+        }
+        if !confirm_undo(&label, &plan, theme) {
+            println!("{}", dim("  Nothing was changed.\n", c));
+            return;
+        }
+        shown = Some(plan);
+    }
+    state.rewind_to(idx);
+    println!("{} Rewound context before \"{label}\".{note}\n", accent("✓", theme, c));
+}
+
+fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &Theme) -> Outcome {
+    let events_to_stderr = opts.events_to_stderr;
+    let emit_json = |v: Value| print_event(v, events_to_stderr);
     let cancel = opts.cancel.clone();
     let ec = stderr_color();
     let sc = stdout_color();
@@ -982,12 +1108,12 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         } else {
             eprintln!("{} Not signed in. Run {} first.", red("✗", ec), bold("ofch login", ec));
         }
-        return false;
+        return Outcome::Failed;
     };
     let token = sess["token"].as_str().unwrap_or("");
     if token.is_empty() {
         eprintln!("{} Not signed in. Run {} first.", red("✗", ec), bold("ofch login", ec));
-        return false;
+        return Outcome::Failed;
     }
     let signing_key = sess["signing_key"].as_str().unwrap_or("");
     let base = sess["api_url"].as_str().map(|s| s.trim_end_matches('/').to_string()).unwrap_or_else(api_base_url);
@@ -1011,7 +1137,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         } else {
             eprintln!("{} {message}", red("✗", ec));
         }
-        return false;
+        return Outcome::Failed;
     }
     let sandbox_wrap = sandbox::wrap();
 
@@ -1051,10 +1177,10 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         pre_compaction: None,
         turn_state: state.turn_state.clone(),
         base_thinking: state.base_thinking.clone(),
-        // `/undo` only exists in the interactive session
-        git_before: if opts.exec_mode || opts.json_mode { None } else { capture_git_snapshot(&opts.workspace) },
-        git_after: None,
+        commands: Vec::new(),
+        unrecorded: false,
     });
+    let mut snapshots = opts.undo.then(|| Snapshots::new(&opts.workspace));
 
     if state.title.is_empty() {
         state.title = prompt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(72).collect();
@@ -1068,7 +1194,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
 
     for turn in 1..=opts.max_turns {
         if cancel.load(Ordering::Relaxed) {
-            return false;
+            return Outcome::Cancelled;
         }
         state.total_turns += 1;
         let req_path = "/api/v1/agent/step";
@@ -1128,7 +1254,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 }
             };
             spin.stop(None);
-            let Some(res) = res else { return false };
+            let Some(res) = res else { return Outcome::Cancelled };
 
             match res {
                 Ok(r) if r.status().as_u16() == 429 && !opts.json_mode => {
@@ -1138,8 +1264,8 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                         .and_then(|v| v.to_str().ok())
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(15);
-                    if !wait_rate_limit_countdown(retry_s, theme) {
-                        return false;
+                    if !wait_rate_limit_countdown(retry_s, theme, &cancel) {
+                        return Outcome::Cancelled;
                     }
                     continue;
                 }
@@ -1150,7 +1276,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                     } else {
                         eprintln!("{} Request failed ({base}{req_path}): {err}", red("✗", ec));
                     }
-                    return false;
+                    return Outcome::Failed;
                 }
             }
         };
@@ -1169,14 +1295,14 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                     eprintln!("  {} Run {} (or {}) to add a local key / GCP project, or manage Org Vault at {}", dim("Tip:", ec), bold("/keys", ec), bold("ofch keys", ec), hyperlink(&admin, &admin, theme, ec));
                 }
             }
-            return false;
+            return Outcome::Failed;
         }
 
         let step: Value = match resp.json() {
             Ok(v) => v,
             Err(err) => {
                 eprintln!("{} Invalid JSON from server: {err}", red("✗", ec));
-                return false;
+                return Outcome::Failed;
             }
         };
         if step["turn_state"].is_object() {
@@ -1250,57 +1376,78 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         } else {
             json!({ "role": "model", "parts": [{ "text": step["text"].as_str().unwrap_or("") }] })
         };
-        state.contents.push(model_content);
+        // Set when the model could not finish its answer. The text says why.
+        let stop_reason = step["stop_reason"].as_str().filter(|r| !r.is_empty());
+        let calls = match stop_reason {
+            Some(_) => Vec::new(),
+            None => calls_to_answer(&model_content, step["tool_calls"].as_array().map_or(&[], Vec::as_slice)),
+        };
+        let txt = step["text"].as_str().unwrap_or("");
+        let empty = calls.is_empty() && txt.trim().is_empty();
+        if !empty {
+            state.contents.push(model_content);
+        }
+        if stop_reason.is_some() {
+            add_missing_answers(&mut state.contents);
+        }
 
-        let tool_calls = step["tool_calls"].as_array().cloned().unwrap_or_default();
-        if tool_calls.is_empty() {
-            persist_cli_session(&state.id, &state.title, &opts.workspace, &opts.model, &opts.effort, state.spent_usd, state.total_turns, &state.base_thinking, &state.turn_state, &state.contents);
+        if calls.is_empty() {
+            save_state(state, opts);
             if opts.json_mode {
-                if let Some(txt) = step["text"].as_str() {
-                    if !txt.is_empty() {
-                        emit_json(json!({ "type": "message", "text": txt }));
-                    }
-                }
-                emit_json(json!({ "type": "done", "session_id": state.id, "spent_usd": state.spent_usd, "turns": turn }));
+                emit_json(if empty { json!({ "type": "error", "message": EMPTY_ANSWER }) } else { json!({ "type": "message", "text": txt }) });
+                emit_json(done_event(stop_reason.unwrap_or(if empty { "empty_answer" } else { "finished" }), state, turn));
             } else {
-                if let Some(txt) = step["text"].as_str() {
-                    if !txt.trim().is_empty() {
-                        println!("\n{}\n", render_markdown(txt, theme, sc));
-                    }
+                if empty {
+                    eprintln!("{} {EMPTY_ANSWER}", red("✗", ec));
+                } else {
+                    println!("\n{}\n", render_markdown(txt, theme, sc));
                 }
                 eprintln!("{pretty_hud}");
             }
             if opts.notify && elapsed >= 15 && !opts.json_mode {
                 notify_completion();
             }
-            return true;
+            return match stop_reason {
+                _ if empty => Outcome::Failed,
+                Some(_) => Outcome::Incomplete,
+                None => Outcome::Finished,
+            };
         }
 
         let mut fn_responses = Vec::new();
-        for tc in &tool_calls {
-            let name = tc["name"].as_str().unwrap_or("tool");
-            if name == "bash" {
-                let cmd = tc.pointer("/args/command").and_then(|v| v.as_str()).unwrap_or("");
-                let summary = tc.pointer("/args/summary").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let meaningful = extract_meaningful_commands(cmd);
-                let label = if !summary.is_empty() {
-                    summary.to_string()
+        for (tc, allowed) in &calls {
+            let name = call_name(tc);
+            let cmd = tc.pointer("/args/command").and_then(|v| v.as_str()).unwrap_or("");
+            let summary = tc.pointer("/args/summary").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let label = if !summary.is_empty() {
+                summary.to_string()
+            } else {
+                extract_meaningful_commands(cmd).first().cloned().unwrap_or_else(|| cmd.lines().next().unwrap_or("").to_string())
+            };
+            if !allowed {
+                let output = blocked_output(step["safety_notice"].as_str().unwrap_or(""));
+                if opts.json_mode {
+                    emit_json(json!({ "type": "tool_start", "tool": name, "command": cmd, "summary": summary }));
+                    emit_json(json!({ "type": "tool_end", "tool": name, "exit_code": 126, "output": output }));
                 } else {
-                    meaningful.first().cloned().unwrap_or_else(|| cmd.lines().next().unwrap_or("").to_string())
-                };
+                    eprintln!("  {} {} {}\n    {} {}", red("✗ (126)", ec), bold(name, ec), dim(&label, ec), dim("│", ec), red(&output, ec));
+                }
+                fn_responses.push(answer(name, 126, &output));
+            } else if cancel.load(Ordering::Relaxed) {
+                fn_responses.push(answer(name, 130, "[cancelled]"));
+            } else if name == "bash" {
                 // The user read this whole command and said yes, so it does not need a second question
                 let mut seen = "";
                 if opts.confirm_bash {
-                    match confirm_bash_command(&label, cmd, theme) {
+                    match confirm_bash_command(&label, cmd, theme, &cancel) {
                         ConfirmChoice::Run => { seen = cmd; }
                         ConfirmChoice::ApproveAll => { opts.confirm_bash = false; seen = cmd; }
+                        ConfirmChoice::Skip if cancel.load(Ordering::Relaxed) => {
+                            fn_responses.push(answer(name, 130, "[cancelled]"));
+                            continue;
+                        }
                         ConfirmChoice::Skip => {
-                            fn_responses.push(json!({
-                                "functionResponse": {
-                                    "name": "bash",
-                                    "response": { "exit_code": 1, "output": "Command skipped by user confirmation." }
-                                }
-                            }));
+                            fn_responses.push(answer(name, 1, "Command skipped by user confirmation."));
                             continue;
                         }
                     }
@@ -1311,7 +1458,10 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 }
                 let spin_text = truncate_visible(&format!("{} {}", bold("bash", ec), dim(&label, ec)), max_cols.saturating_sub(14), ec);
                 let run_spin = RefCell::new(Some(Spinner::start(spin_text.clone(), theme, opts.json_mode)));
-                let dirty_before = if opts.auto_check { Some(tier3::snapshot_dirty_files(&opts.workspace)) } else { None };
+                let own_wrap: &[String] = if opts.trust { &[] } else { &sandbox_wrap };
+                let mut files_before = snapshots.as_mut().and_then(|s| s.take(own_wrap));
+                // The snapshots for `/undo` also show what a command changed. Without them, git status does.
+                let dirty_before = (opts.auto_check && files_before.is_none()).then(|| tier3::snapshot_dirty_files(&opts.workspace, own_wrap));
                 let timeout = tc.pointer("/args/timeout_seconds").and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
                 let wrap: &[String] = if opts.trust { &[] } else { &sandbox_wrap };
                 trusted.store(opts.trust, Ordering::Relaxed);
@@ -1322,7 +1472,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                         return true;
                     }
                     stop_spinner(&run_spin, None);
-                    let choice = confirm_mcp_change(&change.server, &change.tool, &change.args, theme);
+                    let choice = confirm_mcp_change(&change.server, &change.tool, &change.args, theme, &cancel);
                     *run_spin.borrow_mut() = Some(Spinner::start(spin_text.clone(), theme, opts.json_mode));
                     if matches!(choice, ConfirmChoice::ApproveAll) {
                         allowed.insert(key);
@@ -1332,13 +1482,18 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 let door = || mcp_host.as_ref().map(|host| (host, &questions));
                 let (mut code, mut output, mut log_path) =
                     run_bash(cmd, &opts.workspace, timeout, &cancel, wrap, door().map(|(host, questions)| McpDoor { host, questions, ask: &mut ask }));
-                let blocked = if code != 0 && !wrap.is_empty() { detect_sandbox_credential_denial(cmd, code, &output) } else { None };
+                let failed = code != 0 && !cancel.load(Ordering::Relaxed);
+                let blocked = if failed && !wrap.is_empty() { detect_sandbox_credential_denial(cmd, code, &output) } else { None };
                 if let Some((path, reason)) = blocked {
                     let choice = if can_ask {
+                        if opts.undo {
+                            state.record_command(files_before, snapshots.as_mut().and_then(|s| s.take(own_wrap)));
+                        }
                         stop_spinner(&run_spin, None);
                         let question = format!("The sandbox blocked this ({reason}). Run it without the sandbox?");
-                        let choice = confirm_bash_command(&question, cmd, theme);
+                        let choice = confirm_bash_command(&question, cmd, theme, &cancel);
                         *run_spin.borrow_mut() = Some(Spinner::start(spin_text.clone(), theme, opts.json_mode));
+                        files_before = snapshots.as_mut().and_then(|s| s.take(own_wrap));
                         choice
                     } else {
                         ConfirmChoice::Skip
@@ -1354,13 +1509,23 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                     }
                 }
                 // Smart post-edit diagnostics (0ms on read turns, 0 tokens when clean)
-                if let Some(ref before) = dirty_before {
-                    if code == 0 {
-                        let after = tier3::snapshot_dirty_files(&opts.workspace);
-                        if let Some(errs) = tier3::maybe_run_post_edit_diagnostics(&opts.workspace, before, &after, if opts.trust { &[] } else { &sandbox_wrap }) {
+                let own_wrap: &[String] = if opts.trust { &[] } else { &sandbox_wrap };
+                let mut files_after = snapshots.as_mut().and_then(|s| s.take(own_wrap));
+                if opts.auto_check && code == 0 && !cancel.load(Ordering::Relaxed) {
+                    let (before, after) = match dirty_before {
+                        Some(before) => (before, tier3::snapshot_dirty_files(&opts.workspace, own_wrap)),
+                        None => (BTreeSet::new(), changed_names(&opts.workspace, own_wrap, &files_before, &files_after)),
+                    };
+                    if before != after {
+                        if let Some(errs) = tier3::maybe_run_post_edit_diagnostics(&opts.workspace, &before, &after, own_wrap) {
                             output = format!("{output}\n\n{errs}");
                         }
+                        // A check can write files too, for example a lock file
+                        files_after = snapshots.as_mut().and_then(|s| s.take(own_wrap));
                     }
+                }
+                if opts.undo {
+                    state.record_command(files_before, files_after);
                 }
                 let mark = if code == 0 { accent("✓", theme, ec) } else { red(&format!("✗ ({code})"), ec) };
                 let lc = if output == "(no output)" { 0 } else { output.lines().count() };
@@ -1417,26 +1582,29 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
             eprintln!("{pretty_hud}");
         }
         state.contents.push(json!({ "role": "user", "parts": fn_responses }));
-        persist_cli_session(&state.id, &state.title, &opts.workspace, &opts.model, &opts.effort, state.spent_usd, state.total_turns, &state.base_thinking, &state.turn_state, &state.contents);
+        if cancel.load(Ordering::Relaxed) {
+            return Outcome::Cancelled;
+        }
+        save_state(state, opts);
 
         if let Some(cap) = opts.max_cost {
             if state.spent_usd >= cap {
                 if opts.json_mode {
-                    emit_json(json!({ "type": "done", "reason": "cost_cap", "spent_usd": state.spent_usd, "turns": turn }));
+                    emit_json(done_event("cost_cap", state, turn));
                 } else {
                     eprintln!("  {} Stopped at cost cap (${:.4} >= ${:.2})", amber("!", ec), state.spent_usd, cap);
                 }
-                return true;
+                return Outcome::Limit;
             }
         }
     }
-    persist_cli_session(&state.id, &state.title, &opts.workspace, &opts.model, &opts.effort, state.spent_usd, state.total_turns, &state.base_thinking, &state.turn_state, &state.contents);
+    save_state(state, opts);
     if opts.json_mode {
-        emit_json(json!({ "type": "done", "reason": "max_turns", "spent_usd": state.spent_usd, "turns": opts.max_turns }));
+        emit_json(done_event("max_turns", state, opts.max_turns));
     } else {
         eprintln!("  {} Reached max turns ({})", amber("!", ec), opts.max_turns);
     }
-    true
+    Outcome::Limit
 }
 
 fn sandbox_note(opts: &RunOpts) -> String {
@@ -1488,6 +1656,7 @@ fn print_welcome_banner(sess: Option<&Value>, opts: &RunOpts, theme: &Theme, res
 
 fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) {
     let c = stdout_color();
+    opts.undo = true;
     let mut sess = load_session();
     let mut allowed_models = fetch_allowed_models(sess.as_ref(), false).unwrap_or_else(fallback_models);
     if let Some(ref rec) = resumed {
@@ -1507,7 +1676,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
     let workspace_files = index_workspace_files(&opts.workspace, 600);
 
     loop {
-        let git_part = match get_git_info(&opts.workspace) {
+        let git_part = match get_git_info(&opts.workspace, &sandbox::own_wrap(opts.trust)) {
             Some((br, dirty)) => format!("{br}{}", if dirty { "*" } else { "" }),
             None => opts.workspace.file_name().and_then(|n| n.to_str()).unwrap_or(".").to_string(),
         };
@@ -1618,11 +1787,9 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
             "/account" => { print_account(&theme); continue; }
             "/savings" => { print_savings(state.spent_usd, sess.as_ref().and_then(|s| s.get("org")), &theme); continue; }
             "/undo" => {
-                if let Some(label) = state.checkpoints.last().map(|cp| cp.label.clone()) {
-                    let git_note = state.rewind_to(state.checkpoints.len() - 1, &opts.workspace);
-                    println!("{} Rewound context before \"{label}\"{git_note}.\n", accent("✓", &theme, c));
-                } else {
-                    println!("{}", dim("  Nothing to undo in this session yet.\n", c));
+                match state.checkpoints.len().checked_sub(1) {
+                    Some(last) => rewind(&mut state, last, &opts, &theme),
+                    None => println!("{}", dim("  Nothing to undo in this session yet.\n", c)),
                 }
                 continue;
             }
@@ -1639,15 +1806,13 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
                     .map(|(idx, cp)| MenuItem {
                         value: idx.to_string(),
                         label: format!("#{} {}", idx + 1, cp.label),
-                        meta: if cp.git_after.is_some() { "chat + git files".into() } else { "chat only".into() },
+                        meta: if cp.commands.is_empty() { "chat only".into() } else { "chat + git files".into() },
                     })
                     .collect();
                 if let Some(pick) = select_menu("Rewind to checkpoint", &items, None, &theme) {
                     if let Ok(idx) = pick.parse::<usize>() {
                         if idx < state.checkpoints.len() {
-                            let label = state.checkpoints[idx].label.clone();
-                            let git_note = state.rewind_to(idx, &opts.workspace);
-                            println!("{} Rewound to checkpoint #{} (\"{label}\"){git_note}.\n", accent("✓", &theme, c), idx + 1);
+                            rewind(&mut state, idx, &opts, &theme);
                         }
                     }
                 }
@@ -1677,7 +1842,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
                 println!("{} Turn timestamps {}.\n", accent("✓", &theme, c), if opts.show_timestamps { bold("enabled", c) } else { dim("disabled", c) });
                 continue;
             }
-            "/diff" => { print_git_diff(&opts.workspace, c); continue; }
+            "/diff" => { print_git_diff(&opts.workspace, &sandbox::own_wrap(opts.trust), c); continue; }
             "/check" => { tier3::print_diagnostics(&opts.workspace, &theme); continue; }
             "/autocheck" => {
                 opts.auto_check = !opts.auto_check;
@@ -1835,7 +2000,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
             continue;
         }
 
-        run_turn_loop(&line, &mut opts, &mut state, &theme);
+        run_turn(&line, &mut opts, &mut state, &theme);
         println!();
     }
 }
@@ -1846,7 +2011,7 @@ fn print_help(theme: &Theme) {
         "\n{}  {} {}  {}\n\n\
 {}\n\
   {}                               Start interactive session\n\
-  {}               Resume most recent session\n\
+  {}               Continue the last session in this folder\n\
   {}                      Pick a previous session to resume\n\
   {}                         Sign in to One AI Cloud (opens browser)\n\
   {}                        Clear local session credentials\n\
@@ -1861,7 +2026,7 @@ fn print_help(theme: &Theme) {
   {}                   Model ID {}\n\
   {}               auto | low | medium | high | xhigh {}\n\
   {}              Workspace directory {}\n\
-  {}                     Continue most recent saved session\n\
+  {}                     Continue the last session in this folder\n\
   {}                           Choose a saved session interactively\n\
   {}                             Emit newline-delimited JSON events\n\
   {}                     Theme ID (synced with Desktop: light, dark, dracula, catppuccin-mocha, one-dark-pro, tokyo-night, gruvbox-dark, or custom)\n\
@@ -1923,6 +2088,59 @@ fn print_help(theme: &Theme) {
     );
 }
 
+/// Reads the flags into `opts` and returns the prompt. Everything after `--` belongs to the prompt.
+fn read_flags(args: &[String], opts: &mut RunOpts, theme: &mut Theme) -> Result<String, String> {
+    let mut prompt: Vec<&str> = Vec::new();
+    let mut rest = args.iter().map(String::as_str).peekable();
+    while let Some(arg) = rest.next() {
+        if arg == "--" {
+            prompt.extend(rest);
+            break;
+        }
+        let (name, attached) = match arg.split_once('=') {
+            Some((name, value)) if arg.starts_with('-') => (name, Some(value)),
+            _ => (arg, None),
+        };
+        // A prompt can start with a dash too, for example a list. A flag has no spaces in its name.
+        if name == "-" || !name.starts_with('-') || name.contains(char::is_whitespace) {
+            prompt.push(arg);
+            continue;
+        }
+        let mut value = || {
+            let value = attached.or_else(|| rest.next_if(|next| !next.starts_with("--")));
+            value.filter(|v| !v.is_empty()).ok_or(format!("{name} needs a value."))
+        };
+        match (name, attached) {
+            ("-m" | "--model", _) => opts.model = value()?.to_string(),
+            ("-e" | "--effort", _) => opts.effort = value()?.to_string(),
+            ("-w" | "--workspace", _) => opts.workspace = PathBuf::from(value()?),
+            ("-f" | "--file", _) => opts.files.push(PathBuf::from(value()?)),
+            ("--theme", _) => *theme = find_theme(value()?),
+            ("--max-turns", _) => {
+                let v = value()?;
+                let turns = v.parse().ok().filter(|n| *n > 0);
+                opts.max_turns = turns.ok_or(format!("--max-turns needs a whole number like 20, not \"{v}\"."))?;
+            }
+            ("--max-cost", _) => {
+                let v = value()?;
+                let usd = v.parse().ok().filter(|n: &f64| n.is_finite() && *n >= 0.0);
+                opts.max_cost = Some(usd.ok_or(format!("--max-cost needs a number like 0.50, not \"{v}\"."))?);
+            }
+            ("-c" | "--continue", None) => opts.continue_session = true,
+            ("--resume", None) => opts.resume_session = true,
+            ("--json", None) => opts.json_mode = true,
+            ("--notify", None) => opts.notify = true,
+            ("--confirm", None) => opts.confirm_bash = true,
+            ("--trust" | "--sandbox", None) => {} // see `trust_setting`
+            ("--timestamps", None) => opts.show_timestamps = true,
+            ("--auto-check", None) => opts.auto_check = true,
+            ("--no-browser", None) => opts.no_browser = true,
+            _ => return Err(format!("Unknown option {arg}. If it belongs to the prompt, put -- in front of the prompt.")),
+        }
+    }
+    Ok(prompt.join(" ").trim().to_string())
+}
+
 fn trust_setting(args: &[String], saved: &serde_json::Map<String, Value>) -> bool {
     match args.iter().rev().find(|a| *a == "--trust" || *a == "--sandbox") {
         Some(flag) => flag == "--trust",
@@ -1940,52 +2158,54 @@ fn saved_theme() -> Theme {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     update::start(&args);
-    let ok = run_cli(args);
+    let code = run_cli(args);
     sandbox::clean_up();
     update::show(&saved_theme(), false);
-    if !ok {
-        process::exit(1);
+    if code != 0 {
+        process::exit(code);
     }
 }
 
-/// Returns false when the task failed.
-fn run_cli(args: Vec<String>) -> bool {
+/// Returns the exit code.
+fn run_cli(args: Vec<String>) -> i32 {
     let saved_cfg = load_config();
     let mut theme = saved_theme();
+    // What follows `--` is the prompt
+    let flags = args.split(|a| a == "--").next().unwrap_or_default();
 
-    if args.iter().any(|a| a == "-h" || a == "--help") {
+    if flags.iter().any(|a| a == "-h" || a == "--help") {
         print_help(&theme);
-        return true;
+        return 0;
     }
-    if args.iter().any(|a| a == "-v" || a == "--version") {
+    if flags.iter().any(|a| a == "-v" || a == "--version") {
         println!("ofch {VERSION}");
-        return true;
+        return 0;
     }
     if let Some(first) = args.first().map(|s| s.as_str()) {
         match first {
             "login" => {
                 cmd_login(args.iter().any(|a| a == "--no-browser"), &theme);
-                return true;
+                return 0;
             }
             "logout" => {
                 let c = stdout_color();
                 if clear_session() { println!("{} Logged out.", accent("✓", &theme, c)); }
                 else { println!("{}", dim("No active session.", c)); }
-                return true;
+                return 0;
             }
-            "status" => { print_status(&theme); return true; }
-            "doctor" => { cmd_doctor(&theme); return true; }
-            "update" => return update::run_update_command(&theme, false),
-            "keys" => { cmd_keys(&theme); return true; }
-            "account" => { print_account(&theme); return true; }
+            "status" => { print_status(&theme); return 0; }
+            "doctor" => { cmd_doctor(&theme); return 0; }
+            "update" => return if update::run_update_command(&theme, false) { 0 } else { 1 },
+            "keys" => { cmd_keys(&theme); return 0; }
+            "account" => { print_account(&theme); return 0; }
             "check" => {
                 let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 tier3::print_diagnostics(&cwd, &theme);
-                return true;
+                return 0;
             }
             "mcp" => {
                 tier3::cmd_mcp(&args[1..], &theme);
-                return true;
+                return 0;
             }
             "acp" => {
                 let mut acp_opts = RunOpts {
@@ -2005,6 +2225,7 @@ fn run_cli(args: Vec<String>) -> bool {
         mcp_allowed: HashSet::new(),
                     show_timestamps: false,
                     auto_check: false,
+                    undo: false,
                     files: Vec::new(),
                     events_to_stderr: true,
                     cancel: Arc::new(AtomicBool::new(false)),
@@ -2015,7 +2236,7 @@ fn run_cli(args: Vec<String>) -> bool {
                     acp_opts.workspace = cwd.to_path_buf();
                     acp_opts.cancel = cancel;
                     let before = state.spent_usd;
-                    if run_turn_loop(prompt, &mut acp_opts, state, &theme) {
+                    if matches!(run_turn_loop(prompt, &mut acp_opts, state, &theme), Outcome::Finished | Outcome::Incomplete | Outcome::Limit) {
                         let reply = state
                             .contents
                             .iter()
@@ -2030,7 +2251,7 @@ fn run_cli(args: Vec<String>) -> bool {
                         Err("OFCH step failed (details on stderr)".to_string())
                     }
                 });
-                return true;
+                return 0;
             }
             _ => {}
         }
@@ -2049,43 +2270,27 @@ fn run_cli(args: Vec<String>) -> bool {
         no_browser: false,
         notify: saved_cfg.get("notify").and_then(|v| v.as_bool()).unwrap_or(false),
         confirm_bash: false,
-        trust: trust_setting(&args, &saved_cfg),
+        trust: trust_setting(flags, &saved_cfg),
         mcp_allowed: HashSet::new(),
         show_timestamps: saved_cfg.get("timestamps").and_then(|v| v.as_bool()).unwrap_or(false),
         auto_check: saved_cfg.get("auto_check").and_then(|v| v.as_bool()).unwrap_or(true),
+        undo: false,
         files: Vec::new(),
         events_to_stderr: false,
-        cancel: Arc::new(AtomicBool::new(false)),
+        cancel: ctrl_c_flag(),
     };
 
-    let mut prompt_parts = Vec::new();
-    let mut i = 0;
-    if args.first().map(|s| s.as_str()) == Some("exec") {
-        opts.exec_mode = true;
-        i = 1;
-    }
-    while i < args.len() {
-        match args[i].as_str() {
-            "-m" | "--model" if i + 1 < args.len() => { opts.model = args[i + 1].clone(); i += 2; }
-            "-e" | "--effort" if i + 1 < args.len() => { opts.effort = args[i + 1].clone(); i += 2; }
-            "-w" | "--workspace" if i + 1 < args.len() => { opts.workspace = PathBuf::from(&args[i + 1]); i += 2; }
-            "-f" | "--file" if i + 1 < args.len() => { opts.files.push(PathBuf::from(&args[i + 1])); i += 2; }
-            "--theme" if i + 1 < args.len() => { theme = find_theme(&args[i + 1]); i += 2; }
-            "--max-turns" if i + 1 < args.len() => { opts.max_turns = args[i + 1].parse().unwrap_or(DEFAULT_MAX_TURNS); i += 2; }
-            "--max-cost" if i + 1 < args.len() => { opts.max_cost = args[i + 1].parse().ok(); i += 2; }
-            "-c" | "--continue" => { opts.continue_session = true; i += 1; }
-            "--resume" => { opts.resume_session = true; i += 1; }
-            "--json" => { opts.json_mode = true; i += 1; }
-            "--notify" => { opts.notify = true; i += 1; }
-            "--confirm" => { opts.confirm_bash = true; i += 1; }
-            "--trust" | "--sandbox" => { i += 1; }
-            "--timestamps" => { opts.show_timestamps = true; i += 1; }
-            "--auto-check" => { opts.auto_check = true; i += 1; }
-            "--no-browser" => { opts.no_browser = true; i += 1; }
-            other => { prompt_parts.push(other.to_string()); i += 1; }
+    opts.exec_mode = args.first().is_some_and(|a| a == "exec");
+    let mut prompt = match read_flags(&args[opts.exec_mode as usize..], &mut opts, &mut theme) {
+        Ok(prompt) => prompt,
+        Err(e) => {
+            eprintln!("{e} Nothing was run.");
+            return 2;
         }
-    }
+    };
 
+    // A saved session needs the full path, or `-c` cannot find it later
+    opts.workspace = std::path::absolute(&opts.workspace).unwrap_or(opts.workspace);
     if opts.confirm_bash && (opts.json_mode || !io::stdin().is_terminal()) {
         eprintln!("--confirm needs a terminal to ask in, so it can't be used with --json or piped input. Nothing was run.");
         process::exit(2);
@@ -2096,17 +2301,20 @@ fn run_cli(args: Vec<String>) -> bool {
         opts.confirm_bash |= saved_cfg.get("confirm").and_then(|v| v.as_bool()).unwrap_or(default);
     }
     let piped = read_piped_stdin();
-    let mut prompt = prompt_parts.join(" ").trim().to_string();
     if !piped.is_empty() {
-        let trimmed = truncate_middle(&piped, MAX_OUTPUT_CHARS);
-        prompt = if prompt.is_empty() { trimmed } else { format!("{prompt}\n\n<stdin>\n{trimmed}\n</stdin>") };
+        prompt = add_piped(&prompt, &piped);
     }
 
     let mut resumed: Option<Value> = None;
     if opts.continue_session {
-        let all = list_cli_sessions(20);
-        let cwd_s = opts.workspace.display().to_string();
-        resumed = all.iter().find(|r| r["cwd"].as_str() == Some(cwd_s.as_str())).or_else(|| all.first()).cloned();
+        resumed = last_session_in(&opts.workspace);
+        if resumed.is_none() && !prompt.is_empty() {
+            eprintln!("No saved session in this folder, so there is nothing to continue. Nothing was run.");
+            return 2;
+        }
+        if resumed.is_none() {
+            eprintln!("No saved session in this folder yet. This is a new one.");
+        }
     } else if opts.resume_session && io::stdin().is_terminal() {
         let saved = list_cli_sessions(9);
         if !saved.is_empty() {
@@ -2130,11 +2338,11 @@ fn run_cli(args: Vec<String>) -> bool {
         } else {
             print_help(&theme);
         }
-        return true;
+        return 0;
     }
 
     let mut state = resumed.as_ref().map(SessionState::from_record).unwrap_or_else(SessionState::fresh);
-    run_turn_loop(&prompt, &mut opts, &mut state, &theme)
+    run_turn(&prompt, &mut opts, &mut state, &theme).exit_code()
 }
 
 #[cfg(test)]
@@ -2204,6 +2412,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn ctrl_c_counts_even_if_the_command_is_gone_first() {
+        use std::os::unix::process::ExitStatusExt;
+        let flag = Arc::new(AtomicBool::new(false));
+        let handler = flag.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            handler.store(true, Ordering::Relaxed);
+        });
+        wait_for_ctrl_c(&process::ExitStatus::from_raw(signal_hook::consts::SIGINT), &flag);
+        assert!(flag.swap(false, Ordering::Relaxed));
+        let begun = Instant::now();
+        wait_for_ctrl_c(&process::ExitStatus::from_raw(1 << 8), &flag);
+        assert!(begun.elapsed() < Duration::from_millis(300), "a command that just failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn run_bash_does_not_wait_for_background_children_and_can_be_cancelled() {
         let flag = Arc::new(AtomicBool::new(false));
         let t = Instant::now();
@@ -2254,8 +2479,8 @@ mod tests {
             pre_compaction: None,
             turn_state: json!({}),
             base_thinking: String::new(),
-            git_before: None,
-            git_after: None,
+            commands: Vec::new(),
+            unrecorded: false,
         };
         let mut st = SessionState::fresh();
         st.contents = vec![json!("a"), json!("b"), json!("c")];
@@ -2263,9 +2488,9 @@ mod tests {
         st.apply_compaction(vec![json!("summary")]);
         st.checkpoints.push(cp(1));
         st.contents.push(json!("d"));
-        st.rewind_to(2, Path::new("."));
+        st.rewind_to(2);
         assert_eq!(st.contents, vec![json!("summary")]);
-        st.rewind_to(1, Path::new("."));
+        st.rewind_to(1);
         assert_eq!(st.contents, vec![json!("a"), json!("b")]);
         assert_eq!(st.checkpoints.len(), 1);
     }

@@ -166,14 +166,17 @@ export const api = {
     }),
   deleteQueuedMessage: (id: string, idx: number) =>
     req<{ ok: boolean; removed: boolean }>(`/api/threads/${id}/queued/${idx}`, { method: "DELETE" }),
+  sendQueuedMessage: (id: string, idx: number) =>
+    req<{ started: boolean }>(`/api/threads/${id}/queued/${idx}`, { method: "POST" }),
   listTimers: (id: string) => req<{ timers: ThreadTimer[] }>(`/api/threads/${id}/timers`),
   cancelTimer: (id: string, timerId: string) =>
     req<{ ok: boolean; cancelled: number }>(`/api/threads/${id}/timers/${encodeURIComponent(timerId)}`, { method: "DELETE" }),
   wakeTimer: (id: string, timerId: string) =>
     req<{ ok: boolean; woken: boolean }>(`/api/threads/${id}/timers/${encodeURIComponent(timerId)}/wake`, { method: "POST" }),
   clearSteps: (id: string) => req<{ ok: boolean }>(`/api/threads/${id}/steps`, { method: "DELETE" }),
+  /** `running` means that the command takes longer. The agent gets its result later */
   approveHostCommand: (id: string, approvalId: string, always = false) =>
-    req<{ ok: boolean; exit_code: number; output: string; command: string; resumed: boolean }>(
+    req<{ ok: boolean; running?: boolean; exit_code?: number; output?: string; command: string; resumed?: boolean }>(
       `/api/threads/${id}/approvals/${encodeURIComponent(approvalId)}/approve${always ? "?always=true" : ""}`,
       { method: "POST" },
     ),
