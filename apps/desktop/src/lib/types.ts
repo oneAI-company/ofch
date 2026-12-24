@@ -52,6 +52,7 @@ export interface DeskSettings {
   bedrock_region?: string;
   default_model: string;
   default_effort: string;
+  cost_caps_enabled?: boolean;
   default_max_cost_usd: number;
   daily_cost_cap_usd: number;
   show_reasoning: boolean;
@@ -228,6 +229,13 @@ export interface CloudStatus {
       };
       allowed_models?: string[];
       voice_addon_enabled?: boolean;
+    };
+    billing?: {
+      tier?: string;
+      subscription_status?: string;
+      comped?: boolean;
+      seat_limit?: number;
+      current_period_end?: string;
     };
   } | null;
 }

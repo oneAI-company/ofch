@@ -268,6 +268,7 @@ pub fn default_settings() -> Map<String, Value> {
     );
     m.insert("default_model".into(), Value::String(DEFAULT_FALLBACK_MODEL.into()));
     m.insert("default_effort".into(), Value::String("auto".into()));
+    m.insert("cost_caps_enabled".into(), json!(false));
     m.insert("default_max_cost_usd".into(), json!(1.0));
     m.insert("daily_cost_cap_usd".into(), json!(15.0));
     m.insert("show_reasoning".into(), json!(false));
@@ -601,6 +602,18 @@ impl DeskStore {
                     _ => "default",
                 };
                 cur.insert(k.clone(), Value::String(valid.into()));
+                continue;
+            }
+            if k == "cost_caps_enabled" {
+                cur.insert(k.clone(), json!(v.as_bool().unwrap_or(false)));
+                continue;
+            }
+            if k == "default_max_cost_usd" || k == "daily_cost_cap_usd" {
+                let sanitized = v
+                    .as_f64()
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .unwrap_or(0.0);
+                cur.insert(k.clone(), json!(sanitized));
                 continue;
             }
             cur.insert(k.clone(), v.clone());

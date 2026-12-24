@@ -637,7 +637,9 @@ export function Sidebar({
             cloudStatus?.signed_in
               ? `${cloudStatus.org?.name || "One AI Cloud"} · ${cloudStatus.user?.email || ""}`
               : "Local · zero telemetry",
-            `Today: $${activeDailySpend.toFixed(2)} / $${activeDailyCap.toFixed(2)}`,
+            activeDailyCap > 0
+              ? `Today: $${activeDailySpend.toFixed(2)} / $${activeDailyCap.toFixed(2)}`
+              : `Today: $${activeDailySpend.toFixed(2)}`,
             savingsConfig.enabled && activeDailySpend > 0
               ? formatSavingsTooltip(activeDailySpend, savingsConfig)
               : "",
@@ -648,7 +650,8 @@ export function Sidebar({
       >
         <div className="foot-row">
           <span className="foot-spend">
-            ${activeDailySpend.toFixed(2)} / ${activeDailyCap.toFixed(0)}
+            ${activeDailySpend.toFixed(2)}
+            {activeDailyCap > 0 ? ` / $${activeDailyCap.toFixed(0)}` : " today"}
             {compactSaved && <span className="foot-saved"> · {compactSaved}</span>}
           </span>
           {cloudStatus?.signed_in ? (
@@ -667,9 +670,11 @@ export function Sidebar({
             </button>
           )}
         </div>
-        <div className="cap-track">
-          <div className="cap-fill" style={{ width: `${Math.max(spendPct, activeDailySpend > 0 ? 3 : 0)}%` }} />
-        </div>
+        {activeDailyCap > 0 && (
+          <div className="cap-track">
+            <div className="cap-fill" style={{ width: `${Math.max(spendPct, activeDailySpend > 0 ? 3 : 0)}%` }} />
+          </div>
+        )}
       </div>
 
       {menu && (

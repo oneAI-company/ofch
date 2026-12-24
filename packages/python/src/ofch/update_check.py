@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -46,12 +47,18 @@ def read_cache() -> dict[str, Any]:
         return {}
 
 
-def _write_cache(next_check_ms: int, latest: dict[str, str]) -> None:
+def _write_cache(next_check_ms: int, latest: dict[str, str], *, clear_snooze: bool = False) -> None:
     try:
+        data = read_cache()
+        data["next_check_ms"] = next_check_ms
+        data["latest"] = latest
+        if clear_snooze:
+            data.pop("snoozed_version", None)
+            data.pop("snoozed_until_ms", None)
         p = cache_path()
         p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps({"next_check_ms": next_check_ms, "latest": latest}) + "\n", encoding="utf-8")
+        tmp.write_text(json.dumps(data) + "\n", encoding="utf-8")
         os.chmod(tmp, 0o600)
         os.replace(tmp, p)
     except OSError:
@@ -89,15 +96,56 @@ def start() -> None:
     threading.Thread(target=_refresh, args=(cache, now_ms), daemon=True).start()
 
 
-def update_command(prefix: str | None = None) -> str:
+def update_argv(prefix: str | None = None) -> tuple[list[str], str, bool]:
     where = (prefix or sys.prefix).replace("\\", "/")
     if "/pipx/" in where:
-        return "pipx upgrade ofch"
+        return (["pipx", "upgrade", "ofch"], "pipx upgrade ofch", False)
     if "/uv/tools/" in where:
-        return "uv tool upgrade ofch"
+        return (["uv", "tool", "upgrade", "ofch"], "uv tool upgrade ofch", False)
     if "/uv/" in where:
-        return "uvx ofch@latest"
-    return "pip install -U ofch"
+        return (["uvx", "ofch@latest"], "uvx ofch@latest", True)
+    return ([sys.executable, "-m", "pip", "install", "-U", "ofch"], "pip install -U ofch", False)
+
+
+def update_command(prefix: str | None = None) -> str:
+    return update_argv(prefix)[1]
+
+
+def run_update() -> int:
+    """Check the feed now and upgrade via the detected Python installer."""
+    argv, display_cmd, ephemeral = update_argv()
+    try:
+        req = urllib.request.Request(
+            os.environ.get("OFCH_UPDATE_FEED_URL") or FEED_URL,
+            headers={"User-Agent": f"ofch-py/{__version__}"},
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            cli = json.loads(resp.read(65536))["cli"]
+        latest_map = {c: cli[c] for c in CHANNELS if parse_version(cli.get(c))}
+    except Exception:
+        print(f"Could not check for updates (network unreachable).\n  Manual update: {display_cmd}", file=sys.stderr)
+        return 1
+
+    now_ms = int(time.time() * 1000)
+    latest = latest_map.get("pypi")
+    if not is_newer(latest, __version__):
+        _write_cache(now_ms + INTERVAL_MS, latest_map, clear_snooze=True)
+        print(f"OFCH v{__version__} is already up to date.")
+        return 0
+
+    _write_cache(now_ms + INTERVAL_MS, latest_map)
+    print(f"Update available  {__version__} -> {latest}")
+    if ephemeral:
+        print(f"Running via uvx. Exit and run:\n  {display_cmd}")
+        return 0
+    print(f"Running: {display_cmd}")
+    rc = subprocess.call(argv)
+    if rc == 0:
+        _write_cache(now_ms + INTERVAL_MS, latest_map, clear_snooze=True)
+        print(f"Updated to {latest}.")
+        return 0
+    print(f"Update failed (exit {rc}). Run manually:\n  {display_cmd}", file=sys.stderr)
+    return 1
 
 
 def notice(current: str = __version__, color: bool = False) -> str:

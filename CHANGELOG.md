@@ -2,6 +2,41 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.8
+
+- CLI now asks to update now or later when a release is out
+- Run /update or ofch update anytime to upgrade in place
+
+## 0.6.7
+
+- Vertex AI works without gcloud via ADC or service account
+- Faster local GCP auth with a 40-minute token cache
+
+## 0.6.6
+
+- Spend caps are now optional and off by default
+- Long command output is saved to a file instead of cut off
+
+## 0.6.5
+
+- Local keys and Vertex ADC now fetch models live
+- New Gemini, Claude, OpenAI and Bedrock models appear live
+
+## 0.6.4
+
+- Smoothly animate the update banner wave in the Mac app
+
+## 0.6.3
+
+- Volume seat pricing in onboarding ($69.99 down to $49.99)
+- Clear tier breakdown for 1-4, 5-24, 25-99 and 100+ seats
+
+## 0.6.2
+
+- Model list now shows only models your keys can reach
+- Onboarding checks for an active plan before key setup
+- Model list refreshes right after saving a provider key
+
 ## 0.6.1
 
 - Linux on ARM has the full CLI, with sandbox, skills and MCP

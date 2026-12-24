@@ -536,6 +536,46 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 // ── Route Handlers ────────────────────────────────────────────────────────────
 
+fn cost_caps_enabled(settings: &Map<String, Value>) -> bool {
+    settings
+        .get("cost_caps_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+fn effective_daily_cap_usd(settings: &Map<String, Value>) -> f64 {
+    if !cost_caps_enabled(settings) {
+        return 0.0;
+    }
+    settings
+        .get("daily_cost_cap_usd")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
+}
+
+fn effective_default_run_cap_usd(settings: &Map<String, Value>) -> f64 {
+    if !cost_caps_enabled(settings) {
+        return 0.0;
+    }
+    settings
+        .get("default_max_cost_usd")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.0)
+}
+
+fn effective_thread_run_cap_usd(thread: &Value, settings: &Map<String, Value>) -> f64 {
+    if !cost_caps_enabled(settings) {
+        return 0.0;
+    }
+    thread
+        .get("max_cost_usd")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| effective_default_run_cap_usd(settings))
+}
+
 async fn h_health(State(state): State<Arc<AppState>>) -> Json<Value> {
     let settings = state.store.get_settings(true);
     Json(json!({
@@ -544,7 +584,8 @@ async fn h_health(State(state): State<Arc<AppState>>) -> Json<Value> {
         "runtime": "native-rust",
         "telemetry": false,
         "today_spend_usd": state.store.today_spend_usd(),
-        "daily_cost_cap_usd": settings.get("daily_cost_cap_usd").and_then(|v| v.as_f64()).unwrap_or(15.0),
+        "cost_caps_enabled": cost_caps_enabled(&settings),
+        "daily_cost_cap_usd": effective_daily_cap_usd(&settings),
     }))
 }
 
@@ -567,7 +608,18 @@ async fn h_patch_settings(State(state): State<Arc<AppState>>, Json(patch): Json<
     let touches_remote = patch.contains_key("remote_enabled")
         || patch.contains_key("remote_relay_url")
         || patch.contains_key("cloud_token");
-    if patch.contains_key("cloud_token") || patch.contains_key("cloud_url") || patch.contains_key("cloud_org_id") {
+    if patch.contains_key("cloud_token")
+        || patch.contains_key("cloud_url")
+        || patch.contains_key("cloud_org_id")
+        || patch.contains_key("cloud_use_managed_llm")
+        || patch.contains_key("anthropic_api_key")
+        || patch.contains_key("openai_api_key")
+        || patch.contains_key("gemini_api_key")
+        || patch.contains_key("vertex_project")
+        || patch.contains_key("vertex_location")
+        || patch.contains_key("bedrock_api_key")
+        || patch.contains_key("bedrock_region")
+    {
         state.invalidate_models_cache();
     }
     let updated = state.store.update_settings(&patch);
@@ -1049,7 +1101,8 @@ async fn h_create_thread(State(state): State<Arc<AppState>>, Json(req): Json<Thr
         .unwrap_or_else(|| "auto".into());
     let max_cost = req
         .max_cost_usd
-        .unwrap_or_else(|| settings.get("default_max_cost_usd").and_then(|v| v.as_f64()).unwrap_or(1.0));
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or_else(|| effective_default_run_cap_usd(&settings));
 
     state
         .store
@@ -1570,7 +1623,7 @@ fn spawn_claimed_run(state: Arc<AppState>, thread_id: String, initial_prompt: St
                 break;
             };
             let settings = state.store.get_settings(false);
-            let daily_cap = settings.get("daily_cost_cap_usd").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let daily_cap = effective_daily_cap_usd(&settings);
             // Over the daily cap the message is only saved, so that Continue can take it up later
             let over_cap = daily_cap > 0.0 && state.store.today_spend_usd() >= daily_cap;
 
@@ -1591,7 +1644,7 @@ fn spawn_claimed_run(state: Arc<AppState>, thread_id: String, initial_prompt: St
             let prev_thread_cost = t.get("cost_usd").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let ws_path = PathBuf::from(t.get("workspace_path").and_then(|v| v.as_str()).unwrap_or("."));
             let (readonly_folders, writable_folders) = state.store.resolve_thread_folders(&t);
-            let max_cost = t.get("max_cost_usd").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            let max_cost = effective_thread_run_cap_usd(&t, &settings);
             state.store.save_thread(t);
             state.broadcast(json!({ "type": "thread_updated", "thread_id": thread_id }));
 
@@ -3702,7 +3755,7 @@ mod tests {
     async fn test_daily_cap_keeps_the_message_for_later() {
         let (url, seen) = mock_cloud(|_, _| (0, 200, model_says("Done.", &[]))).await;
         let (state, tmp) = app_with_thread(&url);
-        let cap = |usd: f64| state.store.update_settings(json!({ "daily_cost_cap_usd": usd }).as_object().unwrap());
+        let cap = |usd: f64| state.store.update_settings(json!({ "cost_caps_enabled": true, "daily_cost_cap_usd": usd }).as_object().unwrap());
         cap(0.5);
         state.store.record_spend(0.5);
 
@@ -5340,6 +5393,46 @@ mod tests {
         }
         assert_eq!(fork["turns"], 1);
         assert_eq!(safe_read_json(&sess.join("transcript.json"), json!([])).as_array().unwrap().len(), 4);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_spend_caps_default_off_and_opt_in() {
+        let tmp = std::env::temp_dir().join(format!("oneai-caps-{}", random_hex(4)));
+        let state = AppState::new(Some(tmp.clone()), random_hex(32), "http://127.0.0.1:0".into());
+
+        // Fresh install defaults to spend caps off even though suggested values remain populated
+        let defaults = state.store.get_settings(false);
+        assert!(!cost_caps_enabled(&defaults));
+        assert_eq!(effective_daily_cap_usd(&defaults), 0.0);
+        assert_eq!(effective_default_run_cap_usd(&defaults), 0.0);
+
+        // Existing threads created with legacy max_cost_usd: 1.0 are uncapped while caps are off
+        let legacy_thread = json!({ "id": "thr-old", "max_cost_usd": 1.0 });
+        assert_eq!(effective_thread_run_cap_usd(&legacy_thread, &defaults), 0.0);
+
+        let Json(health_off) = h_health(State(state.clone())).await;
+        assert_eq!(health_off["cost_caps_enabled"], json!(false));
+        assert_eq!(health_off["daily_cost_cap_usd"], json!(0.0));
+
+        // Opting in enforces configured per-run and daily caps (and 0 disables an individual cap)
+        let mut patch = Map::new();
+        patch.insert("cost_caps_enabled".into(), json!(true));
+        patch.insert("default_max_cost_usd".into(), json!(2.5));
+        patch.insert("daily_cost_cap_usd".into(), json!(20.0));
+        let _ = h_patch_settings(State(state.clone()), Json(patch)).await;
+
+        let enabled = state.store.get_settings(false);
+        assert!(cost_caps_enabled(&enabled));
+        assert_eq!(effective_daily_cap_usd(&enabled), 20.0);
+        assert_eq!(effective_default_run_cap_usd(&enabled), 2.5);
+        assert_eq!(effective_thread_run_cap_usd(&json!({ "id": "thr-new", "max_cost_usd": 0.0 }), &enabled), 2.5);
+        assert_eq!(effective_thread_run_cap_usd(&legacy_thread, &enabled), 1.0);
+
+        let Json(health_on) = h_health(State(state.clone())).await;
+        assert_eq!(health_on["cost_caps_enabled"], json!(true));
+        assert_eq!(health_on["daily_cost_cap_usd"], json!(20.0));
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

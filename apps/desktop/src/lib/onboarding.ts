@@ -4,6 +4,7 @@ export const OFFICIAL_CLOUD_URL = "https://ofch.oneai.company";
 
 export interface OnboardingState {
   signedIn: boolean;
+  subscriptionActive: boolean;
   hasOrgVaultKey: boolean;
   orgProviderLabels: string[];
   orgProviderSummary: string;
@@ -13,7 +14,7 @@ export interface OnboardingState {
   localProviderSummary: string;
   usingOrgVault: boolean;
   needsOnboarding: boolean;
-  step: "signin" | "provider" | "ready";
+  step: "signin" | "billing" | "provider" | "ready";
 }
 
 export interface OnboardingOptions {
@@ -101,6 +102,11 @@ export function computeOnboardingState(
   options?: OnboardingOptions,
 ): OnboardingState {
   const signedIn = Boolean(cloudStatus?.signed_in);
+  const billing = cloudStatus?.org?.billing;
+  const subStatus = String(billing?.subscription_status || "").toLowerCase();
+  const subscriptionActive = !billing
+    ? true
+    : Boolean(billing.comped) || subStatus === "active" || subStatus === "trialing";
   const { labels: orgProviderLabels, hasKeyless: hasKeylessOrgProvider } =
     resolveOrgProviderSummary(cloudStatus);
   const hasOrgVaultKey = orgProviderLabels.length > 0;
@@ -123,6 +129,7 @@ export function computeOnboardingState(
   if (!signedIn) {
     return {
       signedIn,
+      subscriptionActive,
       hasOrgVaultKey,
       orgProviderLabels,
       orgProviderSummary,
@@ -136,12 +143,30 @@ export function computeOnboardingState(
     };
   }
 
+  if (!subscriptionActive) {
+    return {
+      signedIn,
+      subscriptionActive: false,
+      hasOrgVaultKey,
+      orgProviderLabels,
+      orgProviderSummary,
+      hasKeylessOrgProvider,
+      hasLocalKey,
+      localProviderLabels: localLabels,
+      localProviderSummary,
+      usingOrgVault,
+      needsOnboarding: true,
+      step: "billing",
+    };
+  }
+
   // Without an answer from the cloud nobody knows if the vault has a key, so do not ask for one
   const ready =
     !options?.requireProviderConfirmation &&
     (usingOrgVault ? hasOrgVaultKey || Boolean(cloudStatus?.org_lookup_failed) : hasLocalKey);
   return {
     signedIn,
+    subscriptionActive: true,
     hasOrgVaultKey,
     orgProviderLabels,
     orgProviderSummary,

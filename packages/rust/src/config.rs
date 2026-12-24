@@ -192,6 +192,68 @@ struct TokenCache {
     fetched_at: Option<Instant>,
 }
 
+fn exchange_gcp_adc_blocking() -> Option<String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(env_p) = env::var("GOOGLE_APPLICATION_CREDENTIALS") {
+        let t = env_p.trim();
+        if !t.is_empty() {
+            candidates.push(PathBuf::from(t));
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        candidates.push(PathBuf::from(home).join(".config/gcloud/application_default_credentials.json"));
+    }
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .ok()?;
+    for path in candidates {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if v.get("type").and_then(|x| x.as_str()) != Some("authorized_user") {
+            continue;
+        }
+        let cid = v.get("client_id").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let csec = v.get("client_secret").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let rtok = v.get("refresh_token").and_then(|x| x.as_str()).unwrap_or("").trim();
+        if cid.is_empty() || csec.is_empty() || rtok.is_empty() {
+            continue;
+        }
+        let uri = v
+            .get("token_uri")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("https://oauth2.googleapis.com/token");
+        let params = [
+            ("grant_type", "refresh_token"),
+            ("client_id", cid),
+            ("client_secret", csec),
+            ("refresh_token", rtok),
+        ];
+        if let Ok(resp) = client.post(uri).form(&params).send() {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.json::<Value>() {
+                    let tok = body
+                        .get("access_token")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if !tok.is_empty() && !tok.contains(' ') {
+                        return Some(tok);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn fetch_gcloud_access_token() -> String {
     static CACHE: OnceLock<Mutex<TokenCache>> = OnceLock::new();
     let lock = CACHE.get_or_init(|| Mutex::new(TokenCache { token: String::new(), fetched_at: None }));
@@ -203,6 +265,13 @@ pub fn fetch_gcloud_access_token() -> String {
                 }
             }
         }
+    }
+    if let Some(tok) = exchange_gcp_adc_blocking() {
+        if let Ok(mut g) = lock.lock() {
+            g.token = tok.clone();
+            g.fetched_at = Some(Instant::now());
+        }
+        return tok;
     }
     if let Ok(out) = Command::new("gcloud").args(["auth", "print-access-token"]).output() {
         if out.status.success() {

@@ -3,14 +3,14 @@
 # One Fucking Cheap Harness (`ofch`)
 
 **Cut your AI coding bill by 56% on Claude Opus 5.5 and 79% on Gemini 4.**<br/>
-Open-source MIT clients (macOS Desktop, 2.8 MB Rust CLI & Mobile) powered by One AI Company's hosted optimization engine (**$49/seat/mo · Pure BYOK · Zero Token Markup · Zero Prompt Retention**).
+Open-source MIT clients (macOS Desktop, 2.8 MB Rust CLI & Mobile) powered by One AI Company's hosted optimization engine (**from $49.99/seat/mo · Pure BYOK · Zero Token Markup · Zero Prompt Retention**).
 
 <p>
   <a href="https://github.com/oneAI-company/ofch/releases/latest">
     <img src="https://img.shields.io/github/v/release/oneAI-company/ofch?style=flat-square&color=154236&label=release" alt="Latest Release" />
   </a>
   <a href="https://oneai.company/harness.html#pricing">
-    <img src="https://img.shields.io/badge/Plan-%2449%2Fseat%2Fmo%20(Pure%20BYOK)-154236?style=flat-square" alt="Plan $49/seat/mo Pure BYOK" />
+    <img src="https://img.shields.io/badge/Plan-From%20%2449.99%2Fseat%2Fmo%20(Pure%20BYOK)-154236?style=flat-square" alt="Plan from $49.99/seat/mo Pure BYOK" />
   </a>
   <a href="https://oneai.company/benchmark.html">
     <img src="https://img.shields.io/badge/Terminal--Bench%202.1-%E2%88%9256%25%20Claude%20%7C%20%E2%88%9279%25%20Gemini-154236?style=flat-square" alt="Terminal-Bench 2.1" />
@@ -67,10 +67,17 @@ Measured on identical frontier models across all 89 official Terminal-Bench 2.1 
 
 ## Pricing & How It Works
 
-**Cut coding-agent token bills by 56–79% — the `$49/seat/mo` plan pays for itself on Day 1** (breaking even at just `$88/mo` of Claude spend or `$63/mo` of Gemini spend, with **zero token markup**).
+**Cut coding-agent token bills by 56–79% — volume seat pricing pays for itself on Day 1** (breaking even at `$89–$125/mo` of Claude spend or `$63–$89/mo` of Gemini spend per engineer, with **zero token markup**).
+
+| Seats | Price / seat / mo | Volume discount |
+| :--- | :--- | :--- |
+| **1–4** | **$69.99** | Base rate |
+| **5–24** | **$61.99** | 11% off |
+| **25–99** | **$56.99** | 19% off |
+| **100+** | **$49.99** | 29% off |
 
 - **Open-Source Clients (MIT):** Everything running on your machine — macOS Desktop, Native Rust CLI, Mobile companion, and 11-language local auto-checks — is open source in this repo.
-- **Hosted Optimization Engine (`$49/seat/mo`):** Automatic server-side cost optimization, the zero-secret BYOK vault, and the drop-in Gateway proxy run on [ofch.oneai.company](https://ofch.oneai.company) with **strict Zero Prompt Retention**.
+- **Hosted Optimization Engine (`$49.99–$69.99/seat/mo`):** Automatic server-side cost optimization, the zero-secret BYOK vault, and the drop-in Gateway proxy run on [ofch.oneai.company](https://ofch.oneai.company) with **strict Zero Prompt Retention**.
 - **Pure BYOK:** Connect your own Anthropic, OpenAI, Gemini, Vertex AI, or AWS Bedrock keys and pay providers directly. [Calculate your net savings →](https://oneai.company/harness.html#pricing)
 
 ---

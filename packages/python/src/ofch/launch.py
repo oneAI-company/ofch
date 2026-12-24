@@ -52,6 +52,7 @@ def main() -> int:
     native = native_binary()
     if native:
         os.environ["OFCH_INSTALLED_WITH"] = installed_with()
+        os.environ["OFCH_PYTHON"] = sys.executable
         os.execv(native, [str(native), *sys.argv[1:]])
     if sys.stderr.isatty():
         print("There is no native ofch for this computer yet. This simple version has no sandbox, skills, MCP or undo.", file=sys.stderr)

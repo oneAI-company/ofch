@@ -87,7 +87,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  health: () => req<{ ok: boolean; today_spend_usd: number; daily_cost_cap_usd: number }>("/api/health"),
+  health: () => req<{ ok: boolean; today_spend_usd: number; cost_caps_enabled?: boolean; daily_cost_cap_usd: number }>("/api/health"),
   models: () => req<ModelSpec[]>("/api/models"),
   getSettings: () => req<DeskSettings>("/api/settings"),
   patchSettings: (patch: Partial<DeskSettings>) =>

@@ -29,6 +29,7 @@ DEFAULT_API_URL = "https://ofch.oneai.company"
 DEFAULT_MODEL = "gemini-4-neon"
 DEFAULT_MAX_TURNS = 40
 MAX_OUTPUT_CHARS = 12_000
+MAX_BASH_OUTPUT_CHARS = 128_000
 
 
 def api_base_url() -> str:
@@ -125,7 +126,7 @@ def run_bash(command: str, cwd: Path, timeout_s: int = 60) -> tuple[int, str]:
     stdout = out.decode("utf-8", errors="replace")
     stderr = err.decode("utf-8", errors="replace")
     chunks = [stdout, f"[stderr]\n{stderr}" if stderr else "", note]
-    return rc, truncate_middle("\n".join(c for c in chunks if c).strip())
+    return rc, truncate_middle("\n".join(c for c in chunks if c).strip(), MAX_BASH_OUTPUT_CHARS)
 
 
 def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
@@ -387,7 +388,7 @@ def _cost(text: str) -> float:
 
 def main(argv: list[str] | None = None) -> int:
     args_in = list(sys.argv[1:] if argv is None else argv)
-    if any(a in ("-h", "--help", "-v", "--version") for a in args_in):
+    if any(a in ("-h", "--help", "-v", "--version") for a in args_in) or (args_in and args_in[0] == "update"):
         return _dispatch(args_in)
     update_check.start()
     try:
@@ -400,10 +401,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch(args_in: list[str]) -> int:
-    if args_in and args_in[0] in ("login", "logout", "status"):
+    if args_in and args_in[0] in ("login", "logout", "status", "update"):
         cmd = args_in[0]
         if cmd == "login":
             return cmd_login()
+        if cmd == "update":
+            return update_check.run_update()
         if cmd == "logout":
             p = session_path()
             if p.exists():
@@ -431,7 +434,7 @@ def _dispatch(args_in: list[str]) -> int:
     p.add_argument("--max-cost", type=_cost, default=None, help="Optional hard USD spend ceiling")
     p.add_argument("--confirm", action="store_true", help="Ask before every command (default in a terminal)")
     p.add_argument("--trust", action="store_true", help="Don't ask before commands")
-    p.add_argument("prompt", nargs="*", help="Task prompt (or subcommand: exec | login | logout | status)")
+    p.add_argument("prompt", nargs="*", help="Task prompt (or subcommand: exec | login | logout | status | update)")
     in_terminal = sys.stdin.isatty() and sys.stderr.isatty()
     is_exec = args_in[:1] == ["exec"]
     ns = p.parse_args(args_in[1:] if is_exec else args_in)

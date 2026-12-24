@@ -4488,6 +4488,39 @@ button { background: none; border: 0; padding: 0; cursor: pointer; }
   color: var(--ink-secondary);
   line-height: 1.6;
 }
+.onboarding-tiers {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border-top: 1px solid var(--border-secondary);
+}
+.onboarding-tier {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 12px 12px 12px 0;
+}
+.onboarding-tier + .onboarding-tier {
+  padding-left: 12px;
+  border-left: 1px solid var(--border-secondary);
+}
+.onboarding-tier-seats {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+.onboarding-tier-price {
+  font-family: var(--font-mono);
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  font-variant-numeric: tabular-nums;
+}
+.onboarding-tier-disc {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent-pine);
+}
 .onboarding-stats {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

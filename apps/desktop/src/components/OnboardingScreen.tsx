@@ -291,8 +291,12 @@ export function OnboardingScreen({
                 {onboarding.signedIn ? <Check size={12} /> : "01"} Sign in
               </span>
               <span className="onboarding-step-sep">/</span>
+              <span className={`onboarding-step ${onboarding.step === "billing" ? "is-active" : (onboarding.signedIn && onboarding.subscriptionActive ? "is-done" : "")}`}>
+                {onboarding.signedIn && onboarding.subscriptionActive ? <Check size={12} /> : "02"} Plan
+              </span>
+              <span className="onboarding-step-sep">/</span>
               <span className={`onboarding-step ${onboarding.step === "provider" ? "is-active" : ""}`}>
-                02 Choose provider
+                03 Choose provider
               </span>
             </div>
           </div>
@@ -300,13 +304,14 @@ export function OnboardingScreen({
           {onboarding.step === "signin" ? (
             <>
               <div className="onboarding-header">
-                <div className="onboarding-kicker">STEP 01 OF 02 · $49/SEAT/MO · BRING YOUR OWN KEY (BYOK)</div>
+                <div className="onboarding-kicker">STEP 01 OF 02 · FROM $49.99/SEAT/MO · BRING YOUR OWN KEY (BYOK)</div>
                 <h1 className="onboarding-title">Sign in to One AI Company.</h1>
                 <p className="onboarding-sub">
                   Sign in with <strong>GitHub</strong>, <strong>Google</strong>, or{" "}
                   <strong>Corporate SSO</strong> (for companies on Enterprise).{" "}
-                  <strong>$49/seat/mo</strong> all-in for Desktop, CLI, Mobile, and Gateway, using
-                  your own AI provider keys with zero token markup.
+                  <strong>$69.99/seat/mo</strong> for 1–4 seats (down to{" "}
+                  <strong>$49.99/seat/mo</strong> with team volume pricing), all-in for Desktop,
+                  CLI, Mobile, and Gateway using your own AI provider keys with zero token markup.
                 </p>
               </div>
 
@@ -397,6 +402,105 @@ export function OnboardingScreen({
                 </div>
               </div>
             </>
+          ) : onboarding.step === "billing" ? (
+            <>
+              <div className="onboarding-header">
+                <div className="onboarding-account-strip">
+                  <span>
+                    Signed in as <strong>{cloudStatus?.user?.email}</strong> ·{" "}
+                    {cloudStatus?.org?.name || "Workspace"}
+                  </span>
+                  <button type="button" className="onboarding-link-btn" onClick={onSignOut}>
+                    Sign out
+                  </button>
+                </div>
+                <div className="onboarding-kicker">STEP 02 OF 03 · FROM $49.99/SEAT/MO · PURE BYOK</div>
+                <h1 className="onboarding-title">Activate your seat to start.</h1>
+                <p className="onboarding-sub">
+                  <strong>{cloudStatus?.org?.name || "This workspace"}</strong> does not have an
+                  active subscription yet. One Fucking Cheap Harness runs our server-side
+                  tokenomics optimization kernel (56–79% lower bills) starting at{" "}
+                  <strong>$69.99/seat/mo</strong> and dropping to{" "}
+                  <strong>$49.99/seat/mo</strong> as your team grows, with zero token markup.
+                </p>
+              </div>
+
+              <div className="onboarding-tiers" aria-label="Volume pricing per seat">
+                <div className="onboarding-tier">
+                  <span className="onboarding-tier-seats">1–4 seats</span>
+                  <span className="onboarding-tier-price">$69.99</span>
+                  <span className="onboarding-tier-disc">Base rate</span>
+                </div>
+                <div className="onboarding-tier">
+                  <span className="onboarding-tier-seats">5–24 seats</span>
+                  <span className="onboarding-tier-price">$61.99</span>
+                  <span className="onboarding-tier-disc">Save 11%</span>
+                </div>
+                <div className="onboarding-tier">
+                  <span className="onboarding-tier-seats">25–99 seats</span>
+                  <span className="onboarding-tier-price">$56.99</span>
+                  <span className="onboarding-tier-disc">Save 19%</span>
+                </div>
+                <div className="onboarding-tier">
+                  <span className="onboarding-tier-seats">100+ seats</span>
+                  <span className="onboarding-tier-price">$49.99</span>
+                  <span className="onboarding-tier-disc">Save 29%</span>
+                </div>
+              </div>
+
+              <div className="onboarding-stats" aria-label="Verified Terminal-Bench 2.1 savings">
+                <div className="onboarding-stat">
+                  <span className="onboarding-stat-num">-79%</span>
+                  <span className="onboarding-stat-label">Lower cost on Gemini 4</span>
+                  <span className="onboarding-stat-sub">Breaks even at $63–$89/mo spend</span>
+                </div>
+                <div className="onboarding-stat">
+                  <span className="onboarding-stat-num">-56%</span>
+                  <span className="onboarding-stat-label">Lower cost on Claude Opus 5.5</span>
+                  <span className="onboarding-stat-sub">Breaks even at $89–$125/mo spend</span>
+                </div>
+                <div className="onboarding-stat">
+                  <span className="onboarding-stat-num">$0</span>
+                  <span className="onboarding-stat-label">Token markup</span>
+                  <span className="onboarding-stat-sub">Pure BYOK · Zero retention</span>
+                </div>
+              </div>
+
+              <div className="onboarding-action-bar">
+                <div className="onboarding-action-row">
+                  <button
+                    type="button"
+                    className="send-btn onboarding-primary-btn"
+                    onClick={() => openExternalUrl(adminUrl)}
+                  >
+                    <ExternalLink size={15} />
+                    <span>Activate Subscription (from $49.99/seat/mo) →</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="onboarding-link-btn"
+                    disabled={checkingVault}
+                    onClick={handleRecheckVault}
+                  >
+                    <RefreshCw size={14} className={checkingVault ? "spin" : ""} />
+                    <span>{checkingVault ? "Checking…" : "I subscribed: Check again"}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="onboarding-pillars">
+                <div className="onboarding-pillar">
+                  <ShieldCheck size={19} className="onboarding-pillar-ico" />
+                  <div>
+                    <strong>Already part of a paid company workspace?</strong>
+                    <p>
+                      Click Sign out above and approve this device under your company workspace
+                      (or ask your workspace admin to invite your email).
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </>
           ) : (
             <>
               <div className="onboarding-header">
@@ -409,7 +513,7 @@ export function OnboardingScreen({
                     Sign out
                   </button>
                 </div>
-                <div className="onboarding-kicker">STEP 02 OF 02 · CHOOSE PROVIDER</div>
+                <div className="onboarding-kicker">STEP 03 OF 03 · CHOOSE PROVIDER</div>
                 <h1 className="onboarding-title">
                   {onboarding.hasOrgVaultKey || onboarding.hasLocalKey
                     ? "Choose how to connect."

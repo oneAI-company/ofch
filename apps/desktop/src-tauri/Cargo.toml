@@ -1,6 +1,6 @@
 [package]
 name = "oneai-harness"
-version = "0.6.1"
+version = "0.6.8"
 description = "One AI Harness — Compiled thin local executor for One AI Company"
 authors = ["One AI Company"]
 edition = "2021"
@@ -29,6 +29,7 @@ x509-parser = "0.16"
 sha2 = "0.10"
 hmac = "0.12"
 base64 = "0.22"
+ring = "0.17"
 hex = "0.4"
 rand = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
