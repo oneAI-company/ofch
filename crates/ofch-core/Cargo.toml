@@ -1,6 +1,6 @@
 [package]
 name = "ofch-core"
-version = "0.6.12"
+version = "0.6.13"
 edition = "2021"
 description = "Shared Rust core for OFCH CLI and OFCH Desktop (diagnostics, signing, provider & savings math)"
 license = "MIT"

@@ -2,6 +2,13 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.13
+
+- Harden CLI, Desktop, MCP and OAuth sandboxes and storage
+- Route Vertex models directly with CLI Model Garden probing
+- Fix CLI terminal CPU spin, login handling and flag checks
+- Improve Desktop onboarding, theme contrast and modal focus
+
 ## 0.6.12
 
 - Only enabled Vertex Claude models appear in the picker
