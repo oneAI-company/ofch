@@ -28,7 +28,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const DEFAULT_OUTPUT_MAX_CHARS: usize = 12_000;
+const DEFAULT_OUTPUT_MAX_CHARS: usize = 128_000;
+const UI_OUTPUT_MAX_CHARS: usize = 12_000;
+const SPILL_OUTPUT_THRESHOLD_CHARS: usize = 16_000;
 const MAX_UPLOAD_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const MAX_UPLOAD_FILE_BYTES: usize = 50 * 1024 * 1024;
 
@@ -720,6 +722,29 @@ pub fn sandbox_wrap(data_dir: &Path, readonly_folders: &[PathBuf], trust_mode: b
     })
 }
 
+fn spill_long_output_to_logs(logs_dir: &Path, redacted: &str) -> Option<String> {
+    if redacted.chars().count() <= SPILL_OUTPUT_THRESHOLD_CHARS {
+        return None;
+    }
+    let _ = fs::create_dir_all(logs_dir);
+    let path = logs_dir.join(format!("cmd-{}.log", random_hex(5)));
+    fs::write(&path, redacted.as_bytes()).ok()?;
+    Some(path.to_string_lossy().into_owned())
+}
+
+fn truncate_for_ui(text: &str, max_chars: usize) -> String {
+    let char_count = text.chars().count();
+    if char_count <= max_chars {
+        return text.to_string();
+    }
+    let head_n = (max_chars * 4) / 10;
+    let tail_n = (max_chars * 4) / 10;
+    let head: String = text.chars().take(head_n).collect();
+    let tail: String = text.chars().skip(char_count - tail_n).collect();
+    let omitted = char_count - head_n - tail_n;
+    format!("{head}\n...[truncated {omitted} chars in UI preview]...\n{tail}")
+}
+
 pub fn exec_bash_scrubbed(
     command: &str,
     workspace_dir: &Path,
@@ -734,8 +759,39 @@ pub fn exec_bash_scrubbed(
     abort_flag: &Arc<AtomicBool>,
     on_output: &(dyn Fn(String) + Send + Sync),
 ) -> (i32, String, bool) {
+    let (rc, out, truncated, _) = exec_bash_scrubbed_logged(
+        command,
+        workspace_dir,
+        home_dir,
+        logs_dir,
+        data_dir,
+        readonly_folders,
+        extra_env,
+        timeout_seconds,
+        trust_mode,
+        mcp_answers,
+        abort_flag,
+        on_output,
+    );
+    (rc, out, truncated)
+}
+
+pub fn exec_bash_scrubbed_logged(
+    command: &str,
+    workspace_dir: &Path,
+    home_dir: &Path,
+    logs_dir: &Path,
+    data_dir: &Path,
+    readonly_folders: &[PathBuf],
+    extra_env: &HashMap<String, String>,
+    timeout_seconds: u64,
+    trust_mode: bool,
+    mcp_answers: Option<&LongAnswers>,
+    abort_flag: &Arc<AtomicBool>,
+    on_output: &(dyn Fn(String) + Send + Sync),
+) -> (i32, String, bool, Option<String>) {
     if command.trim().is_empty() {
-        return (2, "[error: empty bash command]".into(), false);
+        return (2, "[error: empty bash command]".into(), false, None);
     }
     let timeout = timeout_seconds.clamp(5, 300);
     let _ = fs::create_dir_all(home_dir);
@@ -752,7 +808,7 @@ pub fn exec_bash_scrubbed(
         command.to_string()
     };
     if let Err(e) = fs::write(&script_path, script) {
-        return (1, format!("[error writing script: {e}]"), false);
+        return (1, format!("[error writing script: {e}]"), false, None);
     }
 
     let real_home = get_real_home_dir();
@@ -808,7 +864,7 @@ pub fn exec_bash_scrubbed(
         Ok(c) => c,
         Err(e) => {
             let _ = fs::remove_file(&script_path);
-            return (1, format!("[spawn error: {e}]"), false);
+            return (1, format!("[spawn error: {e}]"), false, None);
         }
     };
 
@@ -892,6 +948,7 @@ pub fn exec_bash_scrubbed(
         raw.push_str(&format!("\n[timed out after {timeout}s]"));
     }
 
+    let log_path = spill_long_output_to_logs(logs_dir, &raw);
     let mut truncated = false;
     let char_count = raw.chars().count();
     if char_count > DEFAULT_OUTPUT_MAX_CHARS {
@@ -904,7 +961,7 @@ pub fn exec_bash_scrubbed(
         raw = format!("{head}\n...[truncated {omitted} chars — redirect verbose output to $SESSION_LOGS/]...\n{tail}");
     }
 
-    (rc, raw, truncated)
+    (rc, raw, truncated, log_path)
 }
 
 pub fn summarize_transcript(session_dir: &Path) -> Vec<Value> {
@@ -2087,8 +2144,8 @@ pub async fn run_thin_turn_loop(
                 }));
 
                 let trust_now = control.trust_mode();
-                let (rc, out_str, truncated) = if let Some(guard_msg) = crate::timers::detect_blocking_sleep_command(&cmd_str) {
-                    (2, guard_msg, false)
+                let (rc, out_str, truncated, log_path) = if let Some(guard_msg) = crate::timers::detect_blocking_sleep_command(&cmd_str) {
+                    (2, guard_msg, false, None)
                 } else {
                     let ws_c = ws.clone();
                     let home_c = home_dir.clone();
@@ -2104,7 +2161,7 @@ pub async fn run_thin_turn_loop(
 
                     tokio::task::spawn_blocking(move || {
                         let dirty_before = ofch_core::diag::snapshot_dirty_files(&ws_c);
-                        let (rc, mut out_s, timed_out) = exec_bash_scrubbed(&cmd_c, &ws_c, &home_c, &logs_c, &data_c, &ro_c, &env_c, tout, trust_now, answers_c.as_deref(), &abort_c, &|tail| {
+                        let (rc, mut out_s, timed_out, lp) = exec_bash_scrubbed_logged(&cmd_c, &ws_c, &home_c, &logs_c, &data_c, &ro_c, &env_c, tout, trust_now, answers_c.as_deref(), &abort_c, &|tail| {
                             on_ev_c(json!({ "type": "tool_output", "turn": tn, "tail": tail, "ts": utc_now_iso() }));
                         });
                         if rc == 0 && !timed_out {
@@ -2118,10 +2175,10 @@ pub async fn run_thin_turn_loop(
                                 out_s = format!("{out_s}\n\n{errs}");
                             }
                         }
-                        (rc, out_s, timed_out)
+                        (rc, out_s, timed_out, lp)
                     })
                     .await
-                    .unwrap_or((1, "[executor task panic]".into(), false))
+                    .unwrap_or((1, "[executor task panic]".into(), false, None))
                 };
 
                 let dur = format!("{:.1}s", t_tool.elapsed().as_secs_f64());
@@ -2147,21 +2204,26 @@ pub async fn run_thin_turn_loop(
                         ));
                     }
                 }
+                let ui_out = truncate_for_ui(&out_str, UI_OUTPUT_MAX_CHARS);
                 let tool_entry = json!({
                     "kind": "bash",
                     "cmd": cmd_str,
                     "summary": summary,
                     "exit": rc,
                     "duration": dur,
-                    "output": out_str,
-                    "truncated": truncated,
+                    "output": ui_out,
+                    "truncated": truncated || ui_out.len() < out_str.len(),
                 });
                 turn_tools.push(tool_entry.clone());
                 emit(json!({ "type": "tool_end", "turn": turn_num, "tool": tool_entry }));
+                let mut fr_resp = json!({ "exit_code": rc, "output": llm_out });
+                if let Some(lp) = log_path {
+                    fr_resp["log_path"] = json!(lp);
+                }
                 fn_responses.push(json!({
                     "functionResponse": {
                         "name": "bash",
-                        "response": { "exit_code": rc, "output": llm_out },
+                        "response": fr_resp,
                     }
                 }));
                 tool_records_meta.push(("bash".into(), cmd_str, rc, out_str));
@@ -2388,6 +2450,23 @@ mod tests {
         assert!(!clear_pending_host_approval(&sess), "second approve must not claim it again");
         assert!(read_pending_host_approval(&sess).is_none());
         let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn test_large_output_spills_to_logs_and_ui_preview_stays_capped() {
+        let tmp = std::env::temp_dir().join(format!("oneai-spill-{}", random_hex(4)));
+        let logs = tmp.join("logs");
+        let small = "a".repeat(12_000);
+        assert!(spill_long_output_to_logs(&logs, &small).is_none());
+
+        let medium = "b".repeat(30_000);
+        let lp = spill_long_output_to_logs(&logs, &medium).expect("30KB output should spill to $SESSION_LOGS");
+        assert_eq!(fs::read_to_string(&lp).unwrap().len(), 30_000);
+
+        let ui_preview = truncate_for_ui(&medium, UI_OUTPUT_MAX_CHARS);
+        assert!(ui_preview.len() < 12_000);
+        assert!(ui_preview.contains("truncated"));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -19,6 +19,7 @@ const DEFAULT_API_URL = "https://ofch.oneai.company";
 const DEFAULT_MODEL = "gemini-4-neon";
 const DEFAULT_MAX_TURNS = 40;
 const MAX_OUTPUT_CHARS = 12_000;
+const MAX_BASH_OUTPUT_CHARS = 128_000;
 
 // --- Terminal styling & Halftone Themes (light- & dark-terminal safe) ---
 const IS_TTY = Boolean(process.stdout.isTTY);
@@ -712,7 +713,7 @@ function runBash(command, cwd, timeoutSec = 60) {
     .join("\n")
     .trim();
   const exitCode = typeof res.status === "number" ? res.status : res.error?.code === "ETIMEDOUT" ? 124 : 1;
-  return { exitCode, output: truncateMiddle(combined) };
+  return { exitCode, output: truncateMiddle(combined, MAX_BASH_OUTPUT_CHARS) };
 }
 
 function keysPath() {
