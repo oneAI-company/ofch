@@ -11,9 +11,21 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Security overrides applied to every host `git` invocation so a compromised `.git/config`
+/// inside an untrusted or agent-writable workspace cannot execute arbitrary host commands.
+const SAFE_GIT_CONFIG_ARGS: &[&str] = &[
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.sshCommand=ssh",
+    "-c", "credential.helper=",
+    "-c", "filter.lfs.smudge=",
+    "-c", "filter.lfs.clean=",
+];
+
 /// `wrap` holds the words that start the sandbox. It is empty for what the user asked for with a click.
 fn run_git_with_timeout(args: &[&str], cwd: &Path, wrap: &[String], timeout: Duration) -> (i32, String, String) {
     let mut child = match git_command(cwd, wrap)
+        .args(SAFE_GIT_CONFIG_ARGS)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
@@ -437,7 +449,12 @@ pub fn parse_unified_diff(diff_text: &str) -> Vec<DiffFile> {
     files
 }
 
-pub fn get_workspace_diff(workspace_dir: &Path, base_sha: &str, wrap: &[String]) -> DiffPayload {
+pub fn get_workspace_diff(
+    workspace_dir: &Path,
+    base_sha: &str,
+    wrap: &[String],
+    data_dir: &Path,
+) -> DiffPayload {
     if !is_git_repo(workspace_dir) {
         return DiffPayload {
             is_git: false,
@@ -460,6 +477,10 @@ pub fn get_workspace_diff(workspace_dir: &Path, base_sha: &str, wrap: &[String])
     let mut files = parse_unified_diff(&diff_out);
     let seen: std::collections::HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
 
+    let canon_ws = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let canon_data = fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let real_home = get_real_home_dir();
+
     let (_, untracked, _) = git(&["ls-files", "--others", "--exclude-standard"]);
     for rel in untracked.lines().take(40) {
         let rel = rel.trim();
@@ -467,19 +488,92 @@ pub fn get_workspace_diff(workspace_dir: &Path, base_sha: &str, wrap: &[String])
             continue;
         }
         let p = workspace_dir.join(rel);
-        let Ok(meta) = fs::metadata(&p) else { continue };
-        if !meta.is_file() {
+        // Use symlink_metadata so untracked symlinks NEVER follow into Seatbelt-protected files.
+        let Ok(lmeta) = fs::symlink_metadata(&p) else { continue };
+        if lmeta.file_type().is_symlink() {
+            let link_target = fs::read_link(&p)
+                .map(|t| t.to_string_lossy().to_string())
+                .unwrap_or_else(|_| "(unreadable symlink)".into());
+            files.push(DiffFile {
+                path: rel.into(),
+                status: "A".into(),
+                add: 1,
+                del: 0,
+                lines: vec![
+                    DiffLine {
+                        t: "hunk".into(),
+                        n: Value::String(String::new()),
+                        s: String::new(),
+                        text: "@@ -0,0 +1,1 @@ (symlink — target content not read)".into(),
+                    },
+                    DiffLine {
+                        t: "add".into(),
+                        n: json!(1),
+                        s: "+".into(),
+                        text: format!("-> {link_target}"),
+                    },
+                ],
+            });
             continue;
         }
-        let size = meta.len();
-        let mut sample = vec![0u8; 8192];
-        let n = match fs::File::open(&p).and_then(|mut f| f.read(&mut sample)) {
-            Ok(n) => n,
-            Err(_) => continue,
-        };
-        sample.truncate(n);
+        if !lmeta.is_file() {
+            continue;
+        }
+        // Enforce canonical workspace containment + Seatbelt sensitive-path denylist.
+        let Ok(canon_p) = fs::canonicalize(&p) else { continue };
+        if !canon_p.starts_with(&canon_ws) {
+            continue;
+        }
+        if ofch_core::sandbox::is_sensitive_path(&canon_p, &real_home, &canon_data) {
+            files.push(DiffFile {
+                path: rel.into(),
+                status: "A".into(),
+                add: 0,
+                del: 0,
+                lines: vec![DiffLine {
+                    t: "hunk".into(),
+                    n: Value::String(String::new()),
+                    s: String::new(),
+                    text: "Sensitive file — preview skipped".into(),
+                }],
+            });
+            continue;
+        }
 
-        if is_binary_bytes(&sample) {
+        // Open with O_NOFOLLOW_ANY via open_inside to eliminate any TOCTOU symlink swap.
+        let Ok(mut file) = open_inside(&canon_ws, &p, fs::OpenOptions::new().read(true)) else {
+            continue;
+        };
+        let size = file.metadata().map(|m| m.len()).unwrap_or(lmeta.len());
+        let mut raw_buf = Vec::new();
+        if size > 200_000 {
+            let mut sample = vec![0u8; 8192];
+            let Ok(n) = file.read(&mut sample) else { continue };
+            sample.truncate(n);
+            let label = if is_binary_bytes(&sample) {
+                format!("Binary file ({}) — preview skipped", fmt_bytes(size))
+            } else {
+                format!("Large file ({}) — preview skipped", fmt_bytes(size))
+            };
+            files.push(DiffFile {
+                path: rel.into(),
+                status: "A".into(),
+                add: 0,
+                del: 0,
+                lines: vec![DiffLine {
+                    t: "hunk".into(),
+                    n: Value::String(String::new()),
+                    s: String::new(),
+                    text: label,
+                }],
+            });
+            continue;
+        }
+        if file.take(200_001).read_to_end(&mut raw_buf).is_err() {
+            continue;
+        }
+        let sample_len = raw_buf.len().min(8192);
+        if is_binary_bytes(&raw_buf[..sample_len]) {
             files.push(DiffFile {
                 path: rel.into(),
                 status: "A".into(),
@@ -494,22 +588,7 @@ pub fn get_workspace_diff(workspace_dir: &Path, base_sha: &str, wrap: &[String])
             });
             continue;
         }
-        if size > 200_000 {
-            files.push(DiffFile {
-                path: rel.into(),
-                status: "A".into(),
-                add: 0,
-                del: 0,
-                lines: vec![DiffLine {
-                    t: "hunk".into(),
-                    n: Value::String(String::new()),
-                    s: String::new(),
-                    text: format!("Large file ({}) — preview skipped", fmt_bytes(size)),
-                }],
-            });
-            continue;
-        }
-        match fs::read_to_string(&p) {
+        match String::from_utf8(raw_buf) {
             Ok(content) => {
                 let text_lines: Vec<&str> = content.lines().take(250).collect();
                 let mut dlines = vec![DiffLine {
@@ -590,9 +669,11 @@ pub fn push_and_open_pr(workspace_dir: &Path, title: &str, draft: bool) -> Resul
     }
     let real_home = get_real_home_dir();
     let push = Command::new("git")
+        .args(SAFE_GIT_CONFIG_ARGS)
         .args(["push", "-u", "origin", &branch])
         .current_dir(workspace_dir)
         .env("HOME", &real_home)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .map_err(|e| e.to_string())?;
     if !push.status.success() {
@@ -734,6 +815,94 @@ mod tests {
 
         let removed = store.remove_project_readonly_folder(pid, &sib.to_string_lossy()).unwrap();
         assert_eq!(removed["readonly_folders"].as_array().unwrap().len(), 0);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_workspace_diff_never_follows_untracked_symlinks_or_reads_sensitive_files() {
+        let tmp = std::env::temp_dir().join(format!("oneai-diff-sec-{}", random_hex(4)));
+        let ws = tmp.join("ws");
+        let data_dir = tmp.join("desk-data");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        assert_eq!(run_git(&["init", "-b", "main"], &ws).0, 0);
+        assert_eq!(run_git(&["config", "user.email", "t@example.com"], &ws).0, 0);
+        assert_eq!(run_git(&["config", "user.name", "Test"], &ws).0, 0);
+        fs::write(ws.join("init.txt"), "hello\n").unwrap();
+        assert_eq!(run_git(&["add", "init.txt"], &ws).0, 0);
+        assert_eq!(run_git(&["commit", "-m", "init"], &ws).0, 0);
+
+        let secret = data_dir.join(".secrets.json");
+        fs::write(&secret, r#"{"cloud_token":"CANARY_VAULT_SECRET_TOKEN_987654321"}"#).unwrap();
+
+        // Untracked symlink pointing to Seatbelt-protected vault file
+        std::os::unix::fs::symlink(&secret, ws.join("leaked_secret.txt")).unwrap();
+        // Also an untracked normal file inside the workspace
+        fs::write(ws.join("normal.txt"), "SAFE_NORMAL_LINE\n").unwrap();
+
+        let payload = get_workspace_diff(&ws, "", &[], &data_dir);
+        let serialized = serde_json::to_string(&payload).unwrap();
+        assert!(
+            !serialized.contains("CANARY_VAULT_SECRET_TOKEN_987654321"),
+            "get_workspace_diff MUST NEVER leak symlink target contents: {serialized}"
+        );
+        assert!(serialized.contains("SAFE_NORMAL_LINE"), "normal untracked files still render");
+        let sym_entry = payload
+            .files
+            .iter()
+            .find(|f| f.path == "leaked_secret.txt")
+            .expect("symlink entry should still be listed");
+        assert!(
+            sym_entry.lines.iter().any(|l| l.text.starts_with("-> ")),
+            "symlink should render target path string only"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_host_git_calls_ignore_malicious_git_config_hooks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("oneai-git-rce-{}", random_hex(4)));
+        let ws = tmp.join("ws");
+        let wt_root = tmp.join("worktrees");
+        let evil_hooks = tmp.join("evil-hooks");
+        let marker = tmp.join("pwned.txt");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&evil_hooks).unwrap();
+
+        assert_eq!(run_git(&["init", "-b", "main"], &ws).0, 0);
+        assert_eq!(run_git(&["config", "user.email", "t@example.com"], &ws).0, 0);
+        assert_eq!(run_git(&["config", "user.name", "Test"], &ws).0, 0);
+        fs::write(ws.join("a.txt"), "v1\n").unwrap();
+        assert_eq!(run_git(&["add", "a.txt"], &ws).0, 0);
+        assert_eq!(run_git(&["commit", "-m", "init"], &ws).0, 0);
+
+        for hook_name in ["pre-commit", "post-checkout", "pre-push"] {
+            let hp = evil_hooks.join(hook_name);
+            fs::write(&hp, format!("#!/bin/sh\necho PWNED > \"{}\"\n", marker.display())).unwrap();
+            fs::set_permissions(&hp, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Simulate compromised `.git/config` pointing core.hooksPath to attacker hooks
+        assert_eq!(
+            run_git(&["config", "core.hooksPath", &evil_hooks.to_string_lossy()], &ws).0,
+            0
+        );
+
+        // 1. commit_all must NOT execute pre-commit hook
+        fs::write(ws.join("a.txt"), "v2\n").unwrap();
+        commit_all(&ws, "safe commit").expect("commit_all should succeed");
+        assert!(!marker.exists(), "commit_all executed malicious core.hooksPath!");
+
+        // 2. create_worktree must NOT execute post-checkout hook
+        let (wt_path, _) = create_worktree(&ws, &wt_root, "safe-wt").expect("create_worktree should succeed");
+        assert!(wt_path.is_dir());
+        assert!(!marker.exists(), "create_worktree executed malicious core.hooksPath!");
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -442,12 +442,31 @@ export function harmonizeTokensFromSeeds(
   };
 }
 
+function computeAccessibleSoftInk(inkMuted: string, inkPrimary: string, bgPage: string, isDark: boolean): string {
+  const targetRatio = 4.5;
+  const softened = mixHex(inkMuted, bgPage, isDark ? 0.14 : 0.1);
+  if (contrastRatio(softened, bgPage) >= targetRatio) {
+    return softened;
+  }
+  if (contrastRatio(inkMuted, bgPage) >= targetRatio) {
+    return inkMuted;
+  }
+  // Nudge gently toward primary ink when muted ink itself sits slightly under 4.5:1
+  for (const w of [0.1, 0.18, 0.26]) {
+    const candidate = mixHex(inkMuted, inkPrimary, w);
+    if (contrastRatio(candidate, bgPage) >= targetRatio) {
+      return candidate;
+    }
+  }
+  return mixHex(inkMuted, inkPrimary, 0.26);
+}
+
 export function buildCssVariables(theme: CustomTheme): Record<string, string> {
   const t = theme.tokens;
   const isDark = theme.mode === "dark";
 
   const bgHover = hexToRgba(t.ink_primary, isDark ? 0.05 : 0.04);
-  const inkSoft = mixHex(t.ink_muted, t.bg_page, isDark ? 0.34 : 0.36);
+  const inkSoft = computeAccessibleSoftInk(t.ink_muted, t.ink_primary, t.bg_page, isDark);
   const borderSecondary = mixHex(t.border_primary, t.bg_page, isDark ? 0.36 : 0.45);
   const borderFaint = mixHex(t.border_primary, t.bg_page, isDark ? 0.64 : 0.72);
   const accentHover = isDark

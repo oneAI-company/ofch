@@ -377,7 +377,7 @@ export function RemoteModal({
                           padding: "7px 10px",
                           border: "1px solid var(--border-secondary)",
                           borderRadius: 7,
-                          background: "var(--bg-secondary)",
+                          background: "var(--bg-paper)",
                         }}
                       >
                         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>

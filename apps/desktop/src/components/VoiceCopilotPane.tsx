@@ -484,7 +484,7 @@ export function VoiceCopilotPane({
         {transcript.length === 0 && (
           <div className="voice-empty-hint">
             <p>
-              Talk to spin up worktree threads, steer running agents, check browser previews, run tests, or open PRs , 
+              Talk to spin up worktree threads, steer running agents, check browser previews, run tests, or open PRs,
               completely hands-free.
             </p>
             <div className="voice-hints-list">

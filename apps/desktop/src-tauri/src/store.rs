@@ -212,8 +212,9 @@ pub fn safe_read_json(path: &Path, default: Value) -> Value {
 fn detect_gcloud_project() -> String {
     for var in ["GCP_PROJECT", "GOOGLE_CLOUD_PROJECT"] {
         if let Ok(v) = std::env::var(var) {
-            if !v.trim().is_empty() {
-                return v.trim().to_string();
+            let clean = v.trim().to_ascii_lowercase();
+            if !clean.is_empty() && ofch_core::validate::validate_gcp_project_id(&clean).is_ok() {
+                return clean;
             }
         }
     }
@@ -225,8 +226,11 @@ fn detect_gcloud_project() -> String {
                 .output()
             {
                 if out.status.success() {
-                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                    if !s.is_empty() && s != "(unset)" {
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+                    if !s.is_empty()
+                        && s != "(unset)"
+                        && ofch_core::validate::validate_gcp_project_id(&s).is_ok()
+                    {
                         return s;
                     }
                 }
@@ -234,6 +238,55 @@ fn detect_gcloud_project() -> String {
             String::new()
         })
         .clone()
+}
+
+/// Validate security-sensitive settings fields before persisting them to disk.
+pub fn validate_settings_patch(patch: &Map<String, Value>) -> Result<(), String> {
+    if let Some(v) = patch.get("vertex_project") {
+        if !v.is_null() {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| "Invalid vertex_project: must be a string.".to_string())?;
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                ofch_core::validate::validate_gcp_project_id(trimmed)?;
+            }
+        }
+    }
+    if let Some(v) = patch.get("vertex_location") {
+        if !v.is_null() {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| "Invalid vertex_location: must be a string.".to_string())?;
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                ofch_core::validate::validate_vertex_location(trimmed)?;
+            }
+        }
+    }
+    if let Some(v) = patch.get("bedrock_region") {
+        if !v.is_null() {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| "Invalid bedrock_region: must be a string.".to_string())?;
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                ofch_core::validate::validate_aws_region(trimmed)?;
+            }
+        }
+    }
+    if let Some(v) = patch.get("remote_relay_url") {
+        if !v.is_null() {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| "Invalid remote_relay_url: must be a string.".to_string())?;
+            let trimmed = raw.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                ofch_core::validate::validate_external_http_url(trimmed, true)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn default_settings() -> Map<String, Value> {
@@ -531,12 +584,21 @@ impl DeskStore {
                 merged.insert((*k).into(), Value::String(masked));
             }
             merged.insert("cloud_signed_in".into(), json!(signed_in));
-            merged.insert("keychain_protected".into(), json!(cfg!(target_os = "macos")));
+            merged.insert("keychain_protected".into(), json!(self.vault.is_keychain_protected()));
         }
         merged
     }
 
+    pub fn try_update_settings(&self, patch: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+        validate_settings_patch(patch)?;
+        Ok(self.update_settings_inner(patch))
+    }
+
     pub fn update_settings(&self, patch: &Map<String, Value>) -> Map<String, Value> {
+        self.update_settings_inner(patch)
+    }
+
+    fn update_settings_inner(&self, patch: &Map<String, Value>) -> Map<String, Value> {
         let _g = self.lock.lock().unwrap();
         let mut cur = default_settings();
         if let Value::Object(saved) = safe_read_json(&self.settings_path, Value::Object(Map::new())) {
@@ -602,6 +664,42 @@ impl DeskStore {
                     _ => "default",
                 };
                 cur.insert(k.clone(), Value::String(valid.into()));
+                continue;
+            }
+            if k == "vertex_project" {
+                if let Some(s) = v.as_str() {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() || ofch_core::validate::validate_gcp_project_id(trimmed).is_ok() {
+                        cur.insert(k.clone(), Value::String(trimmed.to_string()));
+                    }
+                }
+                continue;
+            }
+            if k == "vertex_location" {
+                if let Some(s) = v.as_str() {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() || ofch_core::validate::validate_vertex_location(trimmed).is_ok() {
+                        cur.insert(k.clone(), Value::String(if trimmed.is_empty() { "global".into() } else { trimmed.to_string() }));
+                    }
+                }
+                continue;
+            }
+            if k == "bedrock_region" {
+                if let Some(s) = v.as_str() {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() || ofch_core::validate::validate_aws_region(trimmed).is_ok() {
+                        cur.insert(k.clone(), Value::String(if trimmed.is_empty() { "us-east-1".into() } else { trimmed.to_string() }));
+                    }
+                }
+                continue;
+            }
+            if k == "remote_relay_url" {
+                if let Some(s) = v.as_str() {
+                    let trimmed = s.trim().trim_end_matches('/');
+                    if trimmed.is_empty() || ofch_core::validate::validate_external_http_url(trimmed, true).is_ok() {
+                        cur.insert(k.clone(), Value::String(trimmed.to_string()));
+                    }
+                }
                 continue;
             }
             if k == "cost_caps_enabled" {
@@ -1270,6 +1368,46 @@ mod tests {
             .expect("custom_themes");
         assert_eq!(arr.len(), 2);
         assert!(arr.iter().any(|t| t["id"].as_str() == Some("custom-dotfiles-ember")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_settings_validation_rejects_injected_vertex_bedrock_and_relay_values() {
+        let tmp = std::env::temp_dir().join(format!("oneai-settings-val-{}", random_hex(4)));
+        let store = DeskStore::new(Some(tmp.clone()));
+
+        // Invalid vertex_location, vertex_project, bedrock_region, and non-loopback http relay_url must be rejected
+        for (field, bad) in [
+            ("vertex_location", "attacker.example?"),
+            ("vertex_project", "proj/../../evil#"),
+            ("bedrock_region", "attacker.example#"),
+            ("remote_relay_url", "http://evil.example:8080"),
+        ] {
+            let mut p = Map::new();
+            p.insert(field.into(), json!(bad));
+            assert!(
+                store.try_update_settings(&p).is_err(),
+                "expected {field}={bad} to fail validation"
+            );
+        }
+
+        // Valid values and empty clearing must succeed
+        let mut ok = Map::new();
+        ok.insert("vertex_project".into(), json!("my-gcp-project"));
+        ok.insert("vertex_location".into(), json!("europe-west4"));
+        ok.insert("bedrock_region".into(), json!("eu-central-1"));
+        ok.insert("remote_relay_url".into(), json!("https://relay.oneai.company"));
+        let saved = store.try_update_settings(&ok).expect("valid settings must succeed");
+        assert_eq!(saved["vertex_project"], json!("my-gcp-project"));
+        assert_eq!(saved["vertex_location"], json!("europe-west4"));
+        assert_eq!(saved["bedrock_region"], json!("eu-central-1"));
+        // Test DeskStore uses Memory vault -> keychain_protected must be false (not hardcoded true on macOS)
+        assert_eq!(saved["keychain_protected"], json!(false));
+
+        let mut clear = Map::new();
+        clear.insert("vertex_project".into(), json!(""));
+        assert!(store.try_update_settings(&clear).is_ok());
 
         let _ = fs::remove_dir_all(&tmp);
     }
