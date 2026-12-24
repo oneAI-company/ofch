@@ -78,6 +78,7 @@ const SLASH_COMMANDS: &[SlashCmd] = &[
     SlashCmd { cmd: "/trust", desc: "Turn the sandbox around commands off or on (saved)", takes_arg: false },
     SlashCmd { cmd: "/timestamps", desc: "Toggle [HH:MM:SS] timestamps on turn HUD", takes_arg: false },
     SlashCmd { cmd: "/doctor", desc: "Run environment, auth, and cloud health check", takes_arg: false },
+    SlashCmd { cmd: "/update", desc: "Check for updates and upgrade OFCH", takes_arg: false },
     SlashCmd { cmd: "/status", desc: "Show active session, org, and API endpoint", takes_arg: false },
     SlashCmd { cmd: "/login", desc: "Sign in to One AI Cloud via browser", takes_arg: false },
     SlashCmd { cmd: "/logout", desc: "Clear local session credentials", takes_arg: false },
@@ -1499,7 +1500,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
     }
     let resumed_meta = resumed.as_ref().map(|r| (r.get("title").and_then(|v| v.as_str()).unwrap_or(""), r.get("spent_usd").and_then(|v| v.as_f64()).unwrap_or(0.0)));
     print_welcome_banner(sess.as_ref(), &opts, &theme, resumed_meta);
-    update::show(&theme, true);
+    update::prompt_if_available(&theme);
 
     let mut state = resumed.as_ref().map(SessionState::from_record).unwrap_or_else(SessionState::fresh);
     let mut history: Vec<String> = Vec::new();
@@ -1686,6 +1687,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
             }
             "/mcp" => { tier3::cmd_mcp(&[], &theme); continue; }
             "/doctor" => { cmd_doctor(&theme); continue; }
+            "/update" => { update::run_update_command(&theme, state.total_turns == 0); continue; }
             "/status" => {
                 print_status(&theme);
                 println!("  {} {} {}\n", dim("Model:", c), bold(&opts.model, c), dim(&format!("(effort: {} · theme: {} [{}])", opts.effort, theme.name, theme.id), c));
@@ -1850,6 +1852,7 @@ fn print_help(theme: &Theme) {
   {}                        Clear local session credentials\n\
   {}                        Show active session and API endpoint\n\
   {}                        Check auth, API, models, BYOK, and git\n\
+  {}                        Check for updates and upgrade OFCH\n\
   {}                          Configure local API keys / GCP Vertex\n\
   {}                       Show account, workspace & Admin link\n\
   {} {}          Run a one-shot task (also reads piped stdin)\n\
@@ -1885,6 +1888,7 @@ fn print_help(theme: &Theme) {
         accent("ofch logout", theme, c),
         accent("ofch status", theme, c),
         accent("ofch doctor", theme, c),
+        accent("ofch update", theme, c),
         accent("ofch keys", theme, c),
         accent("ofch account", theme, c),
         accent("ofch", theme, c),
@@ -1971,6 +1975,7 @@ fn run_cli(args: Vec<String>) -> bool {
             }
             "status" => { print_status(&theme); return true; }
             "doctor" => { cmd_doctor(&theme); return true; }
+            "update" => return update::run_update_command(&theme, false),
             "keys" => { cmd_keys(&theme); return true; }
             "account" => { print_account(&theme); return true; }
             "check" => {

@@ -1497,6 +1497,7 @@ async function runTurnLoop(prompt, opts, state) {
 const UPDATE_FEED_URL = "https://oneai.company/updates/ofch.json";
 const UPDATE_INTERVAL_MS = 60 * 60 * 1000;
 const UPDATE_RETRY_MS = 2 * 60 * 1000;
+const UPDATE_SNOOZE_MS = 24 * 60 * 60 * 1000;
 const UPDATE_CHANNELS = ["npm", "pypi", "crates", "github"];
 
 let updateChecksOn = false;
@@ -1527,15 +1528,24 @@ function readUpdateCache() {
   }
 }
 
-function writeUpdateCache(cache) {
+function writeUpdateCache(patch) {
   try {
+    const merged = { ...readUpdateCache(), ...patch };
+    for (const [k, v] of Object.entries(merged)) {
+      if (v === undefined) delete merged[k];
+    }
     fs.mkdirSync(configDir(), { recursive: true, mode: 0o700 });
     const tmp = `${updateCachePath()}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(cache) + "\n", { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify(merged) + "\n", { mode: 0o600 });
     fs.renameSync(tmp, updateCachePath());
   } catch {
     // A read-only home only means we ask again next time.
   }
+}
+
+function isUpdateSnoozed(cache, latest, now = Date.now()) {
+  const until = Number(cache.snoozed_until_ms || 0);
+  return cache.snoozed_version === latest && until > now && until - now <= UPDATE_SNOOZE_MS;
 }
 
 function startUpdateCheck(args) {
@@ -1545,6 +1555,7 @@ function startUpdateCheck(args) {
     !process.env.OFCH_NO_UPDATE_CHECK &&
     !process.env.NO_UPDATE_NOTIFIER &&
     args[0] !== "exec" &&
+    args[0] !== "update" &&
     !args.includes("--json");
   if (!updateChecksOn) return;
   process.on("exit", () => showUpdateNotice(process.stderr));
@@ -1595,7 +1606,7 @@ function endUpdateCheck() {
   pending?.destroy();
 }
 
-function updateCommand(scriptPath = process.argv[1] || "") {
+function updateInfo(scriptPath = process.argv[1] || "") {
   let file = scriptPath;
   try {
     file = fs.realpathSync(scriptPath);
@@ -1603,10 +1614,20 @@ function updateCommand(scriptPath = process.argv[1] || "") {
     // Keep the path as given.
   }
   const where = file.replaceAll("\\", "/");
-  if (where.includes("/_npx/")) return "npx @oneai-company/ofch@latest";
-  if (where.includes("/.bun/")) return "bun add -g @oneai-company/ofch@latest";
-  if (/\/\.?pnpm\//.test(where)) return "pnpm add -g @oneai-company/ofch@latest";
-  return "npm i -g @oneai-company/ofch@latest";
+  if (where.includes("/_npx/")) {
+    return { command: "npx @oneai-company/ofch@latest", program: "npx", args: ["@oneai-company/ofch@latest"], ephemeral: true };
+  }
+  if (where.includes("/.bun/")) {
+    return { command: "bun add -g @oneai-company/ofch@latest", program: "bun", args: ["add", "-g", "@oneai-company/ofch@latest"], ephemeral: false };
+  }
+  if (/\/\.?pnpm\//.test(where)) {
+    return { command: "pnpm add -g @oneai-company/ofch@latest", program: "pnpm", args: ["add", "-g", "@oneai-company/ofch@latest"], ephemeral: false };
+  }
+  return { command: "npm i -g @oneai-company/ofch@latest", program: "npm", args: ["i", "-g", "@oneai-company/ofch@latest"], ephemeral: false };
+}
+
+function updateCommand(scriptPath = process.argv[1] || "") {
+  return updateInfo(scriptPath).command;
 }
 
 function showUpdateNotice(stream) {
@@ -1614,11 +1635,117 @@ function showUpdateNotice(stream) {
   const latest = readUpdateCache().latest?.npm;
   if (!isNewerVersion(latest, VERSION)) return;
   updateNoticeShown = true;
+  const info = updateInfo();
   const c = Boolean(stream.isTTY) && !process.env.NO_COLOR && process.env.TERM !== "dumb";
+  const hint = info.ephemeral ? "" : `  ${dim("(run `ofch update`)", c)}`;
   stream.write(
-    `\n${accent("▌", c)} ${bold("Update available", c)}  ${dim(`${VERSION} →`, c)} ${bold(accent(latest, c), c)}\n` +
-      `${accent("▌", c)} ${updateCommand()}\n\n`,
+    `\n${accent("▌", c)} ${bold("Update available", c)}  ${dim(`${VERSION} →`, c)} ${bold(accent(latest, c), c)}${hint}\n` +
+      `${accent("▌", c)} ${info.command}\n\n`,
   );
+}
+
+function fetchLatestVersions() {
+  const url = process.env.OFCH_UPDATE_FEED_URL || UPDATE_FEED_URL;
+  return new Promise((resolve) => {
+    try {
+      const req = (url.startsWith("http:") ? http : https).get(url, { headers: { "User-Agent": `ofch-npm/${VERSION}` }, timeout: 3000 }, (res) => {
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk) => {
+          body += chunk;
+          if (body.length > 65_536) res.destroy();
+        });
+        res.on("error", () => resolve(null));
+        res.on("end", () => {
+          try {
+            if (res.statusCode !== 200) return resolve(null);
+            const { cli } = JSON.parse(body);
+            resolve(Object.fromEntries(UPDATE_CHANNELS.filter((ch) => parseVersion(cli?.[ch])).map((ch) => [ch, cli[ch]])));
+          } catch {
+            resolve(null);
+          }
+        });
+      });
+      req.on("timeout", () => { req.destroy(); resolve(null); });
+      req.on("error", () => resolve(null));
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+function runPackageUpdate(info, latest) {
+  console.log(`${accent("▌")} ${dim(info.command)}\n`);
+  const res = spawnSync(info.program, info.args, { stdio: "inherit", shell: process.platform === "win32" });
+  if (res.status === 0) {
+    writeUpdateCache({ snoozed_version: undefined, snoozed_until_ms: undefined });
+    console.log(`\n${accent("✓")} Updated to ${bold(accent(latest))}. Restart ${bold("ofch")} to use the new version.\n`);
+    return true;
+  }
+  const detail = res.error ? res.error.message : `exited with status ${res.status}`;
+  console.log(`\n${red("✗")} Update failed (${detail}). Run manually:\n  ${info.command}\n`);
+  return false;
+}
+
+async function promptUpdateIfAvailable() {
+  if (!updateChecksOn || updateNoticeShown) return;
+  const cache = readUpdateCache();
+  const latest = cache.latest?.npm;
+  if (!isNewerVersion(latest, VERSION)) return;
+  updateNoticeShown = true;
+  if (isUpdateSnoozed(cache, latest)) return;
+
+  const info = updateInfo();
+  if (info.ephemeral || !process.stdin.isTTY || !process.stdout.isTTY) {
+    console.log(
+      `${accent("▌")} ${bold("Update available")}  ${dim(`${VERSION} →`)} ${bold(accent(latest))}\n` +
+        `${accent("▌")} ${info.command}\n`,
+    );
+    return;
+  }
+
+  console.log(`${accent("▌")} ${bold("Update available")}  ${dim(`${VERSION} →`)} ${bold(accent(latest))}\n`);
+  const picked = await selectMenu(
+    "Update OFCH?",
+    [
+      { value: "update", label: "Update now", meta: `Run ${info.command}` },
+      { value: "later", label: "Ask later", meta: "Remind me tomorrow (or run /update)" },
+    ],
+    "update",
+  );
+  if (picked === "update") {
+    runPackageUpdate(info, latest);
+  } else {
+    if (picked === "later") {
+      writeUpdateCache({ snoozed_version: latest, snoozed_until_ms: Date.now() + UPDATE_SNOOZE_MS });
+    }
+    console.log(dim("  Skipped for now — run /update anytime.\n"));
+  }
+}
+
+async function cmdUpdate() {
+  updateNoticeShown = true;
+  const info = updateInfo();
+  if (process.stdout.isTTY) process.stdout.write(dim("  Checking for updates..."));
+  const latestMap = await fetchLatestVersions();
+  if (process.stdout.isTTY) process.stdout.write("\r\x1b[2K");
+  if (!latestMap) {
+    console.log(`${amber("!")} Could not check for updates (network unreachable).\n${dim(`  Manual update: ${info.command}`)}\n`);
+    return false;
+  }
+  writeUpdateCache({ next_check_ms: Date.now() + UPDATE_INTERVAL_MS, latest: latestMap });
+  const latest = latestMap.npm;
+  if (!isNewerVersion(latest, VERSION)) {
+    writeUpdateCache({ snoozed_version: undefined, snoozed_until_ms: undefined });
+    console.log(`${accent("✓")} OFCH ${bold(`v${VERSION}`)} is already up to date.\n`);
+    return true;
+  }
+  console.log(`${accent("▌")} ${bold("Update available")}  ${dim(`${VERSION} →`)} ${bold(accent(latest))}`);
+  if (info.ephemeral) {
+    console.log(`${amber("!")} Running via ${bold("npx")}. Exit and run:\n  ${info.command}\n`);
+    return true;
+  }
+  return runPackageUpdate(info, latest);
 }
 
 async function cmdRun(prompt, opts, initialState = null) {
@@ -1637,6 +1764,7 @@ const SLASH_COMMANDS = [
   { cmd: "/resume", desc: "Resume a previous saved OFCH session" },
   { cmd: "/theme", desc: "Switch halftone theme (pine | ice | amber | wine)" },
   { cmd: "/doctor", desc: "Run environment, auth, and cloud health check" },
+  { cmd: "/update", desc: "Check for updates and upgrade OFCH" },
   { cmd: "/status", desc: "Show active session, org, and API endpoint" },
   { cmd: "/login", desc: "Sign in to One AI Cloud via browser" },
   { cmd: "/logout", desc: "Clear local session credentials" },
@@ -2077,7 +2205,7 @@ async function cmdInteractive(opts, initialRecord = null) {
   if (!opts.effort) opts.effort = initialRecord?.effort || "auto";
 
   printWelcomeBanner(sess, opts, cwd, initialRecord);
-  showUpdateNotice(process.stdout);
+  await promptUpdateIfAvailable();
 
   let state = initialRecord
     ? hydrateStateFromRecord(initialRecord)
@@ -2172,6 +2300,10 @@ async function cmdInteractive(opts, initialRecord = null) {
     }
     if (line === "/doctor") {
       await cmdDoctor();
+      continue;
+    }
+    if (line === "/update") {
+      await cmdUpdate();
       continue;
     }
     if (line === "/resume") {
@@ -2336,6 +2468,7 @@ ${bold("Usage")}
   ${accent("ofch logout")}                        Clear local session credentials
   ${accent("ofch status")}                        Show active session and API endpoint
   ${accent("ofch doctor")}                        Check auth, API, models, BYOK, and git
+  ${accent("ofch update")}                        Check for updates and upgrade OFCH
   ${accent("ofch")} ${dim('[options] "<prompt>"')}          Run a one-shot task (also reads piped stdin)
   ${accent("ofch exec --json")} ${dim('"<prompt>"')}       Headless NDJSON event stream (CI / T3 Code)
 
@@ -2385,6 +2518,11 @@ async function main() {
   }
   if (args[0] === "doctor") {
     await cmdDoctor();
+    return;
+  }
+  if (args[0] === "update") {
+    const ok = await cmdUpdate();
+    if (!ok) process.exit(1);
     return;
   }
   if (args[0] === "keys") {

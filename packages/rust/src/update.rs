@@ -1,13 +1,15 @@
-//! Hourly "is there a newer version?" check. The npm, PyPI and Rust CLIs share the cached answer.
+//! Hourly "is there a newer version?" check, startup update dialog, and `/update` / `ofch update`.
+//! The npm, PyPI and Rust CLIs share the cached answer in `update-check.json`.
 //! The feed only supplies version numbers. The update commands are fixed in here.
 
 use crate::config::config_dir;
-use crate::ui::{accent, bold, dim, Theme};
+use crate::ui::{accent, amber, bold, dim, red, select_menu, stdout_color, MenuItem, Theme};
 use serde_json::{json, Map, Value};
 use std::env;
 use std::fs;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,11 +17,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const FEED_URL: &str = "https://oneai.company/updates/ofch.json";
 const INTERVAL_MS: u64 = 60 * 60 * 1000;
 const RETRY_MS: u64 = 2 * 60 * 1000;
+const SNOOZE_MS: u64 = 24 * 60 * 60 * 1000;
 const CHANNELS: [&str; 4] = ["npm", "pypi", "crates", "github"];
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SHOWN: AtomicBool = AtomicBool::new(false);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InstallChannel {
+    channel: &'static str,
+    command: &'static str,
+    short_action: &'static str,
+    ephemeral: bool,
+}
 
 fn parse_version(value: &str) -> Option<[u32; 3]> {
     let mut parts = value.split('.');
@@ -49,18 +60,48 @@ fn read_cache() -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Best effort: a read-only home only means we ask again next time.
-fn write_cache(next_check_ms: u64, latest: Value) {
+fn write_cache_value(val: &Value) {
     let path = cache_path();
     let Some(dir) = path.parent() else { return };
     if fs::create_dir_all(dir).is_err() {
         return;
     }
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let body = json!({ "next_check_ms": next_check_ms, "latest": latest }).to_string() + "\n";
+    let body = val.to_string() + "\n";
     if fs::write(&tmp, body).is_ok() {
         let _ = fs::rename(&tmp, &path);
     }
+}
+
+/// Best effort: a read-only home only means we ask again next time.
+/// Preserves any existing snooze fields when refreshing the version cache.
+fn write_cache(next_check_ms: u64, latest: Value) {
+    let mut obj = read_cache().as_object().cloned().unwrap_or_default();
+    obj.insert("next_check_ms".into(), json!(next_check_ms));
+    obj.insert("latest".into(), latest);
+    write_cache_value(&Value::Object(obj));
+}
+
+fn save_snooze(version: &str, until_ms: u64) {
+    let mut obj = read_cache().as_object().cloned().unwrap_or_default();
+    obj.insert("snoozed_version".into(), Value::String(version.to_string()));
+    obj.insert("snoozed_until_ms".into(), json!(until_ms));
+    write_cache_value(&Value::Object(obj));
+}
+
+fn clear_snooze() {
+    let mut obj = read_cache().as_object().cloned().unwrap_or_default();
+    let removed_v = obj.remove("snoozed_version").is_some();
+    let removed_t = obj.remove("snoozed_until_ms").is_some();
+    if removed_v || removed_t {
+        write_cache_value(&Value::Object(obj));
+    }
+}
+
+fn is_snoozed(cache: &Value, latest: &str, now: u64) -> bool {
+    let ver = cache["snoozed_version"].as_str();
+    let until = cache["snoozed_until_ms"].as_u64().unwrap_or(0);
+    ver == Some(latest) && until > now && until - now <= SNOOZE_MS
 }
 
 fn now_ms() -> u64 {
@@ -92,7 +133,7 @@ fn fetch_latest() -> Option<Value> {
 /// Refresh the cache in the background when it is older than an hour. Never delays the command.
 pub fn start(args: &[String]) {
     let set = |k: &str| env::var(k).is_ok_and(|v| !v.is_empty());
-    let scripted = matches!(args.first().map(String::as_str), Some("exec" | "acp" | "mcp"))
+    let scripted = matches!(args.first().map(String::as_str), Some("exec" | "acp" | "mcp" | "update"))
         || args.iter().any(|a| matches!(a.as_str(), "--json" | "-h" | "--help" | "-v" | "--version"));
     if scripted || !io::stderr().is_terminal() || set("CI") || set("OFCH_NO_UPDATE_CHECK") || set("NO_UPDATE_NOTIFIER") {
         return;
@@ -113,35 +154,96 @@ pub fn start(args: &[String]) {
 
 /// Each way to install has its own update command and publishes separately. The npm and Python packages start this
 /// binary with `OFCH_INSTALLED_WITH`.
-fn channel_for(exe: &Path, installed_with: &str) -> (&'static str, &'static str) {
+fn channel_for(exe: &Path, installed_with: &str) -> InstallChannel {
     match installed_with {
-        "npm" => return ("npm", "npm i -g @oneai-company/ofch@latest"),
-        "npx" => return ("npm", "npx @oneai-company/ofch@latest"),
-        "bun" => return ("npm", "bun add -g @oneai-company/ofch@latest"),
-        "pnpm" => return ("npm", "pnpm add -g @oneai-company/ofch@latest"),
-        "pipx" => return ("pypi", "pipx upgrade ofch"),
-        "uv" => return ("pypi", "uv tool upgrade ofch"),
-        "uvx" => return ("pypi", "uvx ofch@latest"),
-        "pip" => return ("pypi", "pip install -U ofch"),
+        "npm" => return InstallChannel {
+            channel: "npm",
+            command: "npm i -g @oneai-company/ofch@latest",
+            short_action: "Run npm i -g @oneai-company/ofch@latest",
+            ephemeral: false,
+        },
+        "npx" => return InstallChannel {
+            channel: "npm",
+            command: "npx @oneai-company/ofch@latest",
+            short_action: "Re-run npx @oneai-company/ofch@latest",
+            ephemeral: true,
+        },
+        "bun" => return InstallChannel {
+            channel: "npm",
+            command: "bun add -g @oneai-company/ofch@latest",
+            short_action: "Run bun add -g @oneai-company/ofch@latest",
+            ephemeral: false,
+        },
+        "pnpm" => return InstallChannel {
+            channel: "npm",
+            command: "pnpm add -g @oneai-company/ofch@latest",
+            short_action: "Run pnpm add -g @oneai-company/ofch@latest",
+            ephemeral: false,
+        },
+        "pipx" => return InstallChannel {
+            channel: "pypi",
+            command: "pipx upgrade ofch",
+            short_action: "Run pipx upgrade ofch",
+            ephemeral: false,
+        },
+        "uv" => return InstallChannel {
+            channel: "pypi",
+            command: "uv tool upgrade ofch",
+            short_action: "Run uv tool upgrade ofch",
+            ephemeral: false,
+        },
+        "uvx" => return InstallChannel {
+            channel: "pypi",
+            command: "uvx ofch@latest",
+            short_action: "Re-run uvx ofch@latest",
+            ephemeral: true,
+        },
+        "pip" => return InstallChannel {
+            channel: "pypi",
+            command: "pip install -U ofch",
+            short_action: "Run pip install -U ofch",
+            ephemeral: false,
+        },
         _ => {}
     }
     let cargo_bin = env::var_os("CARGO_HOME").map(|h| PathBuf::from(h).join("bin"));
     let from_cargo = exe.parent().is_some_and(|dir| dir.ends_with(".cargo/bin") || cargo_bin.as_deref() == Some(dir));
     if from_cargo {
-        ("crates", "cargo install ofch")
+        InstallChannel {
+            channel: "crates",
+            command: "cargo install ofch",
+            short_action: "Run cargo install ofch",
+            ephemeral: false,
+        }
     } else {
-        ("github", "curl -fsSL https://raw.githubusercontent.com/oneAI-company/ofch/main/scripts/install.sh | sh")
+        InstallChannel {
+            channel: "github",
+            command: "curl -fsSL https://raw.githubusercontent.com/oneAI-company/ofch/main/scripts/install.sh | sh",
+            short_action: "Download & install via install.sh",
+            ephemeral: false,
+        }
     }
 }
 
-fn notice(cache: &Value, exe: &Path, installed_with: &str, theme: &Theme, color: bool) -> Option<String> {
-    let (channel, command) = channel_for(exe, installed_with);
-    let latest = cache["latest"][channel].as_str().filter(|v| is_newer(v, VERSION))?;
+fn update_header(latest: &str, theme: &Theme, color: bool) -> String {
     let bar = accent("▌", theme, color);
     let title = bold("Update available", color);
     let from = dim(&format!("{VERSION} →"), color);
     let to = bold(&accent(latest, theme, color), color);
-    Some(format!("{bar} {title}  {from} {to}\n{bar} {command}"))
+    format!("{bar} {title}  {from} {to}")
+}
+
+fn notice(cache: &Value, exe: &Path, installed_with: &str, theme: &Theme, color: bool) -> Option<String> {
+    let info = channel_for(exe, installed_with);
+    let latest = cache["latest"][info.channel].as_str().filter(|v| is_newer(v, VERSION))?;
+    let bar = accent("▌", theme, color);
+    let header = update_header(latest, theme, color);
+    let hint = if info.ephemeral {
+        String::new()
+    } else {
+        format!("  {}", dim("(run `ofch update`)", color))
+    };
+    Some(format!("{header}{hint}\n{bar} {}", info.command))
 }
 
 /// Print the notice once per run, if there is a newer version.
@@ -159,6 +261,294 @@ pub fn show(theme: &Theme, to_stdout: bool) {
     } else {
         eprintln!("\n{text}\n");
     }
+}
+
+fn is_cargo_target_dir(dir: &Path) -> bool {
+    dir.ends_with("target/debug") || dir.ends_with("target/release")
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".ofch-write-probe-{}", std::process::id()));
+    if fs::OpenOptions::new().write(true).create_new(true).open(&probe).is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+fn resolve_github_install_dir(exe: &Path) -> Option<PathBuf> {
+    if let Ok(custom) = env::var("OFCH_INSTALL_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(parent) = exe.parent() {
+        if !parent.as_os_str().is_empty() && !is_cargo_target_dir(parent) && is_dir_writable(parent) {
+            return Some(parent.to_path_buf());
+        }
+    }
+    env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("bin"))
+}
+
+fn run_command_inherited(program: &str, args: &[&str], extra_env: Option<(&str, &Path)>) -> Result<(), String> {
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(program).args(args);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = Command::new(program);
+        c.args(args);
+        c
+    };
+    if let Some((k, v)) = extra_env {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    let status = cmd.status().map_err(|e| format!("failed to run `{program}`: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        match status.code() {
+            Some(code) => Err(format!("exited with status {code}")),
+            None => Err("terminated by signal".to_string()),
+        }
+    }
+}
+
+/// Run the channel-appropriate installer. Returns the updated binary path when known (GitHub install).
+fn execute_install(info: &InstallChannel, exe: &Path, installed_with: &str) -> Result<Option<PathBuf>, String> {
+    match installed_with {
+        "npm" => run_command_inherited("npm", &["i", "-g", "@oneai-company/ofch@latest"], None).map(|()| None),
+        "bun" => run_command_inherited("bun", &["add", "-g", "@oneai-company/ofch@latest"], None).map(|()| None),
+        "pnpm" => run_command_inherited("pnpm", &["add", "-g", "@oneai-company/ofch@latest"], None).map(|()| None),
+        "pipx" => run_command_inherited("pipx", &["upgrade", "ofch"], None).map(|()| None),
+        "uv" => run_command_inherited("uv", &["tool", "upgrade", "ofch"], None).map(|()| None),
+        "pip" => {
+            if let Ok(py) = env::var("OFCH_PYTHON") {
+                let py = py.trim();
+                if !py.is_empty() {
+                    return run_command_inherited(py, &["-m", "pip", "install", "-U", "ofch"], None).map(|()| None);
+                }
+            }
+            run_command_inherited("pip", &["install", "-U", "ofch"], None).map(|()| None)
+        }
+        _ if info.channel == "crates" => run_command_inherited("cargo", &["install", "ofch"], None).map(|()| None),
+        _ => {
+            #[cfg(unix)]
+            {
+                let install_dir = resolve_github_install_dir(exe);
+                run_command_inherited(
+                    "sh",
+                    &["-c", info.command],
+                    install_dir.as_deref().map(|d| ("OFCH_INSTALL_DIR", d)),
+                )?;
+                Ok(install_dir.map(|d| d.join("ofch")))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = exe;
+                Err("Automatic updates via install.sh are only supported on macOS and Linux. Download the latest release from https://github.com/oneAI-company/ofch/releases".to_string())
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn try_restart_updated(restart_bin: Option<&Path>) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    crate::sandbox::clean_up();
+    let (bin, clear_installed_with) = match restart_bin.filter(|p| p.is_file()) {
+        Some(p) => (p.to_path_buf(), false),
+        None => (PathBuf::from("ofch"), true),
+    };
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut cmd = Command::new(&bin);
+    cmd.args(&args).env("OFCH_UPDATED_FROM", VERSION);
+    if clear_installed_with {
+        cmd.env_remove("OFCH_INSTALLED_WITH");
+    }
+    let err = cmd.exec();
+    Err(err.to_string())
+}
+
+#[cfg(not(unix))]
+fn try_restart_updated(_restart_bin: Option<&Path>) -> Result<(), String> {
+    Err("restart not supported on this platform".to_string())
+}
+
+fn perform_update(
+    info: &InstallChannel,
+    latest: &str,
+    exe: &Path,
+    installed_with: &str,
+    theme: &Theme,
+    allow_restart: bool,
+) -> bool {
+    let c = stdout_color();
+    let bar = accent("▌", theme, c);
+    println!("{bar} {}\n", dim(info.command, c));
+    match execute_install(info, exe, installed_with) {
+        Ok(restart_bin) => {
+            clear_snooze();
+            if allow_restart {
+                println!(
+                    "\n{} Updated to {} — restarting...\n",
+                    accent("✓", theme, c),
+                    bold(&accent(latest, theme, c), c),
+                );
+                let _ = io::stdout().flush();
+                if try_restart_updated(restart_bin.as_deref()).is_err() {
+                    println!(
+                        "{} Updated to {}. Restart {} to use the new version.\n",
+                        accent("✓", theme, c),
+                        bold(&accent(latest, theme, c), c),
+                        bold("ofch", c),
+                    );
+                }
+            } else {
+                println!(
+                    "\n{} Updated to {}. Restart {} (or run {}) to use the new version.\n",
+                    accent("✓", theme, c),
+                    bold(&accent(latest, theme, c), c),
+                    bold("ofch", c),
+                    bold("ofch -c", c),
+                );
+            }
+            true
+        }
+        Err(err) => {
+            println!(
+                "\n{} Update failed ({err}). Run manually:\n  {}\n",
+                red("✗", c),
+                info.command,
+            );
+            false
+        }
+    }
+}
+
+/// Interactive startup update dialog (Update now / Ask later). Never delays startup with a network call.
+pub fn prompt_if_available(theme: &Theme) {
+    if !ENABLED.load(Ordering::Relaxed) || SHOWN.load(Ordering::Relaxed) {
+        return;
+    }
+    if env::var("OFCH_UPDATED_FROM").is_ok_and(|v| !v.is_empty()) {
+        SHOWN.store(true, Ordering::Relaxed);
+        return;
+    }
+    let exe = env::current_exe().unwrap_or_default();
+    let with = env::var("OFCH_INSTALLED_WITH").unwrap_or_default();
+    let info = channel_for(&exe, &with);
+    let cache = read_cache();
+    let Some(latest) = cache["latest"][info.channel].as_str().filter(|v| is_newer(v, VERSION)) else {
+        return;
+    };
+    SHOWN.store(true, Ordering::Relaxed);
+
+    if is_snoozed(&cache, latest, now_ms()) {
+        return;
+    }
+
+    let c = stdout_color();
+    if info.ephemeral || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        if let Some(text) = notice(&cache, &exe, &with, theme, c) {
+            println!("{text}\n");
+        }
+        return;
+    }
+
+    println!("{}\n", update_header(latest, theme, c));
+    let items = vec![
+        MenuItem {
+            value: "update".into(),
+            label: "Update now".into(),
+            meta: info.short_action.into(),
+        },
+        MenuItem {
+            value: "later".into(),
+            label: "Ask later".into(),
+            meta: "Remind me tomorrow (or run /update)".into(),
+        },
+    ];
+    match select_menu("Update OFCH?", &items, Some("update"), theme).as_deref() {
+        Some("update") => {
+            perform_update(&info, latest, &exe, &with, theme, true);
+        }
+        Some("later") => {
+            save_snooze(latest, now_ms() + SNOOZE_MS);
+            println!("{}\n", dim("  Skipped for now — run /update anytime.", c));
+        }
+        _ => {
+            println!("{}\n", dim("  Skipped for now — run /update anytime.", c));
+        }
+    }
+}
+
+/// Interactive `/update` slash command and `ofch update` CLI subcommand.
+/// Always performs a fresh check against the update feed.
+pub fn run_update_command(theme: &Theme, allow_restart: bool) -> bool {
+    SHOWN.store(true, Ordering::Relaxed);
+    let c = stdout_color();
+    let exe = env::current_exe().unwrap_or_default();
+    let with = env::var("OFCH_INSTALLED_WITH").unwrap_or_default();
+    let info = channel_for(&exe, &with);
+
+    let is_tty = io::stdout().is_terminal();
+    if is_tty {
+        print!("{}", dim("  Checking for updates...", c));
+        let _ = io::stdout().flush();
+    }
+    let fetched = fetch_latest();
+    if is_tty {
+        print!("\r\x1b[2K");
+        let _ = io::stdout().flush();
+    }
+
+    let now = now_ms();
+    let Some(latest_map) = fetched else {
+        println!(
+            "{} Could not check for updates (network unreachable).\n{}\n",
+            amber("!", c),
+            dim(&format!("  Manual update: {}", info.command), c),
+        );
+        return false;
+    };
+    write_cache(now + INTERVAL_MS, latest_map.clone());
+
+    let Some(latest) = latest_map[info.channel].as_str() else {
+        println!(
+            "{} No version info published for channel `{}`.\n",
+            amber("!", c),
+            info.channel,
+        );
+        return false;
+    };
+    if !is_newer(latest, VERSION) {
+        clear_snooze();
+        println!(
+            "{} OFCH {} is already up to date.\n",
+            accent("✓", theme, c),
+            bold(&format!("v{VERSION}"), c),
+        );
+        return true;
+    }
+
+    println!("{}", update_header(latest, theme, c));
+    if info.ephemeral {
+        println!(
+            "{} Running via {}. Exit and run:\n  {}\n",
+            amber("!", c),
+            bold(&with, c),
+            info.command,
+        );
+        return true;
+    }
+    perform_update(&info, latest, &exe, &with, theme, allow_restart)
 }
 
 #[cfg(test)]
@@ -182,12 +572,14 @@ mod tests {
         let cache = json!({ "latest": { "crates": "99.0.0", "github": "98.0.0" } });
         let theme = find_theme("dark");
         let cargo = strip_ansi(&notice(&cache, Path::new("/Users/a/.cargo/bin/ofch"), "", &theme, true).unwrap());
-        assert!(cargo.contains("99.0.0") && cargo.contains("cargo install ofch"));
+        assert!(cargo.contains("99.0.0") && cargo.contains("cargo install ofch") && cargo.contains("ofch update"));
         let script = strip_ansi(&notice(&cache, Path::new("/Users/a/.local/bin/ofch"), "", &theme, true).unwrap());
-        assert!(script.contains("98.0.0") && script.contains("install.sh | sh"));
+        assert!(script.contains("98.0.0") && script.contains("install.sh | sh") && script.contains("ofch update"));
         let pypi = json!({ "latest": { "pypi": "97.0.0", "github": "98.0.0" } });
         let pipx = strip_ansi(&notice(&pypi, Path::new("/x/ofch/vendor/t/ofch"), "pipx", &theme, true).unwrap());
         assert!(pipx.contains("97.0.0") && pipx.contains("pipx upgrade ofch"));
+        let npx = strip_ansi(&notice(&json!({ "latest": { "npm": "96.0.0" } }), Path::new("/x/ofch"), "npx", &theme, true).unwrap());
+        assert!(npx.contains("96.0.0") && npx.contains("npx @oneai-company/ofch@latest") && !npx.contains("ofch update"));
     }
 
     #[test]
@@ -197,5 +589,47 @@ mod tests {
         assert!(notice(&json!({ "latest": { "github": VERSION } }), exe, "", &theme, false).is_none());
         assert!(notice(&json!({ "latest": { "npm": "99.0.0" } }), exe, "", &theme, false).is_none());
         assert!(notice(&Value::Null, exe, "", &theme, false).is_none());
+    }
+
+    #[test]
+    fn snooze_matches_version_and_expiry() {
+        let now = 1_000_000_000u64;
+        let cache = json!({
+            "snoozed_version": "0.7.0",
+            "snoozed_until_ms": now + 60_000,
+        });
+        assert!(is_snoozed(&cache, "0.7.0", now));
+        // A newer release breaks the snooze immediately.
+        assert!(!is_snoozed(&cache, "0.7.1", now));
+        // Expired snooze no longer suppresses the dialog.
+        assert!(!is_snoozed(&cache, "0.7.0", now + 60_000));
+        // Absurd far-future timestamp is ignored.
+        let bad = json!({
+            "snoozed_version": "0.7.0",
+            "snoozed_until_ms": now + SNOOZE_MS + 1,
+        });
+        assert!(!is_snoozed(&bad, "0.7.0", now));
+    }
+
+    #[test]
+    fn ephemeral_channels_are_marked_and_menu_actions_fit_80_cols() {
+        assert!(channel_for(Path::new("/x/ofch"), "npx").ephemeral);
+        assert!(channel_for(Path::new("/x/ofch"), "uvx").ephemeral);
+        for with in ["npm", "bun", "pnpm", "pipx", "uv", "pip", ""] {
+            let info = channel_for(Path::new("/usr/local/bin/ofch"), with);
+            assert!(!info.ephemeral, "{with}");
+            // "  ❯ 1. Update now  " is 19 columns; keep total well under 80 columns.
+            assert!(19 + info.short_action.len() <= 76, "too wide: {}", info.short_action);
+        }
+        let cargo = channel_for(Path::new("/Users/a/.cargo/bin/ofch"), "");
+        assert!(!cargo.ephemeral);
+        assert!(19 + cargo.short_action.len() <= 76);
+    }
+
+    #[test]
+    fn cargo_target_dirs_are_detected() {
+        assert!(is_cargo_target_dir(Path::new("/repo/target/debug")));
+        assert!(is_cargo_target_dir(Path::new("/repo/target/release")));
+        assert!(!is_cargo_target_dir(Path::new("/Users/a/.local/bin")));
     }
 }

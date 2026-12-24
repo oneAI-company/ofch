@@ -298,7 +298,7 @@ def cmd_run(prompt: str, *, model: str, effort: str, workspace: str, max_turns: 
 
 def main(argv: list[str] | None = None) -> int:
     args_in = list(sys.argv[1:] if argv is None else argv)
-    if any(a in ("-h", "--help", "-v", "--version") for a in args_in):
+    if any(a in ("-h", "--help", "-v", "--version") for a in args_in) or (args_in and args_in[0] == "update"):
         return _dispatch(args_in)
     update_check.start()
     try:
@@ -308,10 +308,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch(args_in: list[str]) -> int:
-    if args_in and args_in[0] in ("login", "logout", "status"):
+    if args_in and args_in[0] in ("login", "logout", "status", "update"):
         cmd = args_in[0]
         if cmd == "login":
             return cmd_login()
+        if cmd == "update":
+            return update_check.run_update()
         if cmd == "logout":
             p = session_path()
             if p.exists():
@@ -337,7 +339,7 @@ def _dispatch(args_in: list[str]) -> int:
     p.add_argument("-w", "--workspace", default=".", help="Workspace directory (default: cwd)")
     p.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS, help=f"Max turns (default: {DEFAULT_MAX_TURNS})")
     p.add_argument("--max-cost", type=float, default=None, help="Optional hard USD spend ceiling")
-    p.add_argument("prompt", nargs="*", help="Task prompt (or subcommand: login | logout | status)")
+    p.add_argument("prompt", nargs="*", help="Task prompt (or subcommand: login | logout | status | update)")
     ns = p.parse_args(args_in)
     prompt = " ".join(ns.prompt).strip()
     if not prompt:
