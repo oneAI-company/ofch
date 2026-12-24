@@ -86,11 +86,25 @@ fn run_mcp_login(name: &str, cfg: &Value, open: bool, quiet_without: bool, theme
     true
 }
 
+const MCP_USAGE: &str = "Usage: ofch mcp <list | add <name> <url|cmd> [args...] | remove <name> | login <name> [--no-browser] | logout <name> | tools <name> [tools or words] | call <name> <tool> [json]>";
+
 pub fn cmd_mcp(args: &[String], theme: &Theme) -> i32 {
     let c = stdout_color();
     let sub = args.first().map(|s| s.as_str()).unwrap_or("list");
     if matches!(sub, "-h" | "--help" | "help") {
-        println!("Usage: ofch mcp <list | add <name> <url|cmd> [args...] | remove <name> | login <name> [--no-browser] | logout <name> | tools <name> [tools or words] | call <name> <tool> [json]>");
+        println!("{MCP_USAGE}");
+        return 0;
+    }
+    // Support `ofch mcp <subcommand> --help` / `-h` cleanly (except after `add <name> <cmd>` where flags may belong to the stdio command).
+    let wants_sub_help = match sub {
+        "add" => args.get(1).is_some_and(|a| matches!(a.as_str(), "-h" | "--help")),
+        "list" | "remove" | "rm" | "login" | "logout" | "tools" | "call" => {
+            args.iter().skip(1).any(|a| matches!(a.as_str(), "-h" | "--help"))
+        }
+        _ => false,
+    };
+    if wants_sub_help {
+        println!("{MCP_USAGE}");
         return 0;
     }
     if let Some(code) = mcp_host::pass_on(args) {
@@ -98,6 +112,10 @@ pub fn cmd_mcp(args: &[String], theme: &Theme) -> i32 {
     }
     match sub {
         "list" => {
+            if args.len() > 1 {
+                eprintln!("{} Unknown option `{}` for `ofch mcp list`.\n{MCP_USAGE}", red("✗", c), args[1]);
+                return 2;
+            }
             let servers = mcp::load_servers();
             if servers.is_empty() {
                 println!("\n  {} No MCP servers configured in {}", dim("○", c), dim(&mcp::config_path().display().to_string(), c));
@@ -151,6 +169,10 @@ pub fn cmd_mcp(args: &[String], theme: &Theme) -> i32 {
             }
         }
         "remove" | "rm" if args.len() >= 2 => {
+            if args.len() > 2 {
+                eprintln!("{} Unexpected argument `{}` for `ofch mcp {sub}`.\n{MCP_USAGE}", red("✗", c), args[2]);
+                return 2;
+            }
             let name = &args[1];
             match mcp::remove_server(name) {
                 Ok(true) => {
@@ -168,6 +190,18 @@ pub fn cmd_mcp(args: &[String], theme: &Theme) -> i32 {
             }
         }
         "login" | "logout" if args.len() >= 2 => {
+            if sub == "logout" && args.len() > 2 {
+                eprintln!("{} Unexpected argument `{}` for `ofch mcp logout`.\n{MCP_USAGE}", red("✗", c), args[2]);
+                return 2;
+            }
+            if sub == "login" {
+                for extra in &args[2..] {
+                    if extra != "--no-browser" {
+                        eprintln!("{} Unknown option `{extra}` for `ofch mcp login`.\n{MCP_USAGE}", red("✗", c));
+                        return 2;
+                    }
+                }
+            }
             let name = &args[1];
             let servers = mcp::load_servers();
             let Some(cfg) = servers.get(name) else {
@@ -240,9 +274,13 @@ pub fn cmd_mcp(args: &[String], theme: &Theme) -> i32 {
                 }
             }
         }
+        "add" | "remove" | "rm" | "login" | "logout" | "tools" | "call" => {
+            eprintln!("{} Missing required arguments for `ofch mcp {sub}`.\n{MCP_USAGE}", red("✗", c));
+            2
+        }
         _ => {
-            println!("Usage: ofch mcp <list | add <name> <url|cmd> [args...] | remove <name> | login <name> [--no-browser] | logout <name> | tools <name> [tools or words] | call <name> <tool> [json]>");
-            0
+            eprintln!("{} Unknown MCP subcommand `{sub}`.\n{MCP_USAGE}", red("✗", c));
+            2
         }
     }
 }
@@ -257,6 +295,11 @@ struct AcpSession {
     prompts: Vec<Arc<AtomicBool>>,
 }
 
+enum AcpMsg {
+    Request(Value, Arc<AtomicBool>),
+    ParseError(String),
+}
+
 /// `run_prompt(session_id, cwd, prompt, cancel)` runs one prompt to completion. Stdin is read on
 /// its own thread so that `session/cancel` is seen while a prompt is running.
 pub fn run_acp_bridge<F>(default_cwd: PathBuf, mut run_prompt: F)
@@ -264,11 +307,23 @@ where
     F: FnMut(&str, &Path, &str, Arc<AtomicBool>) -> Result<(String, f64), String>,
 {
     let sessions: Arc<Mutex<HashMap<String, AcpSession>>> = Arc::new(Mutex::new(HashMap::new()));
-    let (tx, rx) = mpsc::channel::<(Value, Arc<AtomicBool>)>();
+    let (tx, rx) = mpsc::channel::<AcpMsg>();
     let reader_sessions = sessions.clone();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            let Ok(req) = serde_json::from_str::<Value>(line.trim()) else { continue };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let req = match serde_json::from_str::<Value>(trimmed) {
+                Ok(v) => v,
+                Err(e) => {
+                    if tx.send(AcpMsg::ParseError(format!("Parse error: {e}"))).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+            };
             let method = req["method"].as_str().unwrap_or("");
             let session_id = req.pointer("/params/sessionId").and_then(|v| v.as_str()).unwrap_or("");
             let cancel = Arc::new(AtomicBool::new(false));
@@ -279,14 +334,27 @@ where
                     _ => {}
                 }
             }
-            if tx.send((req, cancel)).is_err() {
+            if tx.send(AcpMsg::Request(req, cancel)).is_err() {
                 break;
             }
         }
     });
 
     let mut stdout = std::io::stdout();
-    for (req, cancel) in rx {
+    for msg in rx {
+        let (req, cancel) = match msg {
+            AcpMsg::ParseError(message) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": message }
+                });
+                let _ = writeln!(stdout, "{err_resp}");
+                let _ = stdout.flush();
+                continue;
+            }
+            AcpMsg::Request(req, cancel) => (req, cancel),
+        };
         let id = req.get("id").cloned().unwrap_or(Value::Null);
         let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));

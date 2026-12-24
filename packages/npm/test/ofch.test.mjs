@@ -366,3 +366,135 @@ test("Ctrl+C in the question stops the turn, and at the prompt it ends the progr
   assert.deepEqual([s.requests.length, fs.existsSync(s.at("project/made"))], [1, false]);
   assert.deepEqual(answers(s.savedSessions()[0]).map((a) => a[1]), [130, 130]);
 }, noTerminal);
+
+test("vertex/* models route via Vertex AI (never anthropic or GEMINI_API_KEY), member WIF is detected, and logout revokes server-side", async (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ofch-npm-parity-")));
+  const at = (...parts) => path.join(dir, ...parts);
+  for (const d of ["config/ofch", "data/cli-sessions", "project", "tmp", "bin"]) {
+    fs.mkdirSync(at(d), { recursive: true });
+  }
+
+  // Fake `gcloud` script returning a predictable token and project
+  const fakeGcloud = at("bin/gcloud");
+  fs.writeFileSync(
+    fakeGcloud,
+    '#!/bin/sh\nif [ "$1" = "auth" ]; then echo "ya29.fake-vertex-tok"; else echo "demo-vertex-proj"; fi\n',
+    { mode: 0o755 },
+  );
+
+  const seenSteps = [];
+  const seenLogouts = [];
+  const server = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    if (req.url === "/api/v1/agent/step") {
+      seenSteps.push({ headers: req.headers, body: JSON.parse(body) });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(answer("Vertex ok.")));
+      return;
+    }
+    if (req.url === "/api/v1/auth/logout") {
+      seenLogouts.push({ method: req.method, headers: req.headers, body });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  const api = `http://127.0.0.1:${server.address().port}`;
+
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1. Member sanitized WIF (no `project` field) + gemini-only Org Vault test
+  const runNode = (args, extraEnv = {}) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [CLIENT, ...args], {
+        cwd: at("project"),
+        env: {
+          PATH: `${at("bin")}:${process.env.PATH}`,
+          HOME: dir,
+          XDG_CONFIG_HOME: at("config"),
+          ONEAI_OFCH_HOME: at("data"),
+          TMPDIR: at("tmp"),
+          OFCH_API_URL: api,
+          OFCH_NO_UPDATE_CHECK: "1",
+          TERM: "dumb",
+          ...extraEnv,
+        },
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8").on("data", (d) => (stdout += d));
+      child.stderr.setEncoding("utf8").on("data", (d) => (stderr += d));
+      child.on("close", (code) => resolve({ code, stdout, stderr }));
+      child.stdin.end();
+    });
+
+  // Sanitized member WIF (wif_configured: true, no project) must show `vertex` in `ofch account`
+  fs.writeFileSync(
+    at("config/ofch/session.json"),
+    JSON.stringify({
+      api_url: "http://127.0.0.1:1", // OFCH_API_URL env var must override this
+      token: "tok-member-123",
+      signing_key: "sign-secret-abc",
+      user: { email: "dev@acme.dev", role: "member", org_id: "o1" },
+      org: {
+        id: "o1",
+        name: "Acme",
+        providers: {
+          vertex: { enabled: true, wif_configured: true, sa_configured: false },
+        },
+      },
+    }),
+  );
+  const acct = await runNode(["account"]);
+  assert.equal(acct.code, 0, acct.stderr);
+  assert.match(acct.stdout, /Org Vault:\s+.*vertex/, acct.stdout);
+  assert.ok(acct.stdout.includes(api), `OFCH_API_URL should override session.json api_url: ${acct.stdout}`);
+
+  // 2. vertex/claude-sonnet-4-6 with GEMINI_API_KEY + Org Vault gemini-only must route via Vertex AI (not anthropic/gemini)
+  fs.writeFileSync(
+    at("config/ofch/session.json"),
+    JSON.stringify({
+      api_url: api,
+      token: "tok-member-123",
+      signing_key: "sign-secret-abc",
+      user: { email: "dev@acme.dev", role: "member", org_id: "o1" },
+      org: {
+        id: "o1",
+        name: "Acme",
+        providers: {
+          gemini: { enabled: true, key_configured: true },
+          vertex: { enabled: false },
+        },
+      },
+    }),
+  );
+  const stepOut = await runNode(["exec", "-m", "vertex/claude-sonnet-4-6", "hello"], {
+    GEMINI_API_KEY: "AIzaSyShouldNotBeUsedForVertex",
+    ANTHROPIC_API_KEY: "sk-ant-should-not-be-used-for-vertex",
+    VERTEX_PROJECT: "demo-vertex-proj",
+  });
+  assert.equal(stepOut.code, 0, stepOut.stderr);
+  assert.equal(seenSteps.length, 1);
+  assert.equal(seenSteps[0].headers["x-oneai-byok-provider"], "vertex");
+  assert.equal(seenSteps[0].headers["x-oneai-byok-project"], "demo-vertex-proj");
+  assert.equal(seenSteps[0].headers["x-oneai-byok-key"], "ya29.fake-vertex-tok");
+  assert.equal(seenSteps[0].body.use_org_managed, false);
+
+  // 3. `ofch logout` calls server-side POST /api/v1/auth/logout with Bearer + HMAC headers and deletes session.json
+  const outLogout = await runNode(["logout"]);
+  assert.equal(outLogout.code, 0, outLogout.stderr);
+  assert.equal(fs.existsSync(at("config/ofch/session.json")), false, "session.json should be deleted");
+  assert.equal(seenLogouts.length, 1, "logout should call POST /api/v1/auth/logout");
+  assert.equal(seenLogouts[0].method, "POST");
+  assert.equal(seenLogouts[0].headers.authorization, "Bearer tok-member-123");
+  assert.ok(seenLogouts[0].headers["x-oneai-timestamp"], "missing HMAC timestamp");
+  assert.ok(seenLogouts[0].headers["x-oneai-nonce"], "missing HMAC nonce");
+  assert.ok(seenLogouts[0].headers["x-oneai-signature"], "missing HMAC signature");
+});

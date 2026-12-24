@@ -55,6 +55,86 @@ fn path_for(exe: &Path, path: &OsStr) -> Option<OsString> {
     env::join_paths([exe.parent()?.to_path_buf()].into_iter().chain(env::split_paths(path))).ok()
 }
 
+/// Safe minimal allowlist of parent environment variables forwarded into sandboxed commands.
+/// Credential / API-key variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`,
+/// `AWS_*`, `GITHUB_TOKEN`, `GH_TOKEN`, `STRIPE_*`, `GOOGLE_APPLICATION_CREDENTIALS`, `ONEAI_*`, etc.)
+/// are never inherited.
+const SAFE_SANDBOX_ENV_EXACT: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "COLORTERM",
+    "NO_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "FORCE_COLOR",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "COLUMNS",
+    "LINES",
+    "PWD",
+    "SHLVL",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "CI",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+    "VOLTA_HOME",
+    "NVM_DIR",
+    "FNM_DIR",
+    "GOPATH",
+    "GOROOT",
+    "GOMODCACHE",
+    "GOCACHE",
+    "VIRTUAL_ENV",
+    "CONDA_DEFAULT_ENV",
+    "CONDA_PREFIX",
+    "PYENV_ROOT",
+    "PNPM_HOME",
+    "BUN_INSTALL",
+    "DENO_DIR",
+    "JAVA_HOME",
+    "ANDROID_HOME",
+    "SDKROOT",
+    "CC",
+    "CXX",
+    "CFLAGS",
+    "CXXFLAGS",
+    "LDFLAGS",
+    "PKG_CONFIG_PATH",
+    "MANPATH",
+    "INFOPATH",
+];
+
+fn is_safe_sandbox_env_key(key: &str) -> bool {
+    SAFE_SANDBOX_ENV_EXACT.contains(&key)
+        || key.starts_with("LC_")
+        || key.starts_with("XDG_")
+}
+
+fn apply_sandbox_env(cmd: &mut Command) {
+    cmd.env_clear();
+    for (k, v) in env::vars_os() {
+        if k.to_str().is_some_and(is_safe_sandbox_env_key) {
+            cmd.env(&k, &v);
+        }
+    }
+    // npm stops when it cannot read ~/.npmrc, even for `npm test`
+    cmd.env("NPM_CONFIG_USERCONFIG", "/dev/null");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("PYTHONUNBUFFERED", "1");
+}
+
 /// `program`, behind the sandbox if `wrap` is not empty.
 pub fn command(program: &str, wrap: &[String]) -> Command {
     let mut cmd = match wrap.split_first() {
@@ -67,10 +147,7 @@ pub fn command(program: &str, wrap: &[String]) -> Command {
                 // Ctrl+C in the terminal would only end Bubblewrap, and the command in it would go on. So we stop both.
                 std::os::unix::process::CommandExt::process_group(&mut c, 0);
             }
-            if env::var_os("NPM_CONFIG_USERCONFIG").is_none() {
-                // npm stops when it cannot read ~/.npmrc, even for `npm test`
-                c.env("NPM_CONFIG_USERCONFIG", "/dev/null");
-            }
+            apply_sandbox_env(&mut c);
             c
         }
         None => Command::new(program),
@@ -81,6 +158,77 @@ pub fn command(program: &str, wrap: &[String]) -> Command {
         cmd.env("PATH", path);
     }
     cmd
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_env_allowlist_blocks_secrets_and_keeps_safe_vars() {
+        for safe in ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "XDG_CONFIG_HOME", "COLORTERM", "NO_COLOR", "RUSTUP_HOME"] {
+            assert!(is_safe_sandbox_env_key(safe), "should allow {safe}");
+        }
+        for secret in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "BEDROCK_API_KEY",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "STRIPE_API_KEY",
+            "STRIPE_SECRET_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "ONEAI_API_KEY",
+            "ONEAI_OFCH_HOME",
+            "OFCH_API_URL",
+            "VERTEX_PROJECT",
+            "NPM_TOKEN",
+            "DATABASE_URL",
+        ] {
+            assert!(!is_safe_sandbox_env_key(secret), "must block {secret}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandboxed_command_clears_inherited_secret_env_vars() {
+        // Use a harmless wrapper (`env`) so this test verifies `command()`'s env_clear() allowlist
+        // unconditionally on any Unix host (even inside nested sandboxes).
+        env::set_var("ANTHROPIC_API_KEY", "sk-ant-test-secret-do-not-inherit");
+        env::set_var("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+        env::set_var("GITHUB_TOKEN", "ghp_testSecretToken1234567890");
+        env::set_var("STRIPE_API_KEY", "sk_live_test_secret_12345");
+        env::set_var("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/fake-sa.json");
+        env::set_var("ONEAI_SECRET_TEST", "oneai-secret-value");
+
+        let wrap = vec!["env".to_string()];
+        let out = command("bash", &wrap)
+            .args(["-c", "env"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        for leaked in [
+            "ANTHROPIC_API_KEY",
+            "sk-ant-test-secret-do-not-inherit",
+            "AWS_SECRET_ACCESS_KEY",
+            "wJalrXUtnFEMI",
+            "GITHUB_TOKEN",
+            "ghp_testSecretToken",
+            "STRIPE_API_KEY",
+            "sk_live_test_secret",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "ONEAI_SECRET_TEST",
+        ] {
+            assert!(!text.contains(leaked), "sandboxed child inherited secret `{leaked}`:\n{text}");
+        }
+        assert!(text.contains("PATH="), "PATH must be kept:\n{text}");
+        assert!(text.contains("NPM_CONFIG_USERCONFIG=/dev/null"), "npmrc guard must be kept:\n{text}");
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]
