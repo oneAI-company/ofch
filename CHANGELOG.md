@@ -2,6 +2,11 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.5
+
+- Local keys and Vertex ADC now fetch models live
+- New Gemini, Claude, OpenAI and Bedrock models appear live
+
 ## 0.6.4
 
 - Smoothly animate the update banner wave in the Mac app
