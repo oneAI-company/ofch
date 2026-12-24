@@ -2,6 +2,11 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.6
+
+- Spend caps are now optional and off by default
+- Long command output is saved to a file instead of cut off
+
 ## 0.6.5
 
 - Local keys and Vertex ADC now fetch models live
