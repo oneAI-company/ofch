@@ -15,7 +15,7 @@ import readline from "node:readline";
 import { spawn, spawnSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 
-const VERSION = "0.6.13";
+const VERSION = "0.6.14";
 const DEFAULT_API_URL = "https://ofch.oneai.company";
 const DEFAULT_MODEL = "gemini-4-neon";
 const DEFAULT_MAX_TURNS = 40;
