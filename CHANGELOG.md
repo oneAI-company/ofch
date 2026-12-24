@@ -2,6 +2,13 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.11
+
+- Revoke sessions on server during ofch logout and /logout
+- Fix member Org Vault and Vertex WIF provider detection
+- Harden Desktop sandbox, upload guards and loopback health
+- Polish CLI diagnostics, atomic config writes and UI labels
+
 ## 0.6.10
 
 - Anthropic Claude models on Vertex AI now appear live
