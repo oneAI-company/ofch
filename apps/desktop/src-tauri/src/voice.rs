@@ -13,7 +13,6 @@ use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::{SinkExt, StreamExt};
 use rustls::RootCertStore;
 use serde_json::{json, Value};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -193,35 +192,7 @@ impl VoiceRelay {
             }
         }
 
-        let acct_clone = acct_key.clone();
-        let token = tokio::task::spawn_blocking(move || -> Result<String, String> {
-            let gcloud = find_gcloud_bin().ok_or_else(|| {
-                "gcloud CLI not found in PATH or /opt/homebrew/bin. Install Google Cloud SDK or use GEMINI_API_KEY."
-                    .to_string()
-            })?;
-            let mut cmd = Command::new(&gcloud);
-            cmd.args(["auth", "print-access-token"]);
-            if !acct_clone.is_empty() {
-                cmd.arg(format!("--account={acct_clone}"));
-            }
-            let out = cmd
-                .output()
-                .map_err(|e| format!("Failed invoking gcloud: {e}"))?;
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                return Err(format!(
-                    "gcloud auth print-access-token failed: {}",
-                    if stderr.is_empty() { "check gcloud login" } else { &stderr }
-                ));
-            }
-            let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if tok.is_empty() {
-                return Err("Empty access token returned by gcloud".into());
-            }
-            Ok(tok)
-        })
-        .await
-        .map_err(|e| format!("Token task join error: {e}"))??;
+        let token = crate::transport::resolve_local_gcp_access_token(&acct_key).await?;
 
         if let Ok(mut g) = self.vertex_token_cache.lock() {
             *g = (
@@ -520,20 +491,6 @@ pub fn sanitize_close_code(code: u16) -> u16 {
     } else {
         u16::from(CloseCode::Error)
     }
-}
-
-fn find_gcloud_bin() -> Option<String> {
-    for bin in ["/opt/homebrew/bin/gcloud", "/usr/local/bin/gcloud", "gcloud"] {
-        if Command::new(bin)
-            .arg("--version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-        {
-            return Some(bin.to_string());
-        }
-    }
-    None
 }
 
 fn resolve_api_key(settings: &Value, override_key: Option<&str>) -> String {
