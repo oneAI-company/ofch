@@ -1,6 +1,6 @@
 [package]
 name = "oneai-harness"
-version = "0.6.6"
+version = "0.6.7"
 description = "One AI Harness — Compiled thin local executor for One AI Company"
 authors = ["One AI Company"]
 edition = "2021"

@@ -2,6 +2,11 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.7
+
+- Vertex AI works without gcloud via ADC or service account
+- Faster local GCP auth with a 40-minute token cache
+
 ## 0.6.6
 
 - Spend caps are now optional and off by default
