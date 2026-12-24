@@ -27,11 +27,11 @@ use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -44,7 +44,14 @@ use ui::{
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_MAX_TURNS: usize = 40;
+/// Cap for user-attached `@file` blocks and piped stdin.
 const MAX_OUTPUT_CHARS: usize = 12_000;
+/// Wire transport cap for bash tool outputs sent to the hosted optimization engine.
+const MAX_BASH_OUTPUT_CHARS: usize = 128_000;
+/// Spill full redacted bash output to a local temp file above this size so the agent can `sed`/`rg` omitted lines.
+const SPILL_OUTPUT_THRESHOLD_CHARS: usize = 16_000;
+
+static SPILL_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 struct SlashCmd {
     cmd: &'static str,
@@ -149,6 +156,24 @@ pub fn sign_request(method: &str, req_path: &str, body: &[u8], signing_key: &str
     ofch_core::signing::sign_request(method, req_path, body, signing_key)
 }
 
+fn spill_long_output(redacted: &str) -> Option<String> {
+    if redacted.chars().count() <= SPILL_OUTPUT_THRESHOLD_CHARS {
+        return None;
+    }
+    let seq = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = env::temp_dir().join(format!("ofch-out-{}-{seq}.log", process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&path).ok()?;
+    f.write_all(redacted.as_bytes()).ok()?;
+    Some(path.to_string_lossy().into_owned())
+}
+
 fn truncate_middle(text: &str, max_chars: usize) -> String {
     if text.is_empty() {
         return "(no output)".to_string();
@@ -239,13 +264,13 @@ struct McpDoor<'a> {
     ask: &'a mut dyn FnMut(&Change) -> bool,
 }
 
-fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBool, wrap: &[String], mut mcp: Option<McpDoor>) -> (i32, String) {
+fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBool, wrap: &[String], mut mcp: Option<McpDoor>) -> (i32, String, Option<String>) {
     let timeout_s = match timeout_s {
         Some(t) if t > 0.0 => t.clamp(5.0, 300.0) as u64,
         _ => DEFAULT_BASH_TIMEOUT_S,
     };
     if cancel.load(Ordering::Relaxed) {
-        return (130, "[cancelled]".to_string());
+        return (130, "[cancelled]".to_string(), None);
     }
     // Use non-login `bash -c` so user ~/.profile warnings never pollute tool stderr
     let mut cmd = sandbox::command("bash", wrap);
@@ -260,7 +285,7 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
         .spawn();
     let mut child = match spawned {
         Ok(c) => c,
-        Err(err) => return (1, format!("Failed to execute bash: {err}")),
+        Err(err) => return (1, format!("Failed to execute bash: {err}"), None),
     };
     let detached = Arc::new(AtomicBool::new(false));
     let (t_out, out_buf) = spawn_pipe_reader(child.stdout.take(), detached.clone());
@@ -316,14 +341,16 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
     if !stderr.is_empty() {
         parts.push(format!("[stderr]\n{stderr}"));
     }
-    let mut output = truncate_middle(&redact_secrets(&parts.join("\n")), MAX_OUTPUT_CHARS);
+    let redacted = redact_secrets(&parts.join("\n"));
+    let log_path = spill_long_output(&redacted);
+    let mut output = truncate_middle(&redacted, MAX_BASH_OUTPUT_CHARS);
     if let Some(n) = if wrap.is_empty() { None } else { sandbox::after_command() } {
         output = format!("{output}\n{n}");
     }
     if let Some(n) = note {
         output = format!("{output}\n{n}");
     }
-    (code, output)
+    (code, output, log_path)
 }
 
 /// Whether `command` spells out this change, with its parameters.
@@ -1302,7 +1329,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                     !matches!(choice, ConfirmChoice::Skip)
                 };
                 let door = || mcp_host.as_ref().map(|host| (host, &questions));
-                let (mut code, mut output) =
+                let (mut code, mut output, mut log_path) =
                     run_bash(cmd, &opts.workspace, timeout, &cancel, wrap, door().map(|(host, questions)| McpDoor { host, questions, ask: &mut ask }));
                 let blocked = if code != 0 && !wrap.is_empty() { detect_sandbox_credential_denial(cmd, code, &output) } else { None };
                 if let Some((path, reason)) = blocked {
@@ -1321,7 +1348,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                     } else {
                         opts.trust = matches!(choice, ConfirmChoice::ApproveAll);
                         trusted.store(opts.trust, Ordering::Relaxed);
-                        (code, output) =
+                        (code, output, log_path) =
                             run_bash(cmd, &opts.workspace, timeout, &cancel, &[], door().map(|(host, questions)| McpDoor { host, questions, ask: &mut ask }));
                     }
                 }
@@ -1347,10 +1374,14 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 }
                 let tail: String = output.chars().rev().take(2000).collect::<String>().chars().rev().collect();
                 last_tool = json!({ "tool": "bash", "command": cmd, "exit_code": code, "output": tail });
+                let mut fr_resp = json!({ "exit_code": code, "output": format!("{output}\n{plain_hud}") });
+                if let Some(lp) = log_path {
+                    fr_resp["log_path"] = json!(lp);
+                }
                 fn_responses.push(json!({
                     "functionResponse": {
                         "name": "bash",
-                        "response": { "exit_code": code, "output": format!("{output}\n{plain_hud}") }
+                        "response": fr_resp
                     }
                 }));
             } else if name == "view_image" {
@@ -2158,7 +2189,7 @@ mod tests {
         let marker = env::temp_dir().join(format!("ofch-to-{}", make_session_id()));
         let t = Instant::now();
         let cmd = format!("echo hi; (sleep 7; touch '{}') ; true", marker.display());
-        let (code, out) = run_bash(&cmd, Path::new("."), Some(1.0), &never, &[], None);
+        let (code, out, _) = run_bash(&cmd, Path::new("."), Some(1.0), &never, &[], None);
         assert_eq!(code, 124);
         assert!(out.contains("hi") && out.contains("timed out after 5s"), "{out}");
         assert!(t.elapsed() < Duration::from_secs(7));
@@ -2171,7 +2202,7 @@ mod tests {
     fn run_bash_does_not_wait_for_background_children_and_can_be_cancelled() {
         let flag = Arc::new(AtomicBool::new(false));
         let t = Instant::now();
-        let (code, out) = run_bash("sleep 12 & echo up; echo e >&2", Path::new("."), None, &flag, &[], None);
+        let (code, out, _) = run_bash("sleep 12 & echo up; echo e >&2", Path::new("."), None, &flag, &[], None);
         assert!(code == 0 && out.starts_with("up\n[stderr]\ne"), "{out}");
         assert!(t.elapsed() < Duration::from_secs(5));
 
@@ -2183,6 +2214,19 @@ mod tests {
         let t = Instant::now();
         assert_eq!(run_bash("sleep 12", Path::new("."), None, &flag, &[], None).0, 130);
         assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn large_bash_output_passes_up_to_128k_and_spills_full_log_above_16k() {
+        let small = "a".repeat(12_000);
+        assert!(spill_long_output(&small).is_none());
+
+        let medium = "b".repeat(30_000);
+        assert_eq!(truncate_middle(&medium, MAX_BASH_OUTPUT_CHARS).len(), 30_000);
+        let lp = spill_long_output(&medium).expect("30KB output should spill to temp log");
+        let saved = std::fs::read_to_string(&lp).expect("spilled log should be readable");
+        assert_eq!(saved.len(), 30_000);
+        let _ = std::fs::remove_file(&lp);
     }
 
     #[test]

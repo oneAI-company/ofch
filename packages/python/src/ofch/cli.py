@@ -27,6 +27,7 @@ DEFAULT_API_URL = "https://ofch.oneai.company"
 DEFAULT_MODEL = "gemini-4-neon"
 DEFAULT_MAX_TURNS = 40
 MAX_OUTPUT_CHARS = 12_000
+MAX_BASH_OUTPUT_CHARS = 128_000
 
 
 def api_base_url() -> str:
@@ -123,7 +124,7 @@ def run_bash(command: str, cwd: Path, timeout_s: int = 60) -> tuple[int, str]:
     stdout = out.decode("utf-8", errors="replace")
     stderr = err.decode("utf-8", errors="replace")
     chunks = [stdout, f"[stderr]\n{stderr}" if stderr else "", note]
-    return rc, truncate_middle("\n".join(c for c in chunks if c).strip())
+    return rc, truncate_middle("\n".join(c for c in chunks if c).strip(), MAX_BASH_OUTPUT_CHARS)
 
 
 def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
