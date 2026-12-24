@@ -2,6 +2,12 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.2
+
+- Model list now shows only models your keys can reach
+- Onboarding checks for an active plan before key setup
+- Model list refreshes right after saving a provider key
+
 ## 0.6.1
 
 - Linux on ARM has the full CLI, with sandbox, skills and MCP
