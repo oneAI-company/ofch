@@ -2,6 +2,12 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.16
+
+- New desktop threads start on the latest default branch
+- Worktrees fetch origin/main without touching local edits
+- Clean local threads fast-forward to main automatically
+
 ## 0.6.15
 
 - Harden macOS and Linux sandboxes against .git and env leaks
