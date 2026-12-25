@@ -929,6 +929,12 @@ fn interactive_prompt_exits_cleanly_on_pty_master_close_without_spinning() {
         return;
     }
     let s = Setup::new(vec![answer("Done.")]);
+    // Avoid cold-starting a host-installed `gcloud` Python CLI under parallel CI load on slow runners.
+    let bin_dir = s.dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let noop_gcloud = bin_dir.join("gcloud");
+    fs::write(&noop_gcloud, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&noop_gcloud, fs::Permissions::from_mode(0o755)).unwrap();
     let script = r#"
 import fcntl, os, pty, select, struct, subprocess, sys, termios, time
 master, slave = pty.openpty()
@@ -937,7 +943,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
 proc = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
 os.close(slave)
 buf = b""
-deadline = time.time() + 10
+deadline = time.time() + 20
 while time.time() < deadline:
     r, _, _ = select.select([master], [], [], 0.1)
     if r:
@@ -964,12 +970,14 @@ except subprocess.TimeoutExpired:
 sys.exit(0 if time.time() - t0 < 4.0 else 98)
 "#;
     let program = s.ofch(&[]);
+    let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
     let out = Command::new("python3")
         .args(["-c", script])
         .arg(program.get_program())
         .current_dir(s.dir.join("project"))
         .env_clear()
         .envs(program.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .env("PATH", &path_env)
         .env("TERM", "xterm")
         .output()
         .unwrap();
