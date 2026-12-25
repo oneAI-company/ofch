@@ -2,6 +2,13 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.15
+
+- Harden macOS and Linux sandboxes against .git and env leaks
+- Isolate Desktop sessions, browser auth, git ops, and TLS
+- Verify CLI updates and release builds with SHA-256 and pins
+- Fail closed without a sandbox and harden npm/Python CLIs
+
 ## 0.6.14
 
 - New desktop threads now default to Auto effort
