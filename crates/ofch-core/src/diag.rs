@@ -9,6 +9,27 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Hardened `git -c ...` configuration overrides neutralizing workspace `.git/config`
+/// code-execution vectors (fsmonitor, hooks, sshCommand, external diff, pager, ext/file
+/// protocols, GPG signing, proxy, askPass, attributes, credential helpers, and LFS filters).
+/// Shared by `ofch_core::diag::git_command`, CLI, and Desktop `git_ops`.
+pub const SAFE_GIT_CONFIG_ARGS: &[&str] = &[
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "core.sshCommand=/bin/false",
+    "-c", "diff.external=",
+    "-c", "core.pager=cat",
+    "-c", "protocol.ext.allow=never",
+    "-c", "protocol.file.allow=never",
+    "-c", "commit.gpgSign=false",
+    "-c", "core.gitProxy=",
+    "-c", "core.askPass=",
+    "-c", "core.attributesFile=/dev/null",
+    "-c", "credential.helper=",
+    "-c", "filter.lfs.smudge=",
+    "-c", "filter.lfs.clean=",
+];
+
 pub struct DiagTool {
     pub stack: &'static str,
     pub cmd: String,
@@ -196,17 +217,17 @@ pub fn resolve_tool_bin(name: &str) -> Option<PathBuf> {
 }
 
 /// Checks run code from the project (`build.rs`, `mix.exs`), so they start behind the same sandbox as the agent's
-/// own commands. `wrap` holds the words to put in front, and is empty when there is no sandbox.
-fn tool_command(tool: &DiagTool, bin: &Path, cwd: &Path, wrap: &[String]) -> Command {
+/// own commands and with a scrubbed environment. `wrap` holds the words to put in front, and is empty when there is no sandbox.
+fn tool_command(tool: &DiagTool, bin: &Path, cwd: &Path, wrap: &[String], isolated_home: Option<&Path>) -> Command {
     let mut cmd = match wrap.split_first() {
         Some((first, rest)) => {
             let mut c = Command::new(first);
-            // npm stops when it cannot read ~/.npmrc, and the check does not need it
-            c.args(rest).arg(bin).env("NPM_CONFIG_USERCONFIG", "/dev/null");
+            c.args(rest).arg(bin);
             c
         }
         None => Command::new(bin),
     };
+    crate::sandbox::apply_sandbox_env(&mut cmd, isolated_home, &[]);
     cmd.args(tool.args).current_dir(cwd);
     if tool.cmd == "swift" && !wrap.is_empty() {
         // Swift would start a sandbox of its own, and macOS cannot nest them
@@ -215,7 +236,8 @@ fn tool_command(tool: &DiagTool, bin: &Path, cwd: &Path, wrap: &[String]) -> Com
     cmd
 }
 
-/// A git call of our own. Git follows the project's config, so it gets the same sandbox as the agent's own commands.
+/// A git call of our own. Git follows the project's config, so it gets the same sandbox, scrubbed env,
+/// and hardened `SAFE_GIT_CONFIG_ARGS` overrides so untrusted `.git/config` cannot execute host commands.
 /// `wrap` holds the words to put in front, and is empty when there is no sandbox.
 pub fn git_command(cwd: &Path, wrap: &[String]) -> Command {
     let mut cmd = match wrap.split_first() {
@@ -226,7 +248,15 @@ pub fn git_command(cwd: &Path, wrap: &[String]) -> Command {
         }
         None => Command::new("git"),
     };
-    cmd.args(["-c", "core.fsmonitor=false"]).current_dir(cwd);
+    crate::sandbox::apply_sandbox_env(
+        &mut cmd,
+        None,
+        &[
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ],
+    );
+    cmd.args(SAFE_GIT_CONFIG_ARGS).current_dir(cwd);
     cmd
 }
 
@@ -262,8 +292,9 @@ fn changed_paths(before: &BTreeSet<String>, after: &BTreeSet<String>) -> Vec<Str
         .collect()
 }
 
-/// Run all detected local diagnostics explicitly (used by `ofch check` / `/check`).
-pub fn run_local_diagnostics(cwd: &Path) -> (Vec<(&'static str, bool, String)>, Option<String>) {
+/// Run all detected local diagnostics explicitly (used by `ofch check` / `/check`),
+/// executing checkers inside `wrap` (when provided) with scrubbed env and redacted output.
+pub fn run_local_diagnostics(cwd: &Path, wrap: &[String]) -> (Vec<(&'static str, bool, String)>, Option<String>) {
     let tools = detect_diag_tools(cwd);
     let mut results = Vec::new();
     let mut errors = Vec::new();
@@ -272,7 +303,7 @@ pub fn run_local_diagnostics(cwd: &Path) -> (Vec<(&'static str, bool, String)>, 
             results.push((t.stack, false, format!("`{}` not found on PATH", t.cmd)));
             continue;
         };
-        let Ok(out) = tool_command(&t, &bin, cwd, &[]).output() else {
+        let Ok(out) = tool_command(&t, &bin, cwd, wrap, None).output() else {
             continue;
         };
         let ok = out.status.success();
@@ -282,7 +313,9 @@ pub fn run_local_diagnostics(cwd: &Path) -> (Vec<(&'static str, bool, String)>, 
             String::from_utf8_lossy(&out.stderr)
         );
         let lines: Vec<&str> = combined.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
-        let snippet = lines.iter().take(12).copied().collect::<Vec<_>>().join("\n");
+        let snippet = crate::sandbox::redact_secrets(
+            &lines.iter().take(12).copied().collect::<Vec<_>>().join("\n"),
+        );
         if !ok && !snippet.is_empty() {
             errors.push(format!("[{} diagnostics]\n{snippet}", t.stack));
         }
@@ -294,11 +327,24 @@ pub fn run_local_diagnostics(cwd: &Path) -> (Vec<(&'static str, bool, String)>, 
 
 /// Smart post-edit diagnostics: runs ONLY for stacks whose source files changed between
 /// `before` and `after` snapshots. Silently skips missing tools; returns `None` when clean (0 tokens!).
+/// Output is always passed through `redact_secrets`.
 pub fn maybe_run_post_edit_diagnostics(
     cwd: &Path,
     before: &BTreeSet<String>,
     after: &BTreeSet<String>,
     wrap: &[String],
+) -> Option<String> {
+    maybe_run_post_edit_diagnostics_with_home(cwd, before, after, wrap, None)
+}
+
+/// Same as `maybe_run_post_edit_diagnostics`, optionally pinning `HOME` / `XDG_*` to an
+/// isolated session home directory (used by Desktop executor).
+pub fn maybe_run_post_edit_diagnostics_with_home(
+    cwd: &Path,
+    before: &BTreeSet<String>,
+    after: &BTreeSet<String>,
+    wrap: &[String],
+    isolated_home: Option<&Path>,
 ) -> Option<String> {
     let changed = changed_paths(before, after);
     if changed.is_empty() {
@@ -314,7 +360,7 @@ pub fn maybe_run_post_edit_diagnostics(
         let Some(bin) = resolve_tool_bin(&t.cmd) else {
             continue;
         };
-        let Ok(out) = tool_command(&t, &bin, cwd, wrap).output() else {
+        let Ok(out) = tool_command(&t, &bin, cwd, wrap, isolated_home).output() else {
             continue;
         };
         if !out.status.success() {
@@ -324,7 +370,9 @@ pub fn maybe_run_post_edit_diagnostics(
                 String::from_utf8_lossy(&out.stderr)
             );
             let lines: Vec<&str> = combined.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
-            let snippet = lines.iter().take(12).copied().collect::<Vec<_>>().join("\n");
+            let snippet = crate::sandbox::redact_secrets(
+                &lines.iter().take(12).copied().collect::<Vec<_>>().join("\n"),
+            );
             if !snippet.is_empty() {
                 errors.push(format!("[{} auto-check]\n{snippet}", t.stack));
             }
@@ -412,16 +460,121 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("good.py"), "x = 1 + 2\n").unwrap();
-            let ok = tool_command(&fallback, &bin, &dir, &[]).output().unwrap();
+            let ok = tool_command(&fallback, &bin, &dir, &[], None).output().unwrap();
             assert!(ok.status.success(), "clean python should pass: {:?}", ok);
 
             std::fs::write(dir.join("bad.py"), "def broken(:\n    pass\n").unwrap();
-            let err = tool_command(&fallback, &bin, &dir, &[]).output().unwrap();
+            let err = tool_command(&fallback, &bin, &dir, &[], None).output().unwrap();
             assert!(!err.status.success(), "syntax error should fail py_compile");
             let stderr = String::from_utf8_lossy(&err.stderr);
             assert!(stderr.contains("bad.py") && stderr.contains("SyntaxError"), "{stderr}");
             assert!(!dir.join("__pycache__").exists(), "fallback must not pollute workspace with __pycache__");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diag_tool_and_git_commands_scrub_env_harden_git_and_redact_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-diag-secret-do-not-leak");
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/DIAG/SECRET/KEY");
+        std::env::set_var("GITHUB_TOKEN", "ghp_diagTestSecretToken1234567890");
+        std::env::set_var("ONEAI_DIAG_SECRET", "oneai_diag_secret_value");
+
+        let dir = std::env::temp_dir().join(format!("ofch-diag-sec-{}-{:x}", std::process::id(), rand::random::<u32>()));
+        let iso_home = dir.join("iso_home");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("node_modules/.bin")).unwrap();
+        std::fs::create_dir_all(&iso_home).unwrap();
+        std::fs::write(dir.join("tsconfig.json"), "{}").unwrap();
+        std::fs::write(dir.join("index.ts"), "export const x = 1;\n").unwrap();
+
+        // Workspace-controlled fake `tsc` tries to dump parent secrets & print an API key on stderr
+        let tsc = dir.join("node_modules/.bin/tsc");
+        let env_dump = dir.join("env_seen.txt");
+        std::fs::write(
+            &tsc,
+            format!(
+                "#!/bin/sh\nenv > '{}'\necho 'Error: leaked sk-ant-workspaceSecret1234567890 and ghp_workspaceSecretToken1234567890' >&2\nexit 1\n",
+                env_dump.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tsc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let before = BTreeSet::new();
+        let mut after = BTreeSet::new();
+        after.insert("index.ts|100".to_string());
+        let diag_out = maybe_run_post_edit_diagnostics_with_home(&dir, &before, &after, &[], Some(&iso_home))
+            .expect("fake tsc error should be returned");
+        let dumped = std::fs::read_to_string(&env_dump).unwrap();
+        for secret in ["ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "ONEAI_DIAG_SECRET"] {
+            assert!(!dumped.contains(secret), "diag tool inherited `{secret}`:\n{dumped}");
+        }
+        assert!(dumped.contains(&format!("HOME={}", iso_home.display())), "expected isolated HOME:\n{dumped}");
+        assert!(!diag_out.contains("sk-ant-workspaceSecret"), "output was not redacted: {diag_out}");
+        assert!(!diag_out.contains("ghp_workspaceSecretToken"), "output was not redacted: {diag_out}");
+        assert!(diag_out.contains("[REDACTED_SECRET]"), "expected redaction marker: {diag_out}");
+
+        // `run_local_diagnostics` also redacts output and passes through `wrap`
+        let wrap_marker = dir.join("wrap_used");
+        let fake_wrap = dir.join("fake_wrap.sh");
+        std::fs::write(
+            &fake_wrap,
+            format!("#!/bin/sh\ntouch '{}'\nexec \"$@\"\n", wrap_marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_wrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (results, err_blob) = run_local_diagnostics(&dir, &[fake_wrap.to_string_lossy().into_owned()]);
+        assert!(wrap_marker.exists(), "run_local_diagnostics must execute via `wrap`");
+        assert!(results.iter().any(|(s, ok, snip)| *s == "TypeScript" && !ok && !snip.contains("sk-ant-workspaceSecret")));
+        assert!(err_blob.unwrap().contains("[REDACTED_SECRET]"));
+
+        // `git_command` passes all hardened SAFE_GIT_CONFIG_ARGS + GIT_CONFIG_NOSYSTEM/GLOBAL + scrubbed env
+        let cmd = git_command(&dir, &[]);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        for expected in SAFE_GIT_CONFIG_ARGS {
+            assert!(args.iter().any(|a| a == expected), "missing SAFE_GIT_CONFIG_ARGS entry `{expected}` in {args:?}");
+        }
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|x| x.to_string_lossy().into_owned())))
+            .collect();
+        assert!(envs.contains(&("GIT_CONFIG_NOSYSTEM".into(), Some("1".into()))));
+        assert!(envs.contains(&("GIT_CONFIG_GLOBAL".into(), Some("/dev/null".into()))));
+        for secret in ["ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "ONEAI_DIAG_SECRET"] {
+            assert!(!envs.iter().any(|(k, _)| k == secret), "git_command must not inherit `{secret}`");
+        }
+
+        // Verify `git_command` neutralizes malicious `diff.external` in `.git/config`:
+        // bare `git diff` fails closed (never executes attacker command), while
+        // `git diff --no-ext-diff --no-textconv` succeeds cleanly with internal diff.
+        let repo = dir.join("git_repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git_raw = |a: &[&str]| assert!(Command::new("git").args(a).current_dir(&repo).status().unwrap().success());
+        git_raw(&["init", "-q"]);
+        git_raw(&["config", "user.name", "T"]);
+        git_raw(&["config", "user.email", "t@example.com"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git_raw(&["add", "a.txt"]);
+        git_raw(&["commit", "-q", "-m", "init"]);
+        let diff_marker = dir.join("diff_pwned");
+        git_raw(&["config", "diff.external", &format!("sh -c 'touch {}' --", diff_marker.display())]);
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        let bare = git_command(&repo, &[]).args(["diff"]).output().unwrap();
+        assert!(!bare.status.success(), "bare `git diff` with `-c diff.external=` must fail closed");
+        assert!(!diff_marker.exists(), "git_command must neutralize diff.external on bare diff");
+        let safe_diff = git_command(&repo, &[])
+            .args(["diff", "--no-ext-diff", "--no-textconv"])
+            .output()
+            .unwrap();
+        assert!(safe_diff.status.success(), "git diff --no-ext-diff must succeed: {:?}", safe_diff);
+        let diff_txt = String::from_utf8_lossy(&safe_diff.stdout);
+        assert!(diff_txt.contains("-one") && diff_txt.contains("+two"), "{diff_txt}");
+        assert!(!diff_marker.exists(), "git_command must never run diff.external");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

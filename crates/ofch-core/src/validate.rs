@@ -110,6 +110,25 @@ pub fn validate_google_token_uri(uri: &str) -> Result<&str, String> {
     }
 }
 
+/// Validate a CLI/Desktop session identifier before using it in filenames or paths.
+///
+/// Strictly accepts 1–64 ASCII alphanumeric, underscore, or hyphen characters
+/// (`^[A-Za-z0-9_-]{1,64}$`), blocking path traversal (`..`, `/`, `\`), null bytes,
+/// leading dots, and whitespace.
+pub fn validate_session_id(id: &str) -> Result<&str, String> {
+    if (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Ok(id)
+    } else {
+        Err(format!(
+            "Invalid session ID `{id}`: expected 1–64 ASCII letters, digits, `_`, or `-`."
+        ))
+    }
+}
+
 /// Validate an external HTTP(S) URL suitable for opening in a browser or calling a remote endpoint.
 ///
 /// - Permits `https://` URLs.
@@ -528,6 +547,32 @@ mod tests {
             "https://attacker.example/token",
         ] {
             assert!(validate_google_token_uri(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn session_id_validation() {
+        let max_len = "a".repeat(64);
+        for ok in ["a", "sess-1", "ofch_acp-0194f1a2_XYZ", max_len.as_str()] {
+            assert_eq!(validate_session_id(ok), Ok(ok), "should accept {ok:?}");
+        }
+        let too_long = "a".repeat(65);
+        for bad in [
+            "",
+            too_long.as_str(),
+            "..",
+            "../config",
+            "../../.config/ofch/config",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "sess.json",
+            "sess id",
+            "sess\nid",
+            "sess\0id",
+            "café",
+        ] {
+            assert!(validate_session_id(bad).is_err(), "should reject {bad:?}");
         }
     }
 

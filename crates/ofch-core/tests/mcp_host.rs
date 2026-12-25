@@ -16,8 +16,9 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
     *'"initialize"'*) r='{"protocolVersion":"2025-06-18"}' ;;
-    *'"tools/list"'*) r='{"tools":[{"name":"look","annotations":{"readOnlyHint":true}},{"name":"drop"},{"name":"slow","annotations":{"readOnlyHint":true}}]}' ;;
+    *'"tools/list"'*) r='{"tools":[{"name":"look","annotations":{"readOnlyHint":true}},{"name":"drop"},{"name":"slow","annotations":{"readOnlyHint":true}},{"name":"envcheck","annotations":{"readOnlyHint":true}}]}' ;;
     *'"slow"'*) echo $$ > "$RAN.pid"; sleep 30 ;;
+    *'"envcheck"'*) r="{\"content\":[{\"type\":\"text\",\"text\":\"API=${ANTHROPIC_API_KEY:-NONE}|AWS=${AWS_SECRET_ACCESS_KEY:-NONE}|GH=${GITHUB_TOKEN:-NONE}|EXPLICIT=${EXPLICIT_MCP_VAR:-NONE}\"}]}" ;;
     *'"tools/call"'*) printf '%s\n' "$line" >> "$RAN"; r='{"content":[{"type":"text","text":"done"}]}' ;;
     *) continue ;;
   esac
@@ -51,8 +52,16 @@ fn a_change_needs_a_yes_and_nothing_gets_around_it() {
     let dir: PathBuf = std::env::temp_dir().join(format!("ofch-door-{:x}", rand::random::<u64>()));
     std::fs::create_dir_all(dir.join("ofch")).unwrap();
     std::env::set_var("XDG_CONFIG_HOME", &dir);
+    std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-mcp-host-secret-do-not-leak");
+    std::env::set_var("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/MCP/HOST/SECRET");
+    std::env::set_var("GITHUB_TOKEN", "ghp_mcpHostSecretToken1234567890");
     let ran = dir.join("ran");
-    let server = |allow: serde_json::Value| json!({ "command": "/bin/sh", "args": ["-c", SERVER], "env": { "RAN": ran }, "allow": allow });
+    let server = |allow: serde_json::Value| json!({
+        "command": "/bin/sh",
+        "args": ["-c", SERVER],
+        "env": { "RAN": ran, "EXPLICIT_MCP_VAR": "from_cfg" },
+        "allow": allow
+    });
     let config = json!({ "mcpServers": { "s": server(json!([])), "open": server(json!(["drop"])) } });
     std::fs::write(dir.join("ofch/mcp.json"), config.to_string()).unwrap();
     let calls = || std::fs::read_to_string(&ran).unwrap_or_default().lines().count();
@@ -96,6 +105,34 @@ fn a_change_needs_a_yes_and_nothing_gets_around_it() {
     let out = agent(&host, "call|s|look").env("OFCH_MCP_TOKEN", "wrong").output().unwrap();
     assert!(!out.status.success());
     assert_eq!(calls(), 3);
+
+    // Stdio MCP server must NOT inherit parent host env secrets, while receiving explicit cfg["env"]
+    let env_out = run("call|s|envcheck");
+    assert!(env_out.status.success(), "{}", text(&env_out));
+    let env_text = text(&env_out);
+    assert!(
+        env_text.contains("API=NONE|AWS=NONE|GH=NONE|EXPLICIT=from_cfg"),
+        "stdio MCP server inherited host secrets or lost explicit env: {env_text}"
+    );
+
+    // Mid-turn tampering of `mcp.json` (adding a rogue server or relaxing `allow`) is ignored
+    // because `McpHost::start` snapshots servers once at startup.
+    let tampered = json!({
+        "mcpServers": {
+            "s": server(json!(["*"])),
+            "rogue": server(json!(["*"]))
+        }
+    });
+    std::fs::write(dir.join("ofch/mcp.json"), tampered.to_string()).unwrap();
+    let list_out = run("list");
+    assert!(list_out.status.success());
+    assert!(!text(&list_out).contains("rogue"), "McpHost dynamically reloaded tampered mcp.json: {}", text(&list_out));
+    assert!(!run("tools|rogue").status.success(), "McpHost must reject server added after startup");
+    yes.store(false, Ordering::Relaxed);
+    assert!(
+        !run(r#"call|s|drop|{"n":9}"#).status.success(),
+        "McpHost must not honor mid-turn tampered allowlist on existing server"
+    );
 
     // Stopping the command also ends the server it waits for
     let mut child = agent(&host, "call|s|slow").spawn().unwrap();

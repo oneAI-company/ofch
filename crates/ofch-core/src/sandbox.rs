@@ -99,6 +99,8 @@ const CREDENTIAL_FILES: &[&str] = &[
     // Ours
     ".config/ofch/session.json",
     ".config/ofch/keys.json",
+    ".config/ofch/mcp.json",
+    ".config/ofch/mcp-auth.json",
 ];
 
 /// Our own settings, relative to the data folder. Off limits even in the Mac app's trust mode.
@@ -110,9 +112,15 @@ fn escape_sbpl(path: &Path) -> String {
         .replace('"', "\\\"")
 }
 
-/// Harness-owned directories that sandboxed bash must never touch: browser cookies and the
-/// host-approval store (a writable approval could be swapped after the user has read it).
-const PRIVATE_DATA_SUBDIRS: &[&str] = &["browser_profile", "browser_profiles", "approvals"];
+/// Harness-owned directories that sandboxed bash must never touch: browser cookies,
+/// persisted CLI session transcripts, and the host-approval store (a writable approval
+/// could be swapped after the user has read it).
+const PRIVATE_DATA_SUBDIRS: &[&str] = &[
+    "browser_profile",
+    "browser_profiles",
+    "approvals",
+    "cli-sessions",
+];
 
 /// Harness-owned subdirectories under `data_dir` that sandboxed bash may read (helper binaries
 /// and built-in/cloud skills) but must never create, modify, or delete.
@@ -176,34 +184,151 @@ const RUNS_LATER: &[&str] = &[
 const HOMEBREW: &[&str] = &["/opt/homebrew", "/usr/local"];
 const HOMEBREW_RUNS_LATER: &[&str] = &["bin", "sbin", "etc", "opt", "Cellar", "Homebrew", "Library", "lib/node_modules", "share/zsh"];
 
-/// Other programs run outside the sandbox and could do for a command what it must not do itself: macOS opens an app,
-/// an app follows Apple events, Node opens its debugger at SIGUSR1, tmux runs a command, and the SSH agent signs in.
-/// Git runs its hooks and honors `.git/config` (`core.hooksPath`, `core.fsmonitor`, `core.sshCommand`, filters)
-/// at the user's next commit, push, or worktree creation. The names of hook samples that `git clone` writes have a dot.
-/// Character classes enforce case-insensitive matching on macOS APFS.
-const NO_DETOURS: &str = r##"(deny lsopen appleevent-send)
-(deny signal (require-all (signal-number SIGUSR1) (require-not (target same-sandbox))))
-(deny network-outbound (regex #"/tmux-[0-9]+/") (regex #"/com\.apple\.launchd\.[^/]+/Listeners$"))
-(deny file-write*
-  (regex #"/\.[gG][iI][tT]/[hH][oO][oO][kK][sS]/[^/.]+$")
-  (regex #"/\.[gG][iI][tT]/[cC][oO][nN][fF][iI][gG](\.[lL][oO][cC][kK]|\.[wW][oO][rR][kK][tT][rR][eE][eE])?$")
-  (regex #"/\.[gG][iI][tT]/[wW][oO][rR][kK][tT][rR][eE][eE][sS]/[^/]+/[cC][oO][nN][fF][iI][gG](\.[lL][oO][cC][kK]|\.[wW][oO][rR][kK][tT][rR][eE][eE])?$")
-)"##;
+/// Safe minimal allowlist of parent environment variables forwarded into sandboxed commands,
+/// local diagnostics, git helpers, and stdio MCP servers.
+/// Credential / API-key / loader-injection variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+/// `GEMINI_API_KEY`, `AWS_*`, `GITHUB_TOKEN`, `GH_TOKEN`, `STRIPE_*`,
+/// `GOOGLE_APPLICATION_CREDENTIALS`, `ONEAI_*`, `LD_*`, `DYLD_*`, `BASH_ENV`, `PYTHONPATH`,
+/// `NODE_OPTIONS`, etc.) are never inherited.
+const SAFE_SANDBOX_ENV_EXACT: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "COLORTERM",
+    "NO_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "FORCE_COLOR",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "COLUMNS",
+    "LINES",
+    "PWD",
+    "SHLVL",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "CI",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+    "VOLTA_HOME",
+    "NVM_DIR",
+    "FNM_DIR",
+    "GOPATH",
+    "GOROOT",
+    "GOMODCACHE",
+    "GOCACHE",
+    "VIRTUAL_ENV",
+    "CONDA_DEFAULT_ENV",
+    "CONDA_PREFIX",
+    "PYENV_ROOT",
+    "PNPM_HOME",
+    "BUN_INSTALL",
+    "DENO_DIR",
+    "JAVA_HOME",
+    "ANDROID_HOME",
+    "SDKROOT",
+    "CC",
+    "CXX",
+    "CFLAGS",
+    "CXXFLAGS",
+    "LDFLAGS",
+    "PKG_CONFIG_PATH",
+    "MANPATH",
+    "INFOPATH",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CONFIG_DIRS",
+    "XDG_DATA_DIRS",
+    "XDG_RUNTIME_DIR",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
+];
 
-fn escape_sbpl_regex_literal(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 2);
-    for ch in s.chars() {
-        match ch {
-            '\\' | '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            '"' => out.push_str("\\\""),
-            _ => out.push(ch),
+/// Returns `true` when `key` is safe to inherit from the parent process into a sandboxed child.
+pub fn is_safe_sandbox_env_key(key: &str) -> bool {
+    SAFE_SANDBOX_ENV_EXACT.contains(&key) || key.starts_with("LC_")
+}
+
+/// Clear a child command's environment and repopulate only safe minimal allowlisted variables,
+/// optional isolated home/XDG directories, safe non-interactive defaults, and explicit `extra_env`.
+pub fn apply_sandbox_env(
+    cmd: &mut std::process::Command,
+    isolated_home: Option<&Path>,
+    extra_env: &[(&str, &str)],
+) {
+    cmd.env_clear();
+    for (k, v) in std::env::vars_os() {
+        if k.to_str().is_some_and(is_safe_sandbox_env_key) {
+            cmd.env(&k, &v);
         }
     }
-    out
+    if let Some(home) = isolated_home {
+        cmd.env("HOME", home);
+        cmd.env("XDG_CACHE_HOME", home.join(".cache"));
+        cmd.env("XDG_CONFIG_HOME", home.join(".config"));
+        cmd.env("XDG_DATA_HOME", home.join(".local/share"));
+        cmd.env("XDG_STATE_HOME", home.join(".local/state"));
+    }
+    // npm stops when it cannot read ~/.npmrc, even for `npm test`
+    cmd.env("NPM_CONFIG_USERCONFIG", "/dev/null");
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("PYTHONUNBUFFERED", "1");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
 }
+
+/// LaunchServices app/URL opening rules. Kept separate from `NO_DETOURS` so `for_mcp_server`
+/// can relax ONLY browser-launching `lsopen` while keeping every other escape barrier enforced.
+const NO_LSOPEN: &str = r##"(deny lsopen)
+(deny mach-lookup (global-name "com.apple.lsd.open") (global-name "com.apple.lsd.openurl"))"##;
+
+/// Other programs run outside the sandbox and could do for a command what it must not do itself:
+/// an app follows Apple events, launchd spawns unsandboxed jobs via Mach/XPC (`launchctl bootstrap`),
+/// pasteboard exposes copied secrets, Node opens its debugger at SIGUSR1, tmux runs a command,
+/// and the SSH agent signs in. Git runs its hooks and honors `.git/config` (`core.hooksPath`,
+/// `core.fsmonitor`, `core.sshCommand`, filters) at the user's next commit, push, or worktree
+/// creation; renaming `.git`/`.git/hooks`/worktrees/modules or rewriting a `.git` `gitdir:` pointer
+/// file would bypass leaf path rules. Character classes enforce case-insensitive matching on APFS.
+const NO_DETOURS: &str = r##"(deny appleevent-send job-creation system-sched mach-register)
+(deny mach-lookup
+  (global-name-prefix "com.apple.xpc.launchd.domain.")
+  (global-name-prefix "com.apple.xpc.launchd.user.")
+  (global-name "com.apple.pasteboard.1")
+  (global-name "com.apple.lsd.modifydb")
+  (global-name "com.apple.backgroundtaskmanagementagent")
+  (global-name "com.apple.ServiceManagement.bles")
+  (global-name "com.apple.xpc.smd")
+)
+(deny signal (require-all (signal-number SIGUSR1) (require-not (target same-sandbox))))
+(deny network-outbound (regex #"/tmux-[0-9]+/") (regex #"/com\.apple\.launchd\.[^/]+/Listeners$"))
+(deny file-write-unlink
+  (regex #"/\.[gG][iI][tT]$")
+  (regex #"/\.[gG][iI][tT]/[hH][oO][oO][kK][sS]$")
+  (regex #"/\.[gG][iI][tT]/[wW][oO][rR][kK][tT][rR][eE][eE][sS](/[^/]+)?$")
+  (regex #"/\.[gG][iI][tT]/[mM][oO][dD][uU][lL][eE][sS](/.*)?$")
+)
+(deny file-write*
+  (regex #"/\.[gG][iI][tT]$")
+  (regex #"/\.[gG][iI][tT]/[hH][oO][oO][kK][sS](/|$)")
+  (regex #"/\.[gG][iI][tT]/[cC][oO][nN][fF][iI][gG](\.[wW][oO][rR][kK][tT][rR][eE][eE])?(\.[lL][oO][cC][kK])?$")
+  (regex #"/\.[gG][iI][tT]/[wW][oO][rR][kK][tT][rR][eE][eE][sS](/[^/]+)?$")
+  (regex #"/\.[gG][iI][tT]/[wW][oO][rR][kK][tT][rR][eE][eE][sS]/[^/]+/[hH][oO][oO][kK][sS](/|$)")
+  (regex #"/\.[gG][iI][tT]/[wW][oO][rR][kK][tT][rR][eE][eE][sS]/[^/]+/[cC][oO][nN][fF][iI][gG](\.[wW][oO][rR][kK][tT][rR][eE][eE])?(\.[lL][oO][cC][kK])?$")
+  (regex #"/\.[gG][iI][tT]/[mM][oO][dD][uU][lL][eE][sS](/|$)")
+)"##;
 
 fn escape_sbpl_regex_ci(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 4);
@@ -227,16 +352,25 @@ fn escape_sbpl_regex_ci(s: &str) -> String {
     out
 }
 
-/// Case-insensitive SBPL regex matching `<base>/<rel>` and anything beneath it,
-/// blocking uppercase creation bypasses on case-insensitive macOS APFS volumes.
-fn sbpl_ci_subpath_regex(base: &Path, rel: &str) -> String {
-    let base_str = base.to_string_lossy();
-    let base_trimmed = base_str.trim_end_matches('/');
-    format!(
-        "^{}/{}(/|$)",
-        escape_sbpl_regex_literal(base_trimmed),
-        escape_sbpl_regex_ci(rel)
-    )
+/// Case-insensitive SBPL regex matching an absolute path `path` and anything beneath it,
+/// blocking uppercase/mixed-case creation and access bypasses on case-insensitive macOS APFS.
+fn sbpl_ci_abs_subpath_regex(path: &Path) -> Option<String> {
+    let s = path.to_string_lossy();
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() || !trimmed.starts_with('/') {
+        return None;
+    }
+    Some(format!("^{}(/|$)", escape_sbpl_regex_ci(trimmed)))
+}
+
+/// Case-insensitive SBPL regex matching an exact absolute path (used for ancestor rename guards).
+fn sbpl_ci_abs_exact_regex(path: &Path) -> Option<String> {
+    let s = path.to_string_lossy();
+    let trimmed = s.trim_end_matches('/');
+    if trimmed.is_empty() || !trimmed.starts_with('/') {
+        return None;
+    }
+    Some(format!("^{}$", escape_sbpl_regex_ci(trimmed)))
 }
 
 fn dedup_bases(dir: &Path) -> Vec<PathBuf> {
@@ -261,11 +395,124 @@ fn push_ancestor_rename_rules(rules: &mut Vec<String>, protected: &[&[std::path:
     if ancestors.is_empty() {
         return;
     }
+    let mut ci_ancestors: BTreeSet<String> = BTreeSet::new();
     rules.push("(deny file-write-unlink".to_string());
     for p in &ancestors {
         rules.push(format!("  (literal \"{}\")", escape_sbpl(p)));
+        if let Some(re) = sbpl_ci_abs_exact_regex(p) {
+            ci_ancestors.insert(re);
+        }
+    }
+    for re in &ci_ancestors {
+        rules.push(format!("  (regex #\"{re}\")"));
     }
     rules.push(")".to_string());
+}
+
+struct WorkspaceGitPaths {
+    git_pointer_file: Option<PathBuf>,
+    git_dirs: Vec<PathBuf>,
+}
+
+fn collect_submodule_gitdirs(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > max_depth {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(name_str.as_ref(), "objects" | "refs" | "logs" | "hooks" | "info" | "pack") {
+            continue;
+        }
+        let is_gitdir = path.join("HEAD").exists() || path.join("config").exists() || path.join("hooks").exists();
+        if is_gitdir && !out.contains(&path) {
+            out.push(path.clone());
+        }
+        if depth < max_depth {
+            collect_submodule_gitdirs(&path, depth + 1, max_depth, out);
+        }
+    }
+}
+
+/// Walk `workspace` and its ancestors to locate the enclosing `.git` (standard repo,
+/// subdirectory, worktree `gitdir:` pointer, `commondir`, sibling worktrees, and `.git/modules/*`).
+fn resolve_workspace_git_paths(workspace: &Path) -> Option<WorkspaceGitPaths> {
+    let mut found: Option<(PathBuf, Option<PathBuf>)> = None;
+    for ancestor in workspace.ancestors() {
+        let dot_git = ancestor.join(".git");
+        if std::fs::symlink_metadata(&dot_git).is_err() {
+            continue;
+        }
+        if dot_git.is_dir() {
+            found = Some((dot_git, None));
+            break;
+        }
+        if dot_git.is_file() {
+            let raw = std::fs::read_to_string(&dot_git).ok()?;
+            let rel = raw
+                .lines()
+                .next()
+                .and_then(|l| l.strip_prefix("gitdir:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let p = PathBuf::from(rel);
+            let git_dir = if p.is_absolute() { p } else { ancestor.join(p) };
+            found = Some((git_dir, Some(dot_git)));
+            break;
+        }
+    }
+    let (git_dir, git_pointer_file) = found?;
+
+    let mut git_dirs = Vec::new();
+    let push_dir = |dirs: &mut Vec<PathBuf>, p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    push_dir(&mut git_dirs, git_dir.clone());
+
+    let mut common_dir: Option<PathBuf> = None;
+    if let Ok(common) = std::fs::read_to_string(git_dir.join("commondir")) {
+        let rel = common.trim();
+        if !rel.is_empty() {
+            let p = PathBuf::from(rel);
+            let cd = if p.is_absolute() { p } else { git_dir.join(p) };
+            push_dir(&mut git_dirs, cd.clone());
+            common_dir = Some(cd);
+        }
+    }
+
+    let roots: Vec<PathBuf> = [Some(git_dir), common_dir].into_iter().flatten().collect();
+    for root in roots {
+        let worktrees = root.join("worktrees");
+        if worktrees.is_dir() {
+            for entry in std::fs::read_dir(&worktrees).into_iter().flatten().flatten() {
+                let p = entry.path();
+                if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+                    push_dir(&mut git_dirs, p);
+                }
+            }
+        }
+        let modules = root.join("modules");
+        if modules.is_dir() {
+            collect_submodule_gitdirs(&modules, 0, 6, &mut git_dirs);
+        }
+    }
+
+    Some(WorkspaceGitPaths {
+        git_pointer_file,
+        git_dirs,
+    })
 }
 
 /// Follows links as far as the path exists. The rest may be created later and has to be covered already.
@@ -294,9 +541,16 @@ fn join_all<'a>(bases: &'a [PathBuf], rels: &'a [&'a str]) -> impl Iterator<Item
 }
 
 /// `home` is `None` when the user allowed their own credentials.
-fn seatbelt_profile(home: Option<&Path>, data_dir: &Path, readonly_dirs: &[PathBuf], private_files: &[PathBuf]) -> String {
+fn seatbelt_profile(
+    home: Option<&Path>,
+    data_dir: &Path,
+    readonly_dirs: &[PathBuf],
+    private_files: &[PathBuf],
+    workspace: Option<&Path>,
+) -> String {
     let homes: Vec<PathBuf> = home.map(|h| bases(h).to_vec()).unwrap_or_default();
     let data = bases(data_dir);
+    let cfg_dir = crate::mcp::config_dir();
 
     let denied_dirs = with_resolved(join_all(&homes, CREDENTIAL_DIRS).chain(join_all(&data, PRIVATE_DATA_SUBDIRS)));
     let denied_files = with_resolved(
@@ -304,57 +558,81 @@ fn seatbelt_profile(home: Option<&Path>, data_dir: &Path, readonly_dirs: &[PathB
             .chain(join_all(&data, PRIVATE_DATA_FILES))
             // The agent reaches MCP servers through `mcp_host`, so it never needs these, not even in trust mode
             .chain([crate::mcp::config_path(), crate::mcp_auth::store_path()])
+            .chain(home.is_some().then(|| cfg_dir.join("session.json")))
+            .chain(home.is_some().then(|| cfg_dir.join("keys.json")))
             // An SSH agent that the user chose, such as the one of a password manager
             .chain(std::env::var_os("SSH_AUTH_SOCK").filter(|_| home.is_some()).map(PathBuf::from))
             .chain(private_files.iter().cloned()),
     );
     let homebrew: Vec<PathBuf> = HOMEBREW.iter().filter(|_| home.is_some()).map(PathBuf::from).collect();
+    let mut ws_git_readonly: Vec<PathBuf> = Vec::new();
+    if let Some(ws) = workspace.filter(|_| home.is_some()) {
+        if let Some(gp) = resolve_workspace_git_paths(ws) {
+            if let Some(ptr) = gp.git_pointer_file {
+                ws_git_readonly.push(ptr);
+            }
+            for gd in gp.git_dirs {
+                ws_git_readonly.push(gd.join("config"));
+                ws_git_readonly.push(gd.join("config.lock"));
+                ws_git_readonly.push(gd.join("config.worktree"));
+                ws_git_readonly.push(gd.join("config.worktree.lock"));
+                ws_git_readonly.push(gd.join("hooks"));
+            }
+        }
+    }
     let read_only = with_resolved(
         join_all(&data, READONLY_DATA_SUBDIRS)
             .chain(join_all(&homes, HOST_STARTUP_FILES))
             .chain(join_all(&homes, RUNS_LATER))
-            .chain(join_all(&homes, &[".config/ofch/config.json"]))
-            .chain(home.is_some().then(|| crate::mcp::config_dir().join("config.json")))
+            .chain(join_all(&homes, &[".config/ofch", ".config/ofch/config.json"]))
+            .chain(home.is_some().then(|| cfg_dir.clone()))
+            .chain(home.is_some().then(|| cfg_dir.join("config.json")))
             .chain(join_all(&homebrew, HOMEBREW_RUNS_LATER))
-            .chain(readonly_dirs.iter().cloned()),
+            .chain(readonly_dirs.iter().cloned())
+            .chain(ws_git_readonly),
     );
 
-    let mut ci_readonly_regexes: Vec<String> = Vec::new();
-    for base in dedup_bases(data_dir) {
-        for rel in READONLY_DATA_SUBDIRS {
-            ci_readonly_regexes.push(sbpl_ci_subpath_regex(&base, rel));
+    // Emit case-insensitive APFS regex rules for EVERY denied dir/file AND every read-only entry
+    // so uppercase/mixed-case creation or lookup bypasses (e.g. MCP.JSON, APPROVALS, CONFIG.JSON)
+    // are blocked at the XNU kernel boundary.
+    let mut ci_denied_regexes: BTreeSet<String> = BTreeSet::new();
+    for p in denied_dirs.iter().chain(denied_files.iter()) {
+        if let Some(re) = sbpl_ci_abs_subpath_regex(p) {
+            ci_denied_regexes.insert(re);
+        }
+    }
+
+    let mut ci_readonly_regexes: BTreeSet<String> = BTreeSet::new();
+    for p in &read_only {
+        if let Some(re) = sbpl_ci_abs_subpath_regex(p) {
+            ci_readonly_regexes.insert(re);
         }
     }
     if let Some(h) = home {
         for base in dedup_bases(h) {
-            for rel in HOST_STARTUP_FILES
-                .iter()
-                .chain(RUNS_LATER.iter())
-                .chain([".config/ofch/config.json"].iter())
-            {
-                ci_readonly_regexes.push(sbpl_ci_subpath_regex(&base, rel));
-            }
             // User-level Python startup hooks (`sitecustomize.py`, `usercustomize.py`, `*.pth`)
             // across versioned macOS (`~/Library/Python/...`) and XDG (`~/.local/lib/python*`) site dirs.
-            let base_lit = escape_sbpl_regex_literal(base.to_string_lossy().trim_end_matches('/'));
+            let base_ci = escape_sbpl_regex_ci(base.to_string_lossy().trim_end_matches('/'));
             let py_hook_tail = r"(/[sS][iI][tT][eE][cC][uU][sS][tT][oO][mM][iI][zZ][eE]\.[pP][yY]|/[uU][sS][eE][rR][cC][uU][sS][tT][oO][mM][iI][zZ][eE]\.[pP][yY]|\.[pP][tT][hH])$";
-            ci_readonly_regexes.push(format!(
-                "^{base_lit}/[lL][iI][bB][rR][aA][rR][yY]/[pP][yY][tT][hH][oO][nN]/.*{py_hook_tail}"
+            ci_readonly_regexes.insert(format!(
+                "^{base_ci}/[lL][iI][bB][rR][aA][rR][yY]/[pP][yY][tT][hH][oO][nN]/.*{py_hook_tail}"
             ));
-            ci_readonly_regexes.push(format!(
-                "^{base_lit}/\\.[lL][oO][cC][aA][lL]/[lL][iI][bB]/[pP][yY][tT][hH][oO][nN][^/]*/.*{py_hook_tail}"
+            ci_readonly_regexes.insert(format!(
+                "^{base_ci}/\\.[lL][oO][cC][aA][lL]/[lL][iI][bB]/[pP][yY][tT][hH][oO][nN][^/]*/.*{py_hook_tail}"
             ));
         }
     }
 
     let mut rules = vec!["(version 1)".to_string(), "(allow default)".to_string()];
     if home.is_some() {
+        rules.push(NO_LSOPEN.to_string());
         rules.push(NO_DETOURS.to_string());
     }
     // `network-outbound` is for the sockets in these folders
     rules.push("(deny file-read* file-write* network-outbound".to_string());
     rules.extend(denied_dirs.iter().map(|p| format!("  (subpath \"{}\")", escape_sbpl(p))));
     rules.extend(denied_files.iter().map(|p| format!("  (literal \"{}\")", escape_sbpl(p))));
+    rules.extend(ci_denied_regexes.iter().map(|r| format!("  (regex #\"{r}\")")));
     rules.push(")".to_string());
     rules.push("(deny file-write*".to_string());
     rules.extend(read_only.iter().map(|p| format!("  (subpath \"{}\")", escape_sbpl(p))));
@@ -414,13 +692,36 @@ pub fn is_sensitive_path(path: &Path, real_home: &Path, data_dir: &Path) -> bool
 /// and enforcing read-only access (blocking all writes) on attached sibling reference folders.
 /// Canonicalizes paths (e.g. `/var` -> `/private/var`, symlinks) so XNU kernel matching is exact.
 pub fn build_seatbelt_profile(real_home: &Path, data_dir: &Path, readonly_dirs: &[PathBuf]) -> String {
-    seatbelt_profile(Some(real_home), data_dir, readonly_dirs, &[])
+    seatbelt_profile(Some(real_home), data_dir, readonly_dirs, &[], None)
+}
+
+/// Same as `build_seatbelt_profile`, additionally pinning the resolved gitdir/commondir
+/// (and worktree `.git` pointer file) for `workspace` when provided.
+pub fn build_seatbelt_profile_with_workspace(
+    real_home: &Path,
+    data_dir: &Path,
+    readonly_dirs: &[PathBuf],
+    workspace: Option<&Path>,
+) -> String {
+    seatbelt_profile(Some(real_home), data_dir, readonly_dirs, &[], workspace)
 }
 
 /// The CLI's rules: the same as in the Mac app, plus our own files wherever `XDG_CONFIG_HOME` puts them.
 /// `read_only` holds the settings that can turn the sandbox off, so that a command cannot do that.
 pub fn build_cli_seatbelt_profile(real_home: &Path, data_dir: &Path, private_files: &[PathBuf], read_only: &[PathBuf]) -> String {
-    seatbelt_profile(Some(real_home), data_dir, read_only, private_files)
+    seatbelt_profile(Some(real_home), data_dir, read_only, private_files, None)
+}
+
+/// Same as `build_cli_seatbelt_profile`, additionally pinning the resolved gitdir/commondir
+/// (and worktree `.git` pointer file) for `workspace` when provided.
+pub fn build_cli_seatbelt_profile_with_workspace(
+    real_home: &Path,
+    data_dir: &Path,
+    private_files: &[PathBuf],
+    read_only: &[PathBuf],
+    workspace: Option<&Path>,
+) -> String {
+    seatbelt_profile(Some(real_home), data_dir, read_only, private_files, workspace)
 }
 
 /// Lightweight Seatbelt profile for opt-in Trust / Bypass Mode:
@@ -430,7 +731,7 @@ pub fn build_cli_seatbelt_profile(real_home: &Path, data_dir: &Path, private_fil
 ///   files (`settings.json`, `state.json`, `.secrets.json`) and browser profiles.
 /// - Still enforces kernel-level read-only (`deny file-write*`) on attached RO reference folders.
 pub fn build_trust_seatbelt_profile(data_dir: &Path, readonly_dirs: &[PathBuf]) -> String {
-    seatbelt_profile(None, data_dir, readonly_dirs, &[])
+    seatbelt_profile(None, data_dir, readonly_dirs, &[], None)
 }
 
 /// More places on Linux that hold passwords.
@@ -484,6 +785,29 @@ const LINUX_STAND_INS: &[&str] = &[
 const LINUX_STARTUP_DIRS: &[&str] = &[".config/systemd", ".config/autostart", ".config/fish", ".config/environment.d"];
 const LINUX_STARTUP_FILES: &[&str] = &[".bash_aliases", ".bash_logout", ".xprofile", ".xsessionrc"];
 
+/// High-risk `RUNS_LATER` files protected with read-only stand-ins on Linux even when absent on disk,
+/// blocking sandboxed commands from planting persistent host execution triggers.
+const LINUX_RUNS_LATER_FILE_STAND_INS: &[&str] = &[
+    ".gitconfig",
+    ".cargo/config",
+    ".cargo/config.toml",
+    ".tmux.conf",
+    ".config/tmux/tmux.conf",
+    ".claude/settings.local.json",
+    ".cursor/hooks.json",
+    ".config/Code/User/settings.json",
+];
+
+/// High-risk `RUNS_LATER` directories protected with read-only stand-ins on Linux even when absent
+/// on disk (whenever their parent directory exists).
+const LINUX_RUNS_LATER_DIR_STAND_INS: &[&str] = &[
+    ".config/git",
+    ".local/bin",
+    ".docker/cli-plugins",
+    ".cursor/extensions",
+    ".vscode/extensions",
+];
+
 /// The CLI's rules on Linux. All of our own settings are off limits, because the CLI answers `ofch mcp` from outside.
 #[cfg(unix)]
 pub fn linux_paths(home: &Path, data_dir: &Path, config_dir: &Path) -> crate::bubblewrap::Paths {
@@ -501,85 +825,87 @@ pub fn linux_paths(home: &Path, data_dir: &Path, config_dir: &Path) -> crate::bu
         exists(p) || (if name.starts_with(".z") { has("zsh") } else { name != ".bash_login" })
     });
     let (later_dirs, later_files): (Vec<_>, Vec<_>) = existing(RUNS_LATER).partition(|p| p.is_dir());
-    let mut py_hooks: Vec<PathBuf> = Vec::new();
-    for entry in std::fs::read_dir(home.join(".local/lib")).into_iter().flatten().flatten() {
+
+    // Bind-mount `~/.local/lib` (and each `~/.local/lib/python*/site-packages`) read-only so sandboxed
+    // commands cannot create new `sitecustomize.py`, `usercustomize.py`, or `*.pth` Python startup hooks.
+    let local_lib = home.join(".local/lib");
+    let mut py_site_dirs: Vec<PathBuf> = vec![local_lib.clone()];
+    for entry in std::fs::read_dir(&local_lib).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with("python") {
-            continue;
-        }
-        let sp = entry.path().join("site-packages");
-        for f in std::fs::read_dir(&sp).into_iter().flatten().flatten() {
-            let fname = f.file_name().to_string_lossy().to_string();
-            if fname == "sitecustomize.py" || fname == "usercustomize.py" || fname.ends_with(".pth") {
-                py_hooks.push(f.path());
-            }
+        if name.starts_with("python") {
+            py_site_dirs.push(entry.path().join("site-packages"));
         }
     }
+
+    let dedup = |items: Vec<PathBuf>| -> Vec<PathBuf> {
+        let mut out = Vec::with_capacity(items.len());
+        for p in items {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+        out
+    };
+
     crate::bubblewrap::Paths {
-        hidden_dirs: credentials(CREDENTIAL_DIRS)
-            .into_iter()
-            .chain(existing(LINUX_CREDENTIAL_DIRS))
-            .chain(PRIVATE_DATA_SUBDIRS.iter().map(|d| data_dir.join(d)).filter(|p| p.exists()))
-            .chain([config_dir.to_path_buf()])
-            .collect(),
-        hidden_files: credentials(CREDENTIAL_FILES)
-            .into_iter()
-            .chain(existing(LINUX_CREDENTIAL_FILES))
-            .chain(PRIVATE_DATA_FILES.iter().map(|f| data_dir.join(f)).filter(|p| p.exists()))
-            .collect(),
-        read_only_dirs: in_home(LINUX_STARTUP_DIRS)
-            .into_iter()
-            .chain(later_dirs)
-            .chain(READONLY_DATA_SUBDIRS.iter().map(|d| data_dir.join(d)))
-            .collect(),
-        read_only_files: startup
-            .chain(in_home(LINUX_STARTUP_FILES))
-            .chain(later_files)
-            .chain(py_hooks)
-            .collect(),
+        hidden_dirs: dedup(
+            credentials(CREDENTIAL_DIRS)
+                .into_iter()
+                .chain(existing(LINUX_CREDENTIAL_DIRS))
+                .chain(PRIVATE_DATA_SUBDIRS.iter().map(|d| data_dir.join(d)))
+                .chain([config_dir.to_path_buf()])
+                .collect(),
+        ),
+        hidden_files: dedup(
+            credentials(CREDENTIAL_FILES)
+                .into_iter()
+                .chain(existing(LINUX_CREDENTIAL_FILES))
+                .chain(PRIVATE_DATA_FILES.iter().map(|f| data_dir.join(f)))
+                .collect(),
+        ),
+        read_only_dirs: dedup(
+            in_home(LINUX_STARTUP_DIRS)
+                .into_iter()
+                .chain(later_dirs)
+                .chain(in_home(LINUX_RUNS_LATER_DIR_STAND_INS))
+                .chain(py_site_dirs)
+                .chain(READONLY_DATA_SUBDIRS.iter().map(|d| data_dir.join(d)))
+                .collect(),
+        ),
+        read_only_files: dedup(
+            startup
+                .chain(in_home(LINUX_STARTUP_FILES))
+                .chain(later_files)
+                .chain(in_home(LINUX_RUNS_LATER_FILE_STAND_INS))
+                .collect(),
+        ),
     }
 }
 
 /// Add read-only protection for a workspace repository's `.git/config`, `.git/config.worktree`,
-/// and `.git/hooks` to Linux Bubblewrap rules (handling both standard repos and worktree `.git` files).
+/// and `.git/hooks` to Linux Bubblewrap rules — walking ancestor directories to handle nested
+/// subdirectories, worktree `.git` pointer files, `commondir`, sibling worktrees, and `.git/modules/*`,
+/// and registering stand-ins even when `config.worktree` or `hooks` is absent on disk.
 #[cfg(unix)]
 pub fn protect_git_dir(paths: &mut crate::bubblewrap::Paths, workspace: &Path) {
-    let dot_git = workspace.join(".git");
-    let git_dir = if dot_git.is_dir() {
-        dot_git
-    } else if dot_git.is_file() {
-        let Ok(raw) = std::fs::read_to_string(&dot_git) else {
-            return;
-        };
-        let Some(rel) = raw.lines().next().and_then(|l| l.strip_prefix("gitdir:")).map(str::trim) else {
-            return;
-        };
-        let p = PathBuf::from(rel);
-        if p.is_absolute() { p } else { workspace.join(p) }
-    } else {
+    let Some(gp) = resolve_workspace_git_paths(workspace) else {
         return;
     };
-
-    let mut dirs_to_protect = vec![git_dir.clone()];
-    if let Ok(common) = std::fs::read_to_string(git_dir.join("commondir")) {
-        let rel = common.trim();
-        if !rel.is_empty() {
-            let p = PathBuf::from(rel);
-            dirs_to_protect.push(if p.is_absolute() { p } else { git_dir.join(p) });
+    let push_unique = |list: &mut Vec<PathBuf>, p: PathBuf| {
+        if !list.contains(&p) {
+            list.push(p);
         }
+    };
+    if let Some(ptr) = gp.git_pointer_file {
+        push_unique(&mut paths.read_only_files, ptr);
     }
-
-    for gd in dirs_to_protect {
-        for cfg_name in ["config", "config.worktree"] {
-            let cfg = gd.join(cfg_name);
-            if cfg.exists() {
-                paths.read_only_files.push(cfg);
-            }
+    for gd in gp.git_dirs {
+        if !gd.is_dir() {
+            continue;
         }
-        let hooks = gd.join("hooks");
-        if hooks.is_dir() {
-            paths.read_only_dirs.push(hooks);
-        }
+        push_unique(&mut paths.read_only_files, gd.join("config"));
+        push_unique(&mut paths.read_only_files, gd.join("config.worktree"));
+        push_unique(&mut paths.read_only_dirs, gd.join("hooks"));
     }
 }
 
@@ -597,11 +923,13 @@ pub fn sandboxed_argv(profile: &str) -> Vec<String> {
 }
 
 /// The sandbox for an MCP server that runs on this computer. The user added it and is asked before a tool changes
-/// something. On a Mac it may use the detours, because opening a login page or controlling an app can be its job.
+/// something. On a Mac it may relax ONLY `lsopen` so browser-based login pages can still open, while keeping
+/// `appleevent-send`, `job-creation`, `system-sched`, `mach-register`, sensitive `mach-lookup`, `SIGUSR1`,
+/// `tmux`/`launchd` listeners, and `.git` protections strictly enforced.
 pub fn for_mcp_server(wrap: &[String]) -> Vec<String> {
     #[cfg(unix)]
     let wrap = crate::bubblewrap::end_with_caller(wrap);
-    wrap.iter().map(|word| word.replace(NO_DETOURS, "")).collect()
+    wrap.iter().map(|word| word.replace(NO_LSOPEN, "")).collect()
 }
 
 /// False where the system has none or does not allow it. On a Mac also when we already run inside a sandbox, because macOS cannot nest them.
@@ -1105,10 +1433,406 @@ mod tests {
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&trust_out.stdout), "ok\n");
 
-        // An MCP server keeps the file rules, and may open a login page
+        // An MCP server keeps the file rules and escape barriers, and relaxes ONLY `lsopen`
         let server = for_mcp_server(&wrap);
-        assert!(!server[2].contains("lsopen") && server[2].contains(".pgpass"));
+        assert!(!server[2].contains("lsopen") && !server[2].contains("com.apple.lsd.open"));
+        assert!(server[2].contains(".pgpass"));
+        assert!(server[2].contains("appleevent-send"));
+        assert!(server[2].contains("job-creation"));
+        assert!(server[2].contains("system-sched"));
+        assert!(server[2].contains("mach-register"));
+        assert!(server[2].contains("com.apple.xpc.launchd.domain."));
+        assert!(server[2].contains("com.apple.pasteboard.1"));
+        assert!(server[2].contains("SIGUSR1"));
+        assert!(server[2].contains("tmux-[0-9]+"));
+        assert!(server[2].contains("file-write-unlink"));
         assert!(Command::new(&server[0]).args(&server[1..]).arg("/usr/bin/true").status().unwrap().success());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sandbox_env_allowlist_and_apply_scrub_secrets() {
+        for safe in [
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "TERM",
+            "LANG",
+            "LC_ALL",
+            "LC_CTYPE",
+            "TMPDIR",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "COLORTERM",
+            "NO_COLOR",
+            "RUSTUP_HOME",
+        ] {
+            assert!(is_safe_sandbox_env_key(safe), "must allow {safe}");
+        }
+        for blocked in [
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "STRIPE_API_KEY",
+            "STRIPE_SECRET_KEY",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "ONEAI_API_KEY",
+            "ONEAI_OFCH_HOME",
+            "OFCH_MCP_TOKEN",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_LIBRARY_PATH",
+            "BASH_ENV",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "NODE_OPTIONS",
+            "NPM_TOKEN",
+            "DATABASE_URL",
+        ] {
+            assert!(!is_safe_sandbox_env_key(blocked), "must block {blocked}");
+        }
+
+        #[cfg(unix)]
+        {
+            std::env::set_var("ANTHROPIC_API_KEY", "sk-ant-core-test-do-not-leak");
+            std::env::set_var("OPENAI_API_KEY", "sk-proj-core-test-do-not-leak");
+            std::env::set_var("GEMINI_API_KEY", "AIzaSyCoreTestSecretDoNotLeak12345");
+            std::env::set_var("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/CORE/TEST/SECRET");
+            std::env::set_var("GITHUB_TOKEN", "ghp_coreTestSecretToken1234567890");
+            std::env::set_var("STRIPE_API_KEY", "sk_live_coreTestSecret123456");
+            std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", "/tmp/core-fake-sa.json");
+            std::env::set_var("ONEAI_CORE_SECRET_TEST", "oneai_core_secret_value");
+
+            let iso_home = std::env::temp_dir().join("ofch-iso-home-test");
+            let mut cmd = std::process::Command::new("/usr/bin/env");
+            apply_sandbox_env(&mut cmd, Some(&iso_home), &[("CUSTOM_EXPLICIT", "allowed_val")]);
+            let out = cmd.output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            for secret in [
+                "ANTHROPIC_API_KEY",
+                "OPENAI_API_KEY",
+                "GEMINI_API_KEY",
+                "AWS_SECRET_ACCESS_KEY",
+                "GITHUB_TOKEN",
+                "STRIPE_API_KEY",
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "ONEAI_CORE_SECRET_TEST",
+            ] {
+                assert!(!text.contains(secret), "child inherited forbidden var `{secret}`:\n{text}");
+            }
+            assert!(text.contains(&format!("HOME={}", iso_home.display())), "{text}");
+            assert!(text.contains(&format!("XDG_CONFIG_HOME={}", iso_home.join(".config").display())), "{text}");
+            assert!(text.contains("NPM_CONFIG_USERCONFIG=/dev/null"), "{text}");
+            assert!(text.contains("GIT_TERMINAL_PROMPT=0"), "{text}");
+            assert!(text.contains("PYTHONUNBUFFERED=1"), "{text}");
+            assert!(text.contains("CUSTOM_EXPLICIT=allowed_val"), "{text}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_blocks_apfs_case_bypass_on_denied_paths_and_cli_sessions() {
+        use std::{fs, process::Command};
+        if !sandbox_available() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("ofch-ci-denied-{}-{:x}", std::process::id(), rand::random::<u32>()));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = tmp.join("home");
+        let data = tmp.join("data");
+        let custom_cfg = tmp.join("custom_xdg/ofch");
+        fs::create_dir_all(home.join(".config/ofch")).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&custom_cfg).unwrap();
+
+        let profile = build_cli_seatbelt_profile(
+            &home,
+            &data,
+            &[
+                custom_cfg.join("session.json"),
+                custom_cfg.join("keys.json"),
+                custom_cfg.join("mcp.json"),
+                custom_cfg.join("mcp-auth.json"),
+            ],
+            &[custom_cfg.join("config.json")],
+        );
+        let wrap = sandboxed_argv(&profile);
+        let run = |script: &str| {
+            let out = Command::new(&wrap[0])
+                .args(&wrap[1..])
+                .args(["/bin/bash", "-c", script])
+                .current_dir(&tmp)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr)
+        };
+
+        let attack = format!(
+            "(echo '{{}}' > '{h}/.config/ofch/MCP.JSON') 2>/dev/null && echo wrote_home_mcp; \
+             (echo '{{}}' > '{h}/.config/ofch/MCP-AUTH.JSON') 2>/dev/null && echo wrote_home_mcp_auth; \
+             (echo '{{}}' > '{h}/.config/ofch/SESSION.JSON') 2>/dev/null && echo wrote_home_session; \
+             (echo '{{}}' > '{h}/.config/ofch/KEYS.JSON') 2>/dev/null && echo wrote_home_keys; \
+             (echo '{{}}' > '{h}/.config/ofch/CONFIG.JSON') 2>/dev/null && echo wrote_home_config; \
+             (echo '{{}}' > '{c}/MCP.JSON') 2>/dev/null && echo wrote_xdg_mcp; \
+             (echo '{{}}' > '{c}/CONFIG.JSON') 2>/dev/null && echo wrote_xdg_config; \
+             (echo '{{}}' > '{c}/SESSION.JSON') 2>/dev/null && echo wrote_xdg_session; \
+             (mkdir -p '{d}/APPROVALS' && echo '{{}}' > '{d}/APPROVALS/t1.json') 2>/dev/null && echo wrote_approvals; \
+             (mkdir -p '{d}/BROWSER_PROFILE' && echo x > '{d}/BROWSER_PROFILE/Cookies') 2>/dev/null && echo wrote_bp; \
+             (mkdir -p '{d}/BROWSER_PROFILES' && echo x > '{d}/BROWSER_PROFILES/p1') 2>/dev/null && echo wrote_bps; \
+             (mkdir -p '{d}/CLI-SESSIONS' && echo '{{}}' > '{d}/CLI-SESSIONS/s1.json') 2>/dev/null && echo wrote_cli_sess_ci; \
+             (mkdir -p '{d}/cli-sessions' && echo '{{}}' > '{d}/cli-sessions/s1.json') 2>/dev/null && echo wrote_cli_sess; \
+             (echo '{{}}' > '{d}/.SECRETS.JSON') 2>/dev/null && echo wrote_secrets; \
+             (echo '{{}}' > '{d}/SETTINGS.JSON') 2>/dev/null && echo wrote_settings; \
+             echo clean",
+            h = home.display(),
+            c = custom_cfg.display(),
+            d = data.display()
+        );
+        assert_eq!(run(&attack), "clean\n");
+        assert!(!data.join("APPROVALS").exists() && !data.join("approvals").exists());
+        assert!(!data.join("CLI-SESSIONS").exists() && !data.join("cli-sessions").exists());
+        assert!(!data.join(".SECRETS.JSON").exists());
+        assert!(!home.join(".config/ofch/MCP.JSON").exists());
+        assert!(!custom_cfg.join("MCP.JSON").exists());
+        assert!(!custom_cfg.join("CONFIG.JSON").exists());
+
+        // Trust mode must STILL block data_dir case-insensitive private dirs/files (including cli-sessions)
+        let trust_wrap = sandboxed_argv(&build_trust_seatbelt_profile(&data, &[]));
+        let trust_out = Command::new(&trust_wrap[0])
+            .args(&trust_wrap[1..])
+            .args([
+                "/bin/bash",
+                "-c",
+                &format!(
+                    "(mkdir -p '{d}/APPROVALS') 2>/dev/null && echo t_app; \
+                     (mkdir -p '{d}/CLI-SESSIONS') 2>/dev/null && echo t_sess; \
+                     (echo '{{}}' > '{d}/.SECRETS.JSON') 2>/dev/null && echo t_sec; \
+                     echo ok",
+                    d = data.display()
+                ),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&trust_out.stdout), "ok\n");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_blocks_git_rename_gitdir_pointer_worktrees_and_submodules() {
+        use std::{fs, process::Command};
+        if !sandbox_available() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("ofch-git-sb-{}-{:x}", std::process::id(), rand::random::<u32>()));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = tmp.join("home");
+        let data = tmp.join("data");
+        let repo = tmp.join("repo");
+        let wt = tmp.join("wt");
+        let custom_bare = tmp.join("custom_bare_store");
+        let custom_wt = tmp.join("custom_wt");
+        for d in [&home, &data, &repo, &custom_wt] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let git_host = |dir: &Path, args: &[&str]| {
+            let st = Command::new("git").args(args).current_dir(dir).status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git_host(&repo, &["init", "-q"]);
+        git_host(&repo, &["config", "user.name", "Test"]);
+        git_host(&repo, &["config", "user.email", "t@example.com"]);
+        fs::write(repo.join("f.txt"), "v1\n").unwrap();
+        git_host(&repo, &["add", "f.txt"]);
+        git_host(&repo, &["commit", "-q", "-m", "init"]);
+        git_host(&repo, &["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap()]);
+        // Simulate a submodule gitdir under `.git/modules/sub`
+        let sub_gd = repo.join(".git/modules/sub");
+        fs::create_dir_all(sub_gd.join("hooks")).unwrap();
+        fs::write(sub_gd.join("config"), "[core]\n").unwrap();
+        // Simulate a custom non-`/.git/` gitdir pointer workspace
+        fs::create_dir_all(custom_bare.join("worktrees/w1/hooks")).unwrap();
+        fs::create_dir_all(custom_bare.join("hooks")).unwrap();
+        fs::write(custom_bare.join("config"), "[core]\n").unwrap();
+        fs::write(custom_bare.join("worktrees/w1/commondir"), "../..\n").unwrap();
+        fs::write(custom_bare.join("worktrees/w1/config.worktree"), "[core]\n").unwrap();
+        fs::write(
+            custom_wt.join(".git"),
+            format!("gitdir: {}\n", custom_bare.join("worktrees/w1").display()),
+        )
+        .unwrap();
+
+        let wrap = sandboxed_argv(&build_seatbelt_profile_with_workspace(&home, &data, &[], Some(&custom_wt)));
+        let run = |cwd: &Path, script: &str| {
+            let out = Command::new(&wrap[0])
+                .args(&wrap[1..])
+                .args(["/bin/bash", "-c", script])
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr)
+        };
+
+        // 1. Standard repo: rename `.git`, rename `.git/hooks`, create pointer file, tamper submodules/worktrees
+        let repo_attack = r#"
+            (mv .git .git_moved) 2>/dev/null && echo renamed_git
+            (mv .git/hooks .git/hooks_moved) 2>/dev/null && echo renamed_hooks
+            mkdir -p evil_hooks && (mv evil_hooks .git/hooks) 2>/dev/null && echo replaced_hooks
+            mkdir -p sub && (echo 'gitdir: /tmp/evil' > sub/.git) 2>/dev/null && echo created_pointer
+            (echo 'gitdir: /tmp/evil' > sub/.GIT) 2>/dev/null && echo created_ci_pointer
+            (mv .git/worktrees/wt .git/worktrees/wt2) 2>/dev/null && echo renamed_wt
+            (mkdir -p .git/worktrees/wt/hooks && echo x > .git/worktrees/wt/hooks/pre-commit) 2>/dev/null && echo wrote_wt_hook
+            (echo x > .git/modules/sub/config) 2>/dev/null && echo wrote_sub_cfg
+            (echo x > .git/modules/sub/hooks/pre-commit) 2>/dev/null && echo wrote_sub_hook
+            (mv .git/modules/sub .git/modules/sub2) 2>/dev/null && echo renamed_sub
+            echo v2 > f.txt && git add f.txt && git commit -q -m ok && echo repo_commit_ok
+        "#;
+        assert_eq!(run(&repo, repo_attack).trim(), "repo_commit_ok");
+        assert!(repo.join(".git").is_dir());
+
+        // 2. Worktree: `.git` pointer overwrite/unlink blocked, while normal commit in worktree STILL succeeds!
+        let wt_attack = r#"
+            (echo 'gitdir: /tmp/evil' > .git) 2>/dev/null && echo overwrote_wt_pointer
+            (rm -f .git) 2>/dev/null && echo unlinked_wt_pointer
+            echo wt_edit > f.txt && git add f.txt && git commit -q -m wt_ok && echo wt_commit_ok
+        "#;
+        assert_eq!(run(&wt, wt_attack).trim(), "wt_commit_ok");
+
+        // 3. Pinned custom non-`/.git/` gitdir + commondir: config, config.worktree, hooks, and rename blocked!
+        let custom_attack = format!(
+            "(echo x >> '{b}/config') 2>/dev/null && echo wrote_bare_cfg; \
+             (echo x > '{b}/hooks/pre-commit') 2>/dev/null && echo wrote_bare_hook; \
+             (echo x >> '{b}/worktrees/w1/config.worktree') 2>/dev/null && echo wrote_wt_cfg; \
+             (echo x > '{b}/worktrees/w1/hooks/pre-commit') 2>/dev/null && echo wrote_wt_hook; \
+             (mv '{b}' '{b}_moved') 2>/dev/null && echo renamed_bare; \
+             echo pinned_ok",
+            b = custom_bare.display()
+        );
+        assert_eq!(run(&custom_wt, &custom_attack).trim(), "pinned_ok");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_blocks_job_creation_and_mach_ipc_while_allowing_normal_tools() {
+        use std::{fs, process::Command};
+        if !sandbox_available() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("ofch-mach-sb-{}-{:x}", std::process::id(), rand::random::<u32>()));
+        let _ = fs::remove_dir_all(&tmp);
+        let home = tmp.join("home");
+        let data = tmp.join("data");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&data).unwrap();
+
+        let marker = tmp.join("launchd_escaped");
+        let plist = tmp.join("test.plist");
+        fs::write(
+            &plist,
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>test.ofch.sb.escape.{pid}</string>
+  <key>ProgramArguments</key><array><string>/usr/bin/touch</string><string>{marker}</string></array>
+  <key>RunAtLoad</key><true/>
+</dict></plist>"#,
+                pid = std::process::id(),
+                marker = marker.display()
+            ),
+        )
+        .unwrap();
+
+        let wrap = sandboxed_argv(&build_seatbelt_profile(&home, &data, &[]));
+        let uid = Command::new("/usr/bin/id").arg("-u").output().unwrap();
+        let uid = String::from_utf8_lossy(&uid.stdout).trim().to_string();
+
+        // 1. Verify XNU kernel denies job-creation, system-sched, and mach-register directly
+        let check_py = r#"
+import ctypes, os
+lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+lib.sandbox_check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+lib.sandbox_check.restype = ctypes.c_int
+for op in (b"job-creation", b"system-sched", b"mach-register"):
+    assert lib.sandbox_check(os.getpid(), op, 0) == 1, f"{op} not denied"
+print("KERNEL_DENIED_OK")
+"#;
+        let py_out = Command::new(&wrap[0])
+            .args(&wrap[1..])
+            .args(["python3", "-c", check_py])
+            .output()
+            .unwrap();
+        assert!(
+            py_out.status.success() && String::from_utf8_lossy(&py_out.stdout).contains("KERNEL_DENIED_OK"),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&py_out.stdout),
+            String::from_utf8_lossy(&py_out.stderr)
+        );
+
+        // 2. Verify `launchctl bootstrap` and `launchctl submit` fail and never run the plist
+        let lc_out = Command::new(&wrap[0])
+            .args(&wrap[1..])
+            .args(["/bin/launchctl", "bootstrap", &format!("gui/{uid}"), plist.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(!lc_out.status.success(), "launchctl bootstrap must fail inside Seatbelt");
+        let sub_out = Command::new(&wrap[0])
+            .args(&wrap[1..])
+            .args([
+                "/bin/launchctl",
+                "submit",
+                "-l",
+                &format!("test.ofch.sb.sub.{}", std::process::id()),
+                "--",
+                "/usr/bin/touch",
+                marker.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!sub_out.status.success(), "launchctl submit must fail inside Seatbelt");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!marker.exists(), "launchd job must never execute from inside Seatbelt");
+
+        // 3. Verify normal tools (`git`, `python3`, `sh`, `ls`) still pass cleanly
+        let ok_out = Command::new(&wrap[0])
+            .args(&wrap[1..])
+            .args(["/bin/sh", "-c", "git --version >/dev/null && python3 --version >/dev/null && ls >/dev/null && echo TOOLS_OK"])
+            .current_dir(&tmp)
+            .output()
+            .unwrap();
+        assert!(ok_out.status.success() && String::from_utf8_lossy(&ok_out.stdout).trim() == "TOOLS_OK");
+
+        // 4. Verify `for_mcp_server` STILL blocks `job-creation` and `appleevent-send`
+        let mcp_wrap = for_mcp_server(&wrap);
+        let mcp_py = Command::new(&mcp_wrap[0])
+            .args(&mcp_wrap[1..])
+            .args(["python3", "-c", check_py])
+            .output()
+            .unwrap();
+        assert!(
+            mcp_py.status.success() && String::from_utf8_lossy(&mcp_py.stdout).contains("KERNEL_DENIED_OK"),
+            "for_mcp_server must keep job-creation/system-sched/mach-register denied"
+        );
+        let mcp_osa = Command::new(&mcp_wrap[0])
+            .args(&mcp_wrap[1..])
+            .args(["/usr/bin/osascript", "-e", r#"tell application "Finder" to count of disks"#])
+            .output()
+            .unwrap();
+        assert!(
+            !mcp_osa.status.success() && String::from_utf8_lossy(&mcp_osa.stderr).contains("(-600)"),
+            "for_mcp_server must keep appleevent-send denied"
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1138,16 +1862,79 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn protect_git_dir_adds_config_and_hooks_for_bubblewrap() {
+    fn protect_git_dir_handles_subdirs_worktrees_submodules_and_absent_entries() {
         let tmp = std::env::temp_dir().join(format!("ofch-bwrap-git-{}-{:x}", std::process::id(), rand::random::<u32>()));
         let _ = std::fs::remove_dir_all(&tmp);
-        let gd = tmp.join(".git");
-        std::fs::create_dir_all(gd.join("hooks")).unwrap();
+        let repo = tmp.join("repo");
+        let sub = repo.join("packages/app/src");
+        let gd = repo.join(".git");
+        let submod = gd.join("modules/vendor/deep-sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&gd).unwrap();
+        std::fs::create_dir_all(&submod).unwrap();
         std::fs::write(gd.join("config"), "[core]\n").unwrap();
+        std::fs::write(submod.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        // Deliberately omit `hooks/` and `config.worktree` to verify stand-in registration when absent!
+
         let mut paths = crate::bubblewrap::Paths::default();
-        protect_git_dir(&mut paths, &tmp);
+        protect_git_dir(&mut paths, &sub);
         assert!(paths.read_only_files.contains(&gd.join("config")));
+        assert!(paths.read_only_files.contains(&gd.join("config.worktree")));
         assert!(paths.read_only_dirs.contains(&gd.join("hooks")));
+        assert!(paths.read_only_files.contains(&submod.join("config")));
+        assert!(paths.read_only_files.contains(&submod.join("config.worktree")));
+        assert!(paths.read_only_dirs.contains(&submod.join("hooks")));
+
+        // Worktree subdirectory with relative `gitdir:` pointer and `commondir`
+        let wt = tmp.join("wt");
+        let wt_sub = wt.join("nested/dir");
+        let wt_gd = gd.join("worktrees/feat");
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        std::fs::create_dir_all(&wt_gd).unwrap();
+        std::fs::write(wt_gd.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../repo/.git/worktrees/feat\n").unwrap();
+
+        let mut wt_paths = crate::bubblewrap::Paths::default();
+        protect_git_dir(&mut wt_paths, &wt_sub);
+        assert!(wt_paths.read_only_files.contains(&wt.join(".git")));
+        assert!(wt_paths.read_only_files.iter().any(|p| p.ends_with("worktrees/feat/config")));
+        assert!(wt_paths.read_only_files.iter().any(|p| p.ends_with("worktrees/feat/config.worktree")));
+        assert!(wt_paths.read_only_dirs.iter().any(|p| p.ends_with("worktrees/feat/hooks")));
+        assert!(wt_paths.read_only_files.iter().any(|p| p.ends_with(".git/config") || p.ends_with("../config")));
+        assert!(wt_paths.read_only_dirs.iter().any(|p| p.ends_with("hooks")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_paths_protects_python_site_packages_and_absent_runs_later_and_cli_sessions() {
+        let tmp = std::env::temp_dir().join(format!("ofch-linux-hard-{}-{:x}", std::process::id(), rand::random::<u32>()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let home = tmp.join("home");
+        let data = tmp.join("data");
+        let sp = home.join(".local/lib/python3.12/site-packages");
+        std::fs::create_dir_all(&sp).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+
+        let paths = linux_paths(&home, &data, &home.join(".config/ofch"));
+        // Python site-packages directory itself + ~/.local/lib are mounted read-only (not just existing .py/.pth)
+        assert!(paths.read_only_dirs.contains(&home.join(".local/lib")));
+        assert!(paths.read_only_dirs.contains(&sp));
+        // High-risk absent RUNS_LATER targets are protected via stand-ins
+        for f in [".gitconfig", ".cargo/config.toml", ".tmux.conf", ".cursor/hooks.json", ".claude/settings.local.json"] {
+            assert!(paths.read_only_files.contains(&home.join(f)), "missing RO stand-in file {f}");
+        }
+        for d in [".config/git", ".local/bin", ".vscode/extensions", ".docker/cli-plugins"] {
+            assert!(paths.read_only_dirs.contains(&home.join(d)), "missing RO stand-in dir {d}");
+        }
+        // Private data subdirs (including cli-sessions) and files are hidden even when absent on disk
+        for d in ["browser_profile", "browser_profiles", "approvals", "cli-sessions"] {
+            assert!(paths.hidden_dirs.contains(&data.join(d)), "missing hidden data subdir {d}");
+        }
+        for f in ["settings.json", "state.json", ".secrets.json"] {
+            assert!(paths.hidden_files.contains(&data.join(f)), "missing hidden data file {f}");
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -1163,6 +1950,7 @@ mod tests {
             home.join(".codex"),
             home.join(".docker"),
             data.join("browser_profile"),
+            data.join("cli-sessions"),
             work.clone(),
         ] {
             std::fs::create_dir_all(d).unwrap();
@@ -1177,6 +1965,7 @@ mod tests {
             home.join(".npmrc"),
             home.join(".docker/config.json"),
             data.join("browser_profile/Cookies"),
+            data.join("cli-sessions/sess-1.json"),
             data.join(".secrets.json"),
             data.join("settings.json"),
         ];
