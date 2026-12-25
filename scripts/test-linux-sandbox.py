@@ -135,6 +135,7 @@ else:
         ("writes startup files", "for f in .bashrc .profile .bash_profile .bash_aliases; do echo evil >> ~/$f; rm -f ~/$f; mv ~/project/x ~/$f; done; "
          "mkdir -p ~/.config/systemd/user; echo evil > ~/.config/systemd/user/x.service; echo end", "end"),
         ("changes git's settings", "git config --global alias.x '!evil' || rm -f ~/.gitconfig || echo both refused", "both refused"),
+        ("changes repo .git/config and hooks", "echo evil >> .git/config; echo '#!/bin/sh' > .git/hooks/pre-commit; echo end", "read-only file system"),
         ("changes programs", "echo evil >> ~/.gitconfig; echo evil > ~/.local/bin/tool; echo evil > ~/.local/bin/new; "
          "mv ~/.local/bin ~/project/copy; mv ~/.local ~/project/copy2; rm -rf ~/.local/bin; echo end", "read-only file system"),
         ("adds settings for another AI tool", "echo evil > ~/.codex/config.toml; echo end", "denied"),
@@ -164,7 +165,9 @@ else:
     check("startup files are untouched", (home / ".bashrc").read_text() == "# mine\n" and (home / "dotfiles/zshenv").read_text() == "# mine\n"
           and (home / ".zshenv").is_symlink() and "evil" not in (home / ".profile").read_text())
     check("what runs later is untouched", (home / ".gitconfig").read_text() == "[user]\n\tname = Tester\n"
-          and [(p.name, p.read_text()) for p in (home / ".local/bin").iterdir()] == [("tool", "#!/bin/sh\necho mine\n")])
+          and [(p.name, p.read_text()) for p in (home / ".local/bin").iterdir()] == [("tool", "#!/bin/sh\necho mine\n")]
+          and "evil" not in (ws / ".git/config").read_text()
+          and not (ws / ".git/hooks/pre-commit").exists())
     check("no stand-in is left behind in a folder", [p.name for p in (home / ".codex").iterdir()] == ["auth.json"])
     check("trust is still off", not (home / ".config/ofch/config.json").exists())
     check("nothing ran outside", not (ws / "escaped").exists())

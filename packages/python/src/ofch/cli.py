@@ -15,10 +15,12 @@ import os
 import re
 import secrets
 import signal
+import stat
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -31,9 +33,250 @@ DEFAULT_MAX_TURNS = 40
 MAX_OUTPUT_CHARS = 12_000
 MAX_BASH_OUTPUT_CHARS = 128_000
 
+_FORBIDDEN_URL_CHARS = re.compile(r'[\x00-\x1f\x7f\s\\"\'`<>|^;]')
+_VALID_URL_HOST = re.compile(r"^[A-Za-z0-9.\-:\[\]]+$")
+
+SAFE_SANDBOX_ENV_EXACT = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "COLORTERM",
+    "NO_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "FORCE_COLOR",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "COLUMNS",
+    "LINES",
+    "PWD",
+    "SHLVL",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "CI",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+    "VOLTA_HOME",
+    "NVM_DIR",
+    "FNM_DIR",
+    "GOPATH",
+    "GOROOT",
+    "GOMODCACHE",
+    "GOCACHE",
+    "VIRTUAL_ENV",
+    "CONDA_DEFAULT_ENV",
+    "CONDA_PREFIX",
+    "PYENV_ROOT",
+    "PNPM_HOME",
+    "BUN_INSTALL",
+    "DENO_DIR",
+    "JAVA_HOME",
+    "ANDROID_HOME",
+    "SDKROOT",
+    "CC",
+    "CXX",
+    "CFLAGS",
+    "CXXFLAGS",
+    "LDFLAGS",
+    "PKG_CONFIG_PATH",
+    "MANPATH",
+    "INFOPATH",
+})
+
+_SAFE_WIN32_ENV_UPPER = frozenset({
+    "PATH",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "PATHEXT",
+    "WINDIR",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "COMMONPROGRAMFILES",
+    "OS",
+    "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS",
+    "MSYSTEM",
+    "TEMP",
+    "TMP",
+})
+
+_SECRET_REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bsk-ant-[A-Za-z0-9_-]{12,}"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{16,}"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{24,}"), "[REDACTED_SECRET]"),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"), "[REDACTED_SECRET]"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bABSK[A-Za-z0-9+/=_-]{16,}"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bAQ\.[A-Za-z0-9_-]{16,}"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bya29\.[0-9A-Za-z_.-]{20,}"), "[REDACTED_SECRET]"),
+    (re.compile(r"\b(?:sk|rk)_(?:org_)?(?:live|test)_[0-9A-Za-z]{12,}"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bpk_live_[A-Za-z0-9_-]{16,}"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bwhsec_[A-Za-z0-9_-]{16,}"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bre_[A-Za-z0-9]{8}_[A-Za-z0-9]{16,}\b"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bre_[A-Za-z0-9]{16,}\b"), "[REDACTED_SECRET]"),
+    (re.compile(r"\boneai_gw_[A-Za-z0-9_-]{16,}"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bnpm_[A-Za-z0-9]{30,}"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}"), "[REDACTED_SECRET]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bBearer[ \t]+[A-Za-z0-9_.\-/+=]{24,}"), "Bearer [REDACTED_SECRET]"),
+]
+
+
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuses all HTTP 3xx redirects so Authorization and X-OneAI-BYOK-Key never leak across hosts."""
+
+    def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise urllib.error.HTTPError(newurl or req.full_url, code, f"HTTP redirect ({code}) blocked", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler())
+
+
+def validate_external_http_url(url: str, *, allow_loopback_http: bool = False) -> str:
+    """Validate an HTTP(S) URL before transmitting credentials or displaying login links."""
+    if not isinstance(url, str) or not url:
+        raise ValueError("URL must not be empty.")
+    if _FORBIDDEN_URL_CHARS.search(url):
+        raise ValueError("URL contains forbidden whitespace, control, or shell characters.")
+    if "&&" in url:
+        raise ValueError("URL contains forbidden `&&` sequence.")
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL must not contain userinfo credentials.")
+    if "://" in url:
+        after_scheme = url.split("://", 1)[1]
+        authority = re.split(r"[/?#]", after_scheme, maxsplit=1)[0]
+        if "@" in authority:
+            raise ValueError("URL authority must not contain `@`.")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("URL is missing a host.")
+    # Check raw host portion (including brackets for IPv6)
+    raw_netloc = parsed.netloc
+    raw_host = raw_netloc.rsplit(":", 1)[0] if (":" in raw_netloc and not raw_netloc.endswith("]")) else raw_netloc
+    if not raw_host or not _VALID_URL_HOST.fullmatch(raw_host):
+        raise ValueError("URL host contains invalid characters.")
+    # Reject invalid IPv6 literals or unbracketed colons
+    is_strict_loopback = host in ("localhost", "127.0.0.1") or (host == "::1" and raw_host == "[::1]")
+    if scheme == "https":
+        return url
+    if scheme == "http" and allow_loopback_http and is_strict_loopback:
+        return url
+    if scheme == "http":
+        raise ValueError("Only https:// URLs are allowed (non-loopback http:// is blocked).")
+    raise ValueError(f"Unsupported URL scheme `{scheme}`: only https:// is allowed.")
+
+
+def write_private_file_atomic(path: Path, data: str | bytes) -> None:
+    """Atomically write a private 0600 file via O_CREAT|O_EXCL temp file + replace, rejecting symlinks."""
+    try:
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or stat.S_ISDIR(st.st_mode):
+            raise OSError(f"Refusing to write private file through symlink or directory: {path}")
+    except FileNotFoundError:
+        pass
+
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+
+    tmp: Path | None = None
+    fd: int | None = None
+    for _ in range(8):
+        cand = path.parent / f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(8)}"
+        try:
+            fd = os.open(cand, flags, 0o600)
+            tmp = cand
+            break
+        except FileExistsError:
+            continue
+    if fd is None or tmp is None:
+        raise OSError("Could not allocate unique temporary file.")
+
+    try:
+        view = memoryview(raw)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        try:
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or stat.S_ISDIR(st.st_mode):
+                raise OSError(f"Refusing to write private file through symlink or directory: {path}")
+        except FileNotFoundError:
+            pass
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def is_safe_sandbox_env_key(key: str) -> bool:
+    if key in SAFE_SANDBOX_ENV_EXACT or key.startswith("LC_") or key.startswith("XDG_"):
+        return True
+    if os.name == "nt" and key.upper() in _SAFE_WIN32_ENV_UPPER:
+        return True
+    return False
+
+
+def build_sandboxed_env() -> dict[str, str]:
+    clean = {k: v for k, v in os.environ.items() if is_safe_sandbox_env_key(k)}
+    clean["NPM_CONFIG_USERCONFIG"] = "/dev/null"
+    clean["GIT_TERMINAL_PROMPT"] = "0"
+    clean["PYTHONUNBUFFERED"] = "1"
+    return clean
+
+
+def redact_secrets(text: str) -> str:
+    out = text
+    for pat, repl in _SECRET_REDACT_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
 
 def api_base_url() -> str:
     return (os.environ.get("OFCH_API_URL") or DEFAULT_API_URL).strip().rstrip("/")
+
+
+def effective_api_base_url(sess: dict[str, Any] | None = None) -> str:
+    env_url = (os.environ.get("OFCH_API_URL") or "").strip().rstrip("/")
+    if env_url:
+        return env_url
+    sess_url = str((sess or {}).get("api_url") or "").strip().rstrip("/")
+    return sess_url or DEFAULT_API_URL
 
 
 def session_path() -> Path:
@@ -53,10 +296,7 @@ def load_session() -> dict[str, Any] | None:
 
 
 def save_session(data: dict[str, Any]) -> None:
-    p = session_path()
-    p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    os.chmod(p, 0o600)
+    write_private_file_atomic(session_path(), json.dumps(data, indent=2) + "\n")
 
 
 def sign_request(method: str, req_path: str, body: bytes, signing_key: str) -> dict[str, str]:
@@ -73,11 +313,12 @@ def sign_request(method: str, req_path: str, body: bytes, signing_key: str) -> d
 
 
 def _http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str] | None = None, timeout: int = 360) -> dict[str, Any]:
+    validate_external_http_url(url, allow_loopback_http=True)
     body = json.dumps(payload).encode("utf-8")
     hdrs = {"Content-Type": "application/json", **(headers or {})}
     req = urllib.request.Request(url, data=body, headers=hdrs, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:400]
@@ -102,6 +343,7 @@ def run_bash(command: str, cwd: Path, timeout_s: int = 60) -> tuple[int, str]:
     proc = subprocess.Popen(
         ["bash", "-lc", command],
         cwd=str(cwd),
+        env=build_sandboxed_env(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -126,7 +368,8 @@ def run_bash(command: str, cwd: Path, timeout_s: int = 60) -> tuple[int, str]:
     stdout = out.decode("utf-8", errors="replace")
     stderr = err.decode("utf-8", errors="replace")
     chunks = [stdout, f"[stderr]\n{stderr}" if stderr else "", note]
-    return rc, truncate_middle("\n".join(c for c in chunks if c).strip(), MAX_BASH_OUTPUT_CHARS)
+    combined = redact_secrets("\n".join(c for c in chunks if c).strip())
+    return rc, truncate_middle(combined, MAX_BASH_OUTPUT_CHARS)
 
 
 def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
@@ -218,8 +461,23 @@ def resolve_byok_headers(model: str) -> dict[str, str]:
 
 def cmd_login() -> int:
     base = api_base_url()
-    start = _http_post_json(f"{base}/api/v1/auth/device/start", {"client_name": f"ofch-py/{__version__}"}, timeout=30)
-    print(f"\nOpen this URL to approve OFCH:\n  {start['verification_uri']}\n\nCode: {start['user_code']}\n")
+    try:
+        validate_external_http_url(base, allow_loopback_http=True)
+    except ValueError as exc:
+        print(f"Refusing insecure OFCH API URL `{base}`: {exc}", file=sys.stderr)
+        return 1
+    try:
+        start = _http_post_json(f"{base}/api/v1/auth/device/start", {"client_name": f"ofch-py/{__version__}"}, timeout=30)
+    except Exception as exc:
+        print(f"Device login start failed: {exc}", file=sys.stderr)
+        return 1
+    verify_uri = str(start.get("verification_uri") or "")
+    try:
+        validate_external_http_url(verify_uri, allow_loopback_http=True)
+    except ValueError as exc:
+        print(f"Server returned invalid sign-in URL: {exc}", file=sys.stderr)
+        return 1
+    print(f"\nOpen this URL to approve OFCH:\n  {verify_uri}\n\nCode: {start['user_code']}\n")
     interval = max(2, int(start.get("interval") or 2))
     deadline = time.monotonic() + int(start.get("expires_in") or 900)
     while time.monotonic() < deadline:
@@ -249,13 +507,24 @@ def cmd_login() -> int:
     return 1
 
 
-def cmd_run(prompt: str, *, model: str, effort: str, workspace: str, max_turns: int, max_cost: float | None, confirm: bool) -> int:
+def cmd_run(prompt: str, *, model: str, effort: str, workspace: str, max_turns: int, max_cost: float | None, confirm: bool, trust: bool = False) -> int:
     """Returns 0 when the task is finished, 1 after a problem and 3 when `--max-turns` or `--max-cost` ended it."""
+    if not confirm and not trust:
+        print(
+            "The fallback CLI has no OS sandbox, and nobody can be asked before a command runs here, so nothing was run. To run without protection, add `--trust`.",
+            file=sys.stderr,
+        )
+        return 1
     sess = load_session()
     if not sess or not sess.get("token"):
         print("Not signed in. Run `ofch login` first (or set OFCH_API_URL for a custom endpoint).", file=sys.stderr)
         return 1
-    base = str(sess.get("api_url") or api_base_url()).rstrip("/")
+    base = effective_api_base_url(sess)
+    try:
+        validate_external_http_url(base, allow_loopback_http=True)
+    except ValueError as exc:
+        print(f"Refusing insecure OFCH API URL `{base}`: {exc}", file=sys.stderr)
+        return 1
     cwd = Path(workspace).resolve()
     byok_headers = resolve_byok_headers(model)
 
@@ -295,7 +564,7 @@ def cmd_run(prompt: str, *, model: str, effort: str, workspace: str, max_turns: 
 
         req = urllib.request.Request(f"{base}{req_path}", data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=360) as resp:
+            with _NO_REDIRECT_OPENER.open(req, timeout=360) as resp:
                 step = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:400]
@@ -444,6 +713,13 @@ def _dispatch(args_in: list[str]) -> int:
     if not prompt:
         p.print_help()
         return 0
+    can_ask = in_terminal and not is_exec
+    if not can_ask and not ns.trust:
+        print(
+            "The fallback CLI has no OS sandbox, and nobody can be asked before a command runs here, so nothing was run. To run without protection, add `--trust`.",
+            file=sys.stderr,
+        )
+        return 1
     return cmd_run(
         prompt,
         model=ns.model,
@@ -452,5 +728,6 @@ def _dispatch(args_in: list[str]) -> int:
         max_turns=ns.max_turns,
         max_cost=ns.max_cost,
         # There is no sandbox here, so asking is the only protection
-        confirm=ns.confirm or (in_terminal and not is_exec and not ns.trust),
+        confirm=ns.confirm or (can_ask and not ns.trust),
+        trust=ns.trust,
     )

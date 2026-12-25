@@ -24,9 +24,9 @@ pub use ofch_core::diag::{
 };
 
 /// Returns true when all detected checks passed (or no checker matched), false when any check failed.
-pub fn print_diagnostics(cwd: &Path, theme: &Theme) -> bool {
+pub fn print_diagnostics(cwd: &Path, wrap: &[String], theme: &Theme) -> bool {
     let c = stdout_color();
-    let (results, _) = run_local_diagnostics(cwd);
+    let (results, _) = run_local_diagnostics(cwd, wrap);
     if results.is_empty() {
         println!("{}", dim("  No supported project checker detected (TS, Rust, Go, Python, Swift, Dart, Zig, Elixir, Ruby, PHP, Terraform).\n", c));
         return true;

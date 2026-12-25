@@ -413,7 +413,7 @@ fn wait_for_ctrl_c(status: &process::ExitStatus, cancel: &AtomicBool) {
     let _ = (status, cancel);
 }
 
-fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBool, wrap: &[String], mut mcp: Option<McpDoor>) -> (i32, String, Option<String>) {
+fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBool, wrap: &[String], trust: bool, mut mcp: Option<McpDoor>) -> (i32, String, Option<String>) {
     let timeout_s = match timeout_s {
         Some(t) if t > 0.0 => t.clamp(5.0, 300.0) as u64,
         _ => DEFAULT_BASH_TIMEOUT_S,
@@ -422,7 +422,7 @@ fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBo
         return (130, "[cancelled]".to_string(), None);
     }
     // Use non-login `bash -c` so user ~/.profile warnings never pollute tool stderr
-    let mut cmd = sandbox::command("bash", wrap);
+    let mut cmd = sandbox::command("bash", wrap, trust);
     let spawned = cmd
         .arg("-c")
         .arg(command)
@@ -1040,7 +1040,7 @@ fn cmd_doctor(theme: &Theme) -> bool {
         }
     }
 
-    if let Some((br, dirty)) = get_git_info(&cwd, &sandbox::own_wrap(trust)) {
+    if let Some((br, dirty)) = get_git_info(&cwd, &sandbox::own_wrap(&cwd, trust)) {
         let tag = if dirty { amber(" (uncommitted changes)", c) } else { dim(" (clean)", c) };
         ok("Git Workspace", &format!("{br}{tag}"));
     } else {
@@ -1180,8 +1180,14 @@ impl SessionState {
     fn from_record(rec: &Value) -> Self {
         let mut contents = rec.get("contents").and_then(|v| v.as_array()).cloned().unwrap_or_default();
         add_missing_answers(&mut contents);
+        let id = rec
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| ofch_core::validate::validate_session_id(s).is_ok())
+            .map(String::from)
+            .unwrap_or_else(make_session_id);
         Self {
-            id: rec.get("id").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(make_session_id),
+            id,
             title: rec.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             contents,
             turn_state: rec.get("turn_state").cloned().unwrap_or_else(|| json!({})),
@@ -1281,7 +1287,7 @@ fn run_turn_loop(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, the
 /// the files and asks first.
 fn rewind(state: &mut SessionState, idx: usize, opts: &RunOpts, theme: &Theme) {
     let c = stdout_color();
-    let wrap = sandbox::own_wrap(opts.trust);
+    let wrap = sandbox::own_wrap(&opts.workspace, opts.trust);
     let undone = &state.checkpoints[idx..];
     let label = undone[0].label.clone();
     let commands: Vec<_> = undone.iter().flat_map(|cp| cp.commands.clone()).collect();
@@ -1318,6 +1324,27 @@ fn rewind(state: &mut SessionState, idx: usize, opts: &RunOpts, theme: &Theme) {
     }
     state.rewind_to(idx);
     println!("{} Rewound context before \"{label}\".{note}\n", accent("✓", theme, c));
+}
+
+fn headless_sandbox_block_reason(
+    can_ask: bool,
+    trust: bool,
+    sandbox_ok: bool,
+    linux_problem: Option<&str>,
+) -> Option<String> {
+    if can_ask || trust || sandbox_ok {
+        return None;
+    }
+    let detail = linux_problem.unwrap_or(if cfg!(target_os = "macos") {
+        "macOS sandbox-exec is unavailable here (for example, inside an existing sandbox or container)."
+    } else if cfg!(windows) {
+        "No OS sandbox is available on Windows."
+    } else {
+        "No OS sandbox is available on this platform."
+    });
+    Some(format!(
+        "The sandbox does not work here, and nobody can be asked before a command runs, so nothing was run.\n{detail}\nTo run without protection, add `--trust`."
+    ))
 }
 
 fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, theme: &Theme) -> Outcome {
@@ -1366,9 +1393,8 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
     }
     // Without a person at the terminal nobody can allow a blocked command
     let can_ask = !opts.exec_mode && !opts.json_mode && io::stdin().is_terminal() && io::stderr().is_terminal();
-    // Without a sandbox and without questions nothing would protect the user's keys
-    if let Some(problem) = linux_sandbox_problem().filter(|_| !can_ask && !opts.trust) {
-        let message = format!("The sandbox does not work here, and nobody can be asked before a command runs, so nothing was run.\n{problem}\nTo run without protection, add `--trust`.");
+    // Without a sandbox and without questions nothing would protect the user's keys (all platforms)
+    if let Some(message) = headless_sandbox_block_reason(can_ask, opts.trust, sandbox_available(), linux_sandbox_problem()) {
         if opts.json_mode {
             emit_json(json!({ "type": "error", "message": message }));
         } else {
@@ -1376,7 +1402,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         }
         return Outcome::Failed;
     }
-    let sandbox_wrap = sandbox::wrap();
+    let sandbox_wrap = sandbox::wrap(&opts.workspace);
 
     // The agent's `ofch mcp` commands end up here, outside the sandbox
     ofch_core::mcp::remove_old_answers(&env::temp_dir());
@@ -1734,7 +1760,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 };
                 let door = || mcp_host.as_ref().map(|host| (host, &questions));
                 let (mut code, mut output, mut log_path) =
-                    run_bash(cmd, &opts.workspace, timeout, &cancel, wrap, door().map(|(host, questions)| McpDoor { host, questions, ask: &mut ask }));
+                    run_bash(cmd, &opts.workspace, timeout, &cancel, wrap, opts.trust, door().map(|(host, questions)| McpDoor { host, questions, ask: &mut ask }));
                 let failed = code != 0 && !cancel.load(Ordering::Relaxed);
                 let blocked = if failed && !wrap.is_empty() { detect_sandbox_credential_denial(cmd, code, &output) } else { None };
                 if let Some((path, reason)) = blocked {
@@ -1758,7 +1784,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                         opts.trust = matches!(choice, ConfirmChoice::ApproveAll);
                         trusted.store(opts.trust, Ordering::Relaxed);
                         (code, output, log_path) =
-                            run_bash(cmd, &opts.workspace, timeout, &cancel, &[], door().map(|(host, questions)| McpDoor { host, questions, ask: &mut ask }));
+                            run_bash(cmd, &opts.workspace, timeout, &cancel, &[], true, door().map(|(host, questions)| McpDoor { host, questions, ask: &mut ask }));
                     }
                 }
                 // Smart post-edit diagnostics (0ms on read turns, 0 tokens when clean)
@@ -1771,7 +1797,8 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                     };
                     if before != after {
                         if let Some(errs) = tier3::maybe_run_post_edit_diagnostics(&opts.workspace, &before, &after, own_wrap) {
-                            output = format!("{output}\n\n{errs}");
+                            let safe_errs = redact_secrets(&errs);
+                            output = format!("{output}\n\n{safe_errs}");
                         }
                         // A check can write files too, for example a lock file
                         files_after = snapshots.as_mut().and_then(|s| s.take(own_wrap));
@@ -1929,7 +1956,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
     let workspace_files = index_workspace_files(&opts.workspace, 600);
 
     loop {
-        let git_part = match get_git_info(&opts.workspace, &sandbox::own_wrap(opts.trust)) {
+        let git_part = match get_git_info(&opts.workspace, &sandbox::own_wrap(&opts.workspace, opts.trust)) {
             Some((br, dirty)) => format!("{br}{}", if dirty { "*" } else { "" }),
             None => opts.workspace.file_name().and_then(|n| n.to_str()).unwrap_or(".").to_string(),
         };
@@ -2095,8 +2122,8 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
                 println!("{} Turn timestamps {}.\n", accent("✓", &theme, c), if opts.show_timestamps { bold("enabled", c) } else { dim("disabled", c) });
                 continue;
             }
-            "/diff" => { print_git_diff(&opts.workspace, &sandbox::own_wrap(opts.trust), c); continue; }
-            "/check" => { let _ = tier3::print_diagnostics(&opts.workspace, &theme); continue; }
+            "/diff" => { print_git_diff(&opts.workspace, &sandbox::own_wrap(&opts.workspace, opts.trust), c); continue; }
+            "/check" => { let _ = tier3::print_diagnostics(&opts.workspace, &sandbox::own_wrap(&opts.workspace, opts.trust), &theme); continue; }
             "/autocheck" => {
                 opts.auto_check = !opts.auto_check;
                 save_config_key("auto_check", Value::Bool(opts.auto_check));
@@ -2559,13 +2586,14 @@ fn run_cli(args: Vec<String>) -> i32 {
                 return 0;
             }
             "check" => {
-                match validate_simple_subcommand_args("check", &args[1..], &[]) {
+                match validate_simple_subcommand_args("check", &args[1..], &["--trust"]) {
                     Ok(true) => { print_subcommand_help("check", &theme); return 0; }
                     Err(e) => { eprintln!("{e}"); return 2; }
                     Ok(false) => {}
                 }
                 let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                return if tier3::print_diagnostics(&cwd, &theme) { 0 } else { 1 };
+                let trust = trust_setting(&args[1..], &saved_cfg);
+                return if tier3::print_diagnostics(&cwd, &sandbox::own_wrap(&cwd, trust), &theme) { 0 } else { 1 };
             }
             "exec" => {
                 if flags[1..].iter().any(|a| a == "-h" || a == "--help") {
@@ -2807,7 +2835,7 @@ mod tests {
         let marker = env::temp_dir().join(format!("ofch-to-{}", make_session_id()));
         let t = Instant::now();
         let cmd = format!("echo hi; (sleep 7; touch '{}') ; true", marker.display());
-        let (code, out, _) = run_bash(&cmd, Path::new("."), Some(1.0), &never, &[], None);
+        let (code, out, _) = run_bash(&cmd, Path::new("."), Some(1.0), &never, &[], false, None);
         assert_eq!(code, 124);
         assert!(out.contains("hi") && out.contains("timed out after 5s"), "{out}");
         assert!(t.elapsed() < Duration::from_secs(7));
@@ -2837,7 +2865,7 @@ mod tests {
     fn run_bash_does_not_wait_for_background_children_and_can_be_cancelled() {
         let flag = Arc::new(AtomicBool::new(false));
         let t = Instant::now();
-        let (code, out, _) = run_bash("sleep 12 & echo up; echo e >&2", Path::new("."), None, &flag, &[], None);
+        let (code, out, _) = run_bash("sleep 12 & echo up; echo e >&2", Path::new("."), None, &flag, &[], false, None);
         assert!(code == 0 && out.starts_with("up\n[stderr]\ne"), "{out}");
         assert!(t.elapsed() < Duration::from_secs(5));
 
@@ -2847,7 +2875,7 @@ mod tests {
             f2.store(true, Ordering::Relaxed);
         });
         let t = Instant::now();
-        assert_eq!(run_bash("sleep 12", Path::new("."), None, &flag, &[], None).0, 130);
+        assert_eq!(run_bash("sleep 12", Path::new("."), None, &flag, &[], false, None).0, 130);
         assert!(t.elapsed() < Duration::from_secs(5));
     }
 
@@ -2948,5 +2976,44 @@ mod tests {
         assert!(fresh.exists(), "fresh ofch-out-*.log must remain");
         assert!(other.exists(), "unrelated files must remain");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn headless_sandbox_gate_fails_closed_off_linux_without_trust() {
+        // Non-Linux / nested macOS where linux_sandbox_problem() is None and sandbox_available() is false
+        let msg = headless_sandbox_block_reason(false, false, false, None)
+            .expect("headless run without sandbox or --trust must fail closed");
+        assert!(msg.contains("--trust"), "{msg}");
+
+        // Linux with explicit problem message preserves the diagnostic hint
+        let linux_msg = headless_sandbox_block_reason(false, false, false, Some("AppArmor blocked userns"))
+            .expect("Linux headless run without sandbox must fail closed");
+        assert!(linux_msg.contains("AppArmor blocked userns") && linux_msg.contains("--trust"), "{linux_msg}");
+
+        // Allowed when `--trust` is passed, or interactive user can be asked, or sandbox is available
+        assert!(headless_sandbox_block_reason(false, true, false, None).is_none());
+        assert!(headless_sandbox_block_reason(true, false, false, None).is_none());
+        assert!(headless_sandbox_block_reason(false, false, true, None).is_none());
+    }
+
+    #[test]
+    fn post_edit_diagnostic_errors_are_secret_redacted() {
+        let raw = "[TypeScript auto-check]\nerror: sk-ant-api03-1234567890abcdef123456 leaked ghp_1234567890abcdefghij1234567890";
+        let safe = redact_secrets(raw);
+        assert!(!safe.contains("sk-ant-api03-1234567890abcdef123456"), "{safe}");
+        assert!(!safe.contains("ghp_1234567890abcdefghij1234567890"), "{safe}");
+        assert!(safe.contains("[REDACTED_SECRET]"), "{safe}");
+    }
+
+    #[test]
+    fn from_record_rejects_path_traversal_session_ids() {
+        for bad in ["../victim", "../../.config/ofch/config", "a/b", "a\\b", "", "..", "id with spaces", &"a".repeat(65)] {
+            let rec = json!({ "id": bad, "title": "t", "contents": [] });
+            let st = SessionState::from_record(&rec);
+            assert_ne!(st.id, bad, "must reject traversal/invalid id {bad:?}");
+            assert!(ofch_core::validate::validate_session_id(&st.id).is_ok());
+        }
+        let valid = SessionState::from_record(&json!({ "id": "cli-abc123_def", "title": "t", "contents": [] }));
+        assert_eq!(valid.id, "cli-abc123_def");
     }
 }

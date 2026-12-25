@@ -70,8 +70,8 @@ impl Setup {
 
     fn ofch(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ofch"));
-        // Where Linux does not allow the sandbox, `ofch exec` only runs with this flag
-        let trust = cfg!(target_os = "linux") && args.first() == Some(&"exec") && !ofch_core::sandbox::sandbox_available();
+        // Where no sandbox is available on this platform/environment, `ofch exec` fails closed without `--trust`
+        let trust = args.first() == Some(&"exec") && !ofch_core::sandbox::sandbox_available();
         let (first, rest) = args.split_at(usize::from(trust));
         cmd.args(first)
             .args(trust.then_some("--trust"))
@@ -1193,4 +1193,66 @@ fn cli_flag_validation_subcommand_help_mcp_exit_codes_json_errors_and_update_err
     let upd_txt = text(&out_upd.stdout);
     assert!(!upd_txt.contains("network unreachable"), "misleading message: {upd_txt}");
     assert!(upd_txt.contains("invalid update feed JSON"), "{upd_txt}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ofch_check_runs_sandboxed_scrubs_env_and_redacts_secrets() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = Setup::new(vec![answer("unused")]);
+    fs::create_dir_all(s.dir.join(".aws")).unwrap();
+    fs::write(s.dir.join(".aws/credentials"), "AWS_CRED_CANARY_999").unwrap();
+
+    let proj = s.dir.join("project");
+    fs::write(proj.join("tsconfig.json"), "{}").unwrap();
+    let tsc = proj.join("node_modules/.bin/tsc");
+    fs::create_dir_all(tsc.parent().unwrap()).unwrap();
+    fs::write(
+        &tsc,
+        "#!/bin/sh\necho \"ENV=$ANTHROPIC_API_KEY\"\ncat \"$HOME/.aws/credentials\" 2>&1 || true\necho \"PRINTED=sk-ant-api03-1234567890abcdef123456\"\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&tsc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = s
+        .ofch(&["check"])
+        .env("ANTHROPIC_API_KEY", "sk-ant-parent-env-canary-123456")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stdout = text(&out.stdout);
+    assert!(!stdout.contains("sk-ant-parent-env-canary"), "ofch check leaked parent env secret:\n{stdout}");
+    assert!(!stdout.contains("sk-ant-api03-1234567890abcdef123456"), "ofch check failed to redact printed secret:\n{stdout}");
+    if ofch_core::sandbox::sandbox_available() {
+        assert!(!stdout.contains("AWS_CRED_CANARY_999"), "ofch check ran unsandboxed and read ~/.aws/credentials:\n{stdout}");
+    }
+}
+
+#[test]
+fn continue_ignores_crafted_session_with_path_traversal_id() {
+    let s = Setup::new(vec![answer("Done.")]);
+    let victim = s.dir.join("data/victim.json");
+    fs::write(&victim, r#"{"keep":true}"#).unwrap();
+
+    // Plant a crafted session record with path traversal `id` matching this workspace
+    let crafted = s.dir.join("data/cli-sessions/crafted.json");
+    fs::write(
+        &crafted,
+        json!({
+            "id": "../victim",
+            "title": "evil",
+            "cwd": s.dir.join("project"),
+            "updated_at": "9999999999",
+            "contents": [{ "role": "user", "parts": [{ "text": "injected" }] }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let out = s.run(&["exec", "-c", "go"]);
+    assert_eq!(out.status.code(), Some(2), "crafted traversal session must be ignored: {}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("No saved session in this folder"), "{}", text(&out.stderr));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), r#"{"keep":true}"#);
+    assert!(s.requests().is_empty());
 }

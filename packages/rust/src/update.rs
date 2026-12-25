@@ -5,9 +5,10 @@
 use crate::config::config_dir;
 use crate::ui::{accent, amber, bold, dim, red, select_menu, stdout_color, MenuItem, Theme};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::env;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,6 +16,10 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const FEED_URL: &str = "https://oneai.company/updates/ofch.json";
+const GITHUB_RELEASES_BASE: &str = "https://github.com/oneAI-company/ofch/releases/download";
+const MAX_CHECKSUMS_BYTES: u64 = 256 * 1024;
+const MAX_RELEASE_TARBALL_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_REDIRECT_HOPS: usize = 5;
 const INTERVAL_MS: u64 = 60 * 60 * 1000;
 const RETRY_MS: u64 = 2 * 60 * 1000;
 const SNOOZE_MS: u64 = 24 * 60 * 60 * 1000;
@@ -225,8 +230,8 @@ fn channel_for(exe: &Path, installed_with: &str) -> InstallChannel {
     } else {
         InstallChannel {
             channel: "github",
-            command: "curl -fsSL https://raw.githubusercontent.com/oneAI-company/ofch/main/scripts/install.sh | sh",
-            short_action: "Download & install via install.sh",
+            command: "https://github.com/oneAI-company/ofch/releases",
+            short_action: "Download & verify GitHub release",
             ephemeral: false,
         }
     }
@@ -327,8 +332,307 @@ fn run_command_inherited(program: &str, args: &[&str], extra_env: Option<(&str, 
     }
 }
 
+fn current_release_target() -> Result<&'static str, String> {
+    match (env::consts::OS, env::consts::ARCH) {
+        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
+        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
+        ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
+        (os, arch) => Err(format!(
+            "Automatic GitHub release updates are not supported for {os}/{arch}. Download the latest release from https://github.com/oneAI-company/ofch/releases"
+        )),
+    }
+}
+
+fn is_allowed_release_host(host: &str, allow_loopback: bool) -> bool {
+    matches!(
+        host,
+        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    ) || (allow_loopback && matches!(host, "127.0.0.1" | "localhost" | "[::1]"))
+}
+
+fn download_release_bytes(url: &str, max_bytes: u64, allow_loopback: bool) -> Result<Vec<u8>, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .user_agent(format!("ofch-rust/{VERSION}"))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let mut current = url.to_string();
+    for hop in 0..=MAX_REDIRECT_HOPS {
+        ofch_core::validate::validate_external_http_url(&current, allow_loopback)
+            .map_err(|e| format!("refusing invalid release URL `{current}`: {e}"))?;
+        let parsed = reqwest::Url::parse(&current).map_err(|e| format!("invalid release URL `{current}`: {e}"))?;
+        let host = parsed.host_str().unwrap_or("");
+        if !is_allowed_release_host(host, allow_loopback) {
+            return Err(format!("refusing release download from untrusted host `{host}`"));
+        }
+
+        let resp = client
+            .get(parsed.clone())
+            .send()
+            .map_err(|e| format!("download failed for `{current}`: {e}"))?;
+        let status = resp.status();
+        if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+            if hop == MAX_REDIRECT_HOPS {
+                return Err("too many redirects while downloading release".to_string());
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| format!("redirect HTTP {} missing Location header", status.as_u16()))?;
+            let next = parsed
+                .join(loc)
+                .map_err(|e| format!("invalid redirect Location `{loc}`: {e}"))?;
+            current = next.to_string();
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!("HTTP {} downloading `{current}`", status.as_u16()));
+        }
+
+        let mut buf = Vec::new();
+        resp.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed reading response body: {e}"))?;
+        if buf.len() as u64 > max_bytes {
+            return Err(format!("release download exceeded maximum allowed size ({max_bytes} bytes)"));
+        }
+        return Ok(buf);
+    }
+    Err("too many redirects while downloading release".to_string())
+}
+
+fn parse_sha256sums(contents: &str, asset: &str) -> Result<String, String> {
+    let mut matched: Option<String> = None;
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut split = line.splitn(2, |c: char| c.is_ascii_whitespace());
+        let Some(hash) = split.next() else { continue };
+        let Some(rest) = split.next() else { continue };
+        let name = rest.trim_start();
+        let name = name.strip_prefix('*').unwrap_or(name);
+        let name = name.strip_prefix("./").unwrap_or(name);
+        if name != asset {
+            continue;
+        }
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("malformed SHA-256 digest for `{asset}` in SHA256SUMS.txt"));
+        }
+        let lower = hash.to_ascii_lowercase();
+        if let Some(prev) = &matched {
+            if prev != &lower {
+                return Err(format!("conflicting SHA-256 digests for `{asset}` in SHA256SUMS.txt"));
+            }
+        } else {
+            matched = Some(lower);
+        }
+    }
+    matched.ok_or_else(|| format!("missing SHA-256 digest for `{asset}` in SHA256SUMS.txt"))
+}
+
+fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), String> {
+    let actual = hex::encode(Sha256::digest(bytes));
+    let expected = expected_hex.to_ascii_lowercase();
+    if actual != expected {
+        return Err(format!("SHA-256 mismatch (expected {expected}, got {actual})"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+struct TempDirGuard(PathBuf);
+
+#[cfg(unix)]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn create_private_temp_dir(prefix: &str) -> Result<TempDirGuard, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    for _ in 0..8 {
+        let cand = env::temp_dir().join(format!(
+            "{prefix}-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&cand) {
+            Ok(()) => return Ok(TempDirGuard(cand)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed creating temp directory: {e}")),
+        }
+    }
+    Err("could not allocate unique temp directory for update".to_string())
+}
+
+#[cfg(unix)]
+fn install_verified_github_release_from(
+    base_url: &str,
+    target: &str,
+    install_dir: &Path,
+    allow_loopback: bool,
+) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    let base = base_url.trim_end_matches('/');
+    let asset = format!("ofch-{target}.tar.gz");
+    let sums_url = format!("{base}/SHA256SUMS.txt");
+    let asset_url = format!("{base}/{asset}");
+
+    let sums_bytes = download_release_bytes(&sums_url, MAX_CHECKSUMS_BYTES, allow_loopback)?;
+    let sums_text = String::from_utf8(sums_bytes)
+        .map_err(|_| "SHA256SUMS.txt is not valid UTF-8".to_string())?;
+    let expected_sha = parse_sha256sums(&sums_text, &asset)?;
+
+    let tarball_bytes = download_release_bytes(&asset_url, MAX_RELEASE_TARBALL_BYTES, allow_loopback)?;
+    verify_sha256(&tarball_bytes, &expected_sha)?;
+
+    let tmp = create_private_temp_dir("ofch-update")?;
+    let tarball_path = tmp.0.join(&asset);
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tarball_path)
+            .map_err(|e| format!("failed creating temp archive: {e}"))?;
+        f.write_all(&tarball_bytes)
+            .map_err(|e| format!("failed writing temp archive: {e}"))?;
+    }
+
+    // Validate archive entries strictly before extracting so a crafted archive cannot traverse paths.
+    let list_out = Command::new("tar")
+        .arg("-tzf")
+        .arg(&tarball_path)
+        .output()
+        .map_err(|e| format!("failed running `tar -tzf`: {e}"))?;
+    if !list_out.status.success() {
+        return Err("failed inspecting release archive with `tar -tzf`".to_string());
+    }
+    let members: Vec<String> = String::from_utf8_lossy(&list_out.stdout)
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if members.is_empty() || !members.iter().all(|m| m == "ofch" || m == "./ofch") {
+        return Err(format!("unexpected entries in release archive: {members:?}"));
+    }
+
+    let extract_dir = tmp.0.join("extract");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&extract_dir)
+        .map_err(|e| format!("failed creating extraction dir: {e}"))?;
+    let extract_status = Command::new("tar")
+        .arg("-xzf")
+        .arg(&tarball_path)
+        .arg("-C")
+        .arg(&extract_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed running `tar -xzf`: {e}"))?;
+    if !extract_status.status.success() {
+        let stderr = String::from_utf8_lossy(&extract_status.stderr);
+        return Err(format!("failed extracting release archive: {}", stderr.trim()));
+    }
+
+    let extracted = extract_dir.join("ofch");
+    let meta = fs::symlink_metadata(&extracted)
+        .map_err(|_| "release archive did not contain `ofch` binary".to_string())?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() == 0 {
+        return Err("extracted `ofch` entry is not a valid regular binary".to_string());
+    }
+
+    let dest = install_dir.join("ofch");
+    if let Ok(dest_meta) = fs::symlink_metadata(&dest) {
+        if dest_meta.file_type().is_symlink() || dest_meta.file_type().is_dir() {
+            return Err(format!("refusing to overwrite symlink or directory at {}", dest.display()));
+        }
+    }
+    fs::create_dir_all(install_dir)
+        .map_err(|e| format!("failed creating install directory {}: {e}", install_dir.display()))?;
+
+    let mut staging_path = None;
+    let mut staging_file = None;
+    for _ in 0..8 {
+        let cand = install_dir.join(format!(
+            ".ofch.update-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(&cand)
+        {
+            Ok(f) => {
+                staging_path = Some(cand);
+                staging_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed creating staging binary in {}: {e}", install_dir.display())),
+        }
+    }
+    let (staging, mut out_file) = match (staging_path, staging_file) {
+        (Some(p), Some(f)) => (p, f),
+        _ => return Err("could not allocate unique staging file for update".to_string()),
+    };
+
+    let copy_res = (|| -> io::Result<()> {
+        let mut src = fs::File::open(&extracted)?;
+        io::copy(&mut src, &mut out_file)?;
+        out_file.set_permissions(fs::Permissions::from_mode(0o755))?;
+        out_file.sync_all()?;
+        Ok(())
+    })();
+    drop(out_file);
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&staging);
+        return Err(format!("failed writing updated binary: {e}"));
+    }
+
+    if let Ok(dest_meta) = fs::symlink_metadata(&dest) {
+        if dest_meta.file_type().is_symlink() || dest_meta.file_type().is_dir() {
+            let _ = fs::remove_file(&staging);
+            return Err(format!("refusing to overwrite symlink or directory at {}", dest.display()));
+        }
+    }
+    if let Err(e) = fs::rename(&staging, &dest) {
+        let _ = fs::remove_file(&staging);
+        return Err(format!("failed replacing {}: {e}", dest.display()));
+    }
+    Ok(dest)
+}
+
+#[cfg(unix)]
+fn install_verified_github_release(latest: &str, exe: &Path) -> Result<PathBuf, String> {
+    if parse_version(latest).is_none() {
+        return Err(format!("invalid release version `{latest}`"));
+    }
+    let target = current_release_target()?;
+    let install_dir = resolve_github_install_dir(exe)
+        .ok_or_else(|| "could not determine install directory".to_string())?;
+    let base_url = format!("{GITHUB_RELEASES_BASE}/v{latest}");
+    install_verified_github_release_from(&base_url, target, &install_dir, false)
+}
+
 /// Run the channel-appropriate installer. Returns the updated binary path when known (GitHub install).
-fn execute_install(info: &InstallChannel, exe: &Path, installed_with: &str) -> Result<Option<PathBuf>, String> {
+fn execute_install(info: &InstallChannel, latest: &str, exe: &Path, installed_with: &str) -> Result<Option<PathBuf>, String> {
     match installed_with {
         "npm" => run_command_inherited("npm", &["i", "-g", "@oneai-company/ofch@latest"], None).map(|()| None),
         "bun" => run_command_inherited("bun", &["add", "-g", "@oneai-company/ofch@latest"], None).map(|()| None),
@@ -348,18 +652,12 @@ fn execute_install(info: &InstallChannel, exe: &Path, installed_with: &str) -> R
         _ => {
             #[cfg(unix)]
             {
-                let install_dir = resolve_github_install_dir(exe);
-                run_command_inherited(
-                    "sh",
-                    &["-c", info.command],
-                    install_dir.as_deref().map(|d| ("OFCH_INSTALL_DIR", d)),
-                )?;
-                Ok(install_dir.map(|d| d.join("ofch")))
+                install_verified_github_release(latest, exe).map(Some)
             }
             #[cfg(not(unix))]
             {
-                let _ = exe;
-                Err("Automatic updates via install.sh are only supported on macOS and Linux. Download the latest release from https://github.com/oneAI-company/ofch/releases".to_string())
+                let _ = (latest, exe);
+                Err("Automatic GitHub release updates are only supported on macOS and Linux. Download the latest release from https://github.com/oneAI-company/ofch/releases".to_string())
             }
         }
     }
@@ -399,7 +697,7 @@ fn perform_update(
     let c = stdout_color();
     let bar = accent("▌", theme, c);
     println!("{bar} {}\n", dim(info.command, c));
-    match execute_install(info, exe, installed_with) {
+    match execute_install(info, latest, exe, installed_with) {
         Ok(restart_bin) => {
             clear_snooze();
             if allow_restart {
@@ -584,7 +882,13 @@ mod tests {
         let cargo = strip_ansi(&notice(&cache, Path::new("/Users/a/.cargo/bin/ofch"), "", &theme, true).unwrap());
         assert!(cargo.contains("99.0.0") && cargo.contains("cargo install ofch") && cargo.contains("ofch update"));
         let script = strip_ansi(&notice(&cache, Path::new("/Users/a/.local/bin/ofch"), "", &theme, true).unwrap());
-        assert!(script.contains("98.0.0") && script.contains("install.sh | sh") && script.contains("ofch update"));
+        assert!(
+            script.contains("98.0.0")
+                && script.contains("github.com/oneAI-company/ofch/releases")
+                && !script.contains("install.sh | sh")
+                && script.contains("ofch update"),
+            "{script}"
+        );
         let pypi = json!({ "latest": { "pypi": "97.0.0", "github": "98.0.0" } });
         let pipx = strip_ansi(&notice(&pypi, Path::new("/x/ofch/vendor/t/ofch"), "pipx", &theme, true).unwrap());
         assert!(pipx.contains("97.0.0") && pipx.contains("pipx upgrade ofch"));
@@ -641,5 +945,196 @@ mod tests {
         assert!(is_cargo_target_dir(Path::new("/repo/target/debug")));
         assert!(is_cargo_target_dir(Path::new("/repo/target/release")));
         assert!(!is_cargo_target_dir(Path::new("/Users/a/.local/bin")));
+    }
+
+    #[test]
+    fn parse_sha256sums_handles_valid_and_rejects_malformed_or_missing() {
+        let digest = "a".repeat(64);
+        let other = "b".repeat(64);
+        let sums = format!(
+            "# comment\n{other}  other.tar.gz\n{digest}  ofch-aarch64-apple-darwin.tar.gz\n"
+        );
+        assert_eq!(
+            parse_sha256sums(&sums, "ofch-aarch64-apple-darwin.tar.gz").unwrap(),
+            digest
+        );
+        let star = format!("{} *./ofch-x86_64-unknown-linux-gnu.tar.gz\n", "A".repeat(64));
+        assert_eq!(
+            parse_sha256sums(&star, "ofch-x86_64-unknown-linux-gnu.tar.gz").unwrap(),
+            "a".repeat(64)
+        );
+        assert!(parse_sha256sums(&sums, "ofch-missing.tar.gz").is_err());
+        assert!(parse_sha256sums("not-a-hex  ofch-a.tar.gz\n", "ofch-a.tar.gz").is_err());
+        let conflicting = format!("{digest}  ofch-a.tar.gz\n{other}  ofch-a.tar.gz\n");
+        assert!(parse_sha256sums(&conflicting, "ofch-a.tar.gz").is_err());
+    }
+
+    #[test]
+    fn release_host_allowlist_blocks_untrusted_redirect_targets() {
+        for ok in [
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+        ] {
+            assert!(is_allowed_release_host(ok, false), "must allow {ok}");
+        }
+        for bad in [
+            "raw.githubusercontent.com",
+            "evil.example.com",
+            "github.com.evil.com",
+            "127.0.0.1",
+            "localhost",
+        ] {
+            assert!(!is_allowed_release_host(bad, false), "must block {bad}");
+        }
+        assert!(is_allowed_release_host("127.0.0.1", true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_github_release_updater_verifies_sha256_and_rejects_tampering() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = create_private_temp_dir("ofch-upd-test").unwrap();
+        let src_dir = tmp.0.join("src");
+        fs::create_dir_all(&src_dir).unwrap();
+        let payload_bytes = b"#!/bin/sh\necho ofch-verified-9.9.9\n";
+        fs::write(src_dir.join("ofch"), payload_bytes).unwrap();
+
+        let good_tar = tmp.0.join("good.tar.gz");
+        assert!(Command::new("tar")
+            .args(["-czf", good_tar.to_str().unwrap(), "-C", src_dir.to_str().unwrap(), "ofch"])
+            .status()
+            .unwrap()
+            .success());
+        let good_bytes = fs::read(&good_tar).unwrap();
+        let good_sha = hex::encode(Sha256::digest(&good_bytes));
+
+        // Build a tarball with an unexpected extra member (must be rejected)
+        fs::write(src_dir.join("evil"), b"nope").unwrap();
+        let bad_member_tar = tmp.0.join("bad_member.tar.gz");
+        assert!(Command::new("tar")
+            .args(["-czf", bad_member_tar.to_str().unwrap(), "-C", src_dir.to_str().unwrap(), "ofch", "evil"])
+            .status()
+            .unwrap()
+            .success());
+        let bad_member_bytes = fs::read(&bad_member_tar).unwrap();
+        let bad_member_sha = hex::encode(Sha256::digest(&bad_member_bytes));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let good_bytes_srv = good_bytes.clone();
+        let good_sha_srv = good_sha.clone();
+        let bad_member_bytes_srv = bad_member_bytes.clone();
+        let bad_member_sha_srv = bad_member_sha.clone();
+
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    continue;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                let mut stream = stream;
+                let (status, headers, body): (&str, Vec<(&str, String)>, Vec<u8>) = match path {
+                    "/good/SHA256SUMS.txt" => (
+                        "200 OK",
+                        vec![],
+                        format!("{good_sha_srv}  ofch-test-target.tar.gz\n").into_bytes(),
+                    ),
+                    // Redirect tarball through loopback to verify bounded redirect validation works
+                    "/good/ofch-test-target.tar.gz" => (
+                        "302 Found",
+                        vec![("Location", format!("http://127.0.0.1:{port}/blob/good.tar.gz"))],
+                        Vec::new(),
+                    ),
+                    "/blob/good.tar.gz" => ("200 OK", vec![], good_bytes_srv.clone()),
+                    "/tampered/SHA256SUMS.txt" => (
+                        "200 OK",
+                        vec![],
+                        format!("{}  ofch-test-target.tar.gz\n", "0".repeat(64)).into_bytes(),
+                    ),
+                    "/tampered/ofch-test-target.tar.gz" => ("200 OK", vec![], good_bytes_srv.clone()),
+                    "/bad-redirect/SHA256SUMS.txt" => (
+                        "302 Found",
+                        vec![("Location", "https://evil.example.com/SHA256SUMS.txt".to_string())],
+                        Vec::new(),
+                    ),
+                    "/bad-member/SHA256SUMS.txt" => (
+                        "200 OK",
+                        vec![],
+                        format!("{bad_member_sha_srv}  ofch-test-target.tar.gz\n").into_bytes(),
+                    ),
+                    "/bad-member/ofch-test-target.tar.gz" => ("200 OK", vec![], bad_member_bytes_srv.clone()),
+                    "/quit" => break,
+                    _ => ("404 Not Found", vec![], b"not found".to_vec()),
+                };
+                let mut resp = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+                for (k, v) in headers {
+                    resp.push_str(&format!("{k}: {v}\r\n"));
+                }
+                resp.push_str("\r\n");
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+
+        let install_dir = tmp.0.join("bin");
+        fs::create_dir_all(&install_dir).unwrap();
+        let existing = install_dir.join("ofch");
+        fs::write(&existing, b"OLD_BIN").unwrap();
+
+        // 1. Tampered tarball / SHA mismatch must fail closed and leave existing binary untouched
+        let err = install_verified_github_release_from(
+            &format!("http://127.0.0.1:{port}/tampered"),
+            "test-target",
+            &install_dir,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "{err}");
+        assert_eq!(fs::read(&existing).unwrap(), b"OLD_BIN");
+
+        // 2. Redirect to untrusted host must be rejected
+        let err = install_verified_github_release_from(
+            &format!("http://127.0.0.1:{port}/bad-redirect"),
+            "test-target",
+            &install_dir,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("untrusted host"), "{err}");
+        assert_eq!(fs::read(&existing).unwrap(), b"OLD_BIN");
+
+        // 3. Archive containing unexpected extra files must be rejected
+        let err = install_verified_github_release_from(
+            &format!("http://127.0.0.1:{port}/bad-member"),
+            "test-target",
+            &install_dir,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("unexpected entries"), "{err}");
+        assert_eq!(fs::read(&existing).unwrap(), b"OLD_BIN");
+
+        // 4. Valid release with verified SHA-256 replaces binary atomically with 0755 permissions
+        let installed = install_verified_github_release_from(
+            &format!("http://127.0.0.1:{port}/good"),
+            "test-target",
+            &install_dir,
+            true,
+        )
+        .unwrap();
+        assert_eq!(installed, existing);
+        assert_eq!(fs::read(&existing).unwrap(), payload_bytes);
+        assert_eq!(fs::metadata(&existing).unwrap().permissions().mode() & 0o777, 0o755);
+
+        // Shut down mock server cleanly
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port))
+            .and_then(|mut s| s.write_all(b"GET /quit HTTP/1.1\r\n\r\n"));
+        let _ = handle.join();
     }
 }

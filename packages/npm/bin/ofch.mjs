@@ -105,6 +105,283 @@ function configDir() {
   return path.join(base, "ofch");
 }
 
+const VALID_SESSION_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+function isValidSessionId(id) {
+  return typeof id === "string" && VALID_SESSION_ID_RE.test(id);
+}
+
+/**
+ * Validate an external HTTP(S) URL before opening in a browser or sending credentials.
+ * Permits `https://` to any host, and `http://` strictly to loopback (`localhost`, `127.0.0.1`, `[::1]`)
+ * when `allowLoopbackHttp` is true. Rejects userinfo, backslashes, control/whitespace chars, and shell metachars.
+ */
+function validateExternalHttpUrl(rawUrl, allowLoopbackHttp = false) {
+  if (typeof rawUrl !== "string" || rawUrl.length === 0) {
+    throw new Error("URL must not be empty.");
+  }
+  if (/[\u0000-\u001f\u007f\s\\"'`<>|^;]/.test(rawUrl)) {
+    throw new Error("URL contains forbidden whitespace, control, or shell characters.");
+  }
+  if (rawUrl.includes("&&")) {
+    throw new Error("URL contains forbidden `&&` sequence.");
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("Invalid URL format.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("URL must not contain userinfo credentials.");
+  }
+  const schemeIdx = rawUrl.indexOf("://");
+  if (schemeIdx >= 0) {
+    const afterScheme = rawUrl.slice(schemeIdx + 3);
+    const authority = afterScheme.split(/[/?#]/, 1)[0] || "";
+    if (authority.includes("@")) {
+      throw new Error("URL authority must not contain `@`.");
+    }
+  }
+  const host = parsed.hostname;
+  if (!host || !/^[A-Za-z0-9.\-:\[\]]+$/.test(host)) {
+    throw new Error("URL host contains invalid characters.");
+  }
+  const isStrictLoopback = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+  if (parsed.protocol === "https:") return rawUrl;
+  if (parsed.protocol === "http:" && allowLoopbackHttp && isStrictLoopback) return rawUrl;
+  if (parsed.protocol === "http:") {
+    throw new Error("Only https:// URLs are allowed (non-loopback http:// is blocked).");
+  }
+  throw new Error(`Unsupported URL scheme \`${parsed.protocol}\`: only https:// is allowed.`);
+}
+
+/**
+ * Atomically write a private file with 0600 permissions, rejecting symlinks and directories.
+ */
+function writePrivateFileAtomic(filePath, content) {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink() || st.isDirectory()) {
+      throw new Error(`Refusing to write private file through symlink or directory: ${filePath}`);
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  const parent = path.dirname(filePath);
+  fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+  const baseName = path.basename(filePath) || "private";
+  let tmpPath = null;
+  let fd = null;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const cand = path.join(parent, `.${baseName}.tmp-${process.pid}-${crypto.randomBytes(8).toString("hex")}`);
+    try {
+      fd = fs.openSync(cand, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+      tmpPath = cand;
+      break;
+    } catch (err) {
+      if (err?.code === "EEXIST") continue;
+      throw err;
+    }
+  }
+  if (fd === null || tmpPath === null) {
+    throw new Error("Could not allocate unique temporary file.");
+  }
+  try {
+    const buf = Buffer.isBuffer(content) ? content : Buffer.from(String(content), "utf8");
+    fs.writeFileSync(fd, buf);
+    try {
+      fs.fchmodSync(fd, 0o600);
+    } catch {
+      // Windows does not enforce POSIX mode bits via fchmod
+    }
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    try {
+      const st = fs.lstatSync(filePath);
+      if (st.isSymbolicLink() || st.isDirectory()) {
+        throw new Error(`Refusing to write private file through symlink or directory: ${filePath}`);
+      }
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+    }
+    fs.renameSync(tmpPath, filePath);
+    tmpPath = null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    if (tmpPath !== null) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+const SAFE_SANDBOX_ENV_EXACT = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TERM",
+  "TERM_PROGRAM",
+  "TERM_PROGRAM_VERSION",
+  "COLORTERM",
+  "NO_COLOR",
+  "CLICOLOR",
+  "CLICOLOR_FORCE",
+  "FORCE_COLOR",
+  "LANG",
+  "LANGUAGE",
+  "TZ",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "COLUMNS",
+  "LINES",
+  "PWD",
+  "SHLVL",
+  "EDITOR",
+  "VISUAL",
+  "PAGER",
+  "CI",
+  "RUSTUP_HOME",
+  "CARGO_HOME",
+  "VOLTA_HOME",
+  "NVM_DIR",
+  "FNM_DIR",
+  "GOPATH",
+  "GOROOT",
+  "GOMODCACHE",
+  "GOCACHE",
+  "VIRTUAL_ENV",
+  "CONDA_DEFAULT_ENV",
+  "CONDA_PREFIX",
+  "PYENV_ROOT",
+  "PNPM_HOME",
+  "BUN_INSTALL",
+  "DENO_DIR",
+  "JAVA_HOME",
+  "ANDROID_HOME",
+  "SDKROOT",
+  "CC",
+  "CXX",
+  "CFLAGS",
+  "CXXFLAGS",
+  "LDFLAGS",
+  "PKG_CONFIG_PATH",
+  "MANPATH",
+  "INFOPATH",
+]);
+
+const SAFE_WIN32_ENV_UPPER = new Set([
+  "PATH",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+  "WINDIR",
+  "USERPROFILE",
+  "HOMEDRIVE",
+  "HOMEPATH",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "COMMONPROGRAMFILES",
+  "OS",
+  "PROCESSOR_ARCHITECTURE",
+  "NUMBER_OF_PROCESSORS",
+  "MSYSTEM",
+  "TEMP",
+  "TMP",
+]);
+
+function isSafeSandboxEnvKey(key) {
+  if (SAFE_SANDBOX_ENV_EXACT.has(key) || key.startsWith("LC_") || key.startsWith("XDG_")) {
+    return true;
+  }
+  if (process.platform === "win32" && SAFE_WIN32_ENV_UPPER.has(key.toUpperCase())) {
+    return true;
+  }
+  return false;
+}
+
+function buildSandboxedEnv(extra = {}) {
+  const clean = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined && isSafeSandboxEnvKey(k)) {
+      clean[k] = v;
+    }
+  }
+  clean.NPM_CONFIG_USERCONFIG = "/dev/null";
+  clean.GIT_TERMINAL_PROMPT = "0";
+  clean.PYTHONUNBUFFERED = "1";
+  return { ...clean, ...extra };
+}
+
+const SECRET_REDACT_PATTERNS = [
+  [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_SECRET]"],
+  [/\bsk-ant-[A-Za-z0-9_-]{12,}/g, "[REDACTED_SECRET]"],
+  [/\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{16,}/g, "[REDACTED_SECRET]"],
+  [/\bsk-[A-Za-z0-9_-]{24,}/g, "[REDACTED_SECRET]"],
+  [/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, "[REDACTED_SECRET]"],
+  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED_SECRET]"],
+  [/\bABSK[A-Za-z0-9+/=_-]{16,}/g, "[REDACTED_SECRET]"],
+  [/\bAIza[0-9A-Za-z_-]{20,}/g, "[REDACTED_SECRET]"],
+  [/\bAQ\.[A-Za-z0-9_-]{16,}/g, "[REDACTED_SECRET]"],
+  [/\bya29\.[0-9A-Za-z_.-]{20,}/g, "[REDACTED_SECRET]"],
+  [/\b(?:sk|rk)_(?:org_)?(?:live|test)_[0-9A-Za-z]{12,}/g, "[REDACTED_SECRET]"],
+  [/\bpk_live_[A-Za-z0-9_-]{16,}/g, "[REDACTED_SECRET]"],
+  [/\bwhsec_[A-Za-z0-9_-]{16,}/g, "[REDACTED_SECRET]"],
+  [/\bre_[A-Za-z0-9]{8}_[A-Za-z0-9]{16,}\b/g, "[REDACTED_SECRET]"],
+  [/\bre_[A-Za-z0-9]{16,}\b/g, "[REDACTED_SECRET]"],
+  [/\boneai_gw_[A-Za-z0-9_-]{16,}/g, "[REDACTED_SECRET]"],
+  [/\bnpm_[A-Za-z0-9]{30,}/g, "[REDACTED_SECRET]"],
+  [/\bxox[baprs]-[0-9A-Za-z-]{10,}/g, "[REDACTED_SECRET]"],
+  [/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, "[REDACTED_SECRET]"],
+  [/\bBearer[ \t]+[A-Za-z0-9_.\-/+=]{24,}/g, "Bearer [REDACTED_SECRET]"],
+];
+
+function redactSecrets(input) {
+  let out = String(input ?? "");
+  for (const [re, repl] of SECRET_REDACT_PATTERNS) {
+    out = out.replace(re, repl);
+  }
+  return out;
+}
+
+const SAFE_GIT_CONFIG_ARGS = [
+  "-c", "core.fsmonitor=false",
+  "-c", "core.hooksPath=/dev/null",
+  "-c", "diff.external=",
+  "-c", "core.pager=cat",
+  "-c", "protocol.ext.allow=never",
+  "-c", "protocol.file.allow=never",
+  "-c", "core.sshCommand=/bin/false",
+  "-c", "credential.helper=",
+  "-c", "filter.lfs.clean=",
+  "-c", "filter.lfs.smudge=",
+  "-c", "filter.lfs.process=",
+];
+
+function runSafeGitSync(args, cwd, timeout) {
+  return spawnSync("git", [...SAFE_GIT_CONFIG_ARGS, ...args], {
+    cwd,
+    encoding: "utf8",
+    timeout,
+    env: buildSandboxedEnv({ GIT_CONFIG_NOSYSTEM: "1", GIT_OPTIONAL_LOCKS: "0" }),
+  });
+}
+
 function loadConfig() {
   try {
     const raw = fs.readFileSync(path.join(configDir(), "config.json"), "utf8");
@@ -116,10 +393,8 @@ function loadConfig() {
 }
 
 function saveConfig(patch) {
-  const dir = configDir();
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const next = { ...loadConfig(), ...patch };
-  fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+  writePrivateFileAtomic(path.join(configDir(), "config.json"), JSON.stringify(next, null, 2) + "\n");
   return next;
 }
 
@@ -181,14 +456,15 @@ function hyperlink(url, label = url, enabled = USE_COLOR) {
 
 function openBrowser(url) {
   try {
+    validateExternalHttpUrl(url, true);
     let cmd;
     let args;
     if (process.platform === "darwin") {
       cmd = "open";
       args = [url];
     } else if (process.platform === "win32") {
-      cmd = "cmd";
-      args = ["/c", "start", "", url];
+      cmd = "rundll32.exe";
+      args = ["url.dll,FileProtocolHandler", url];
     } else {
       cmd = "xdg-open";
       args = [url];
@@ -579,9 +855,7 @@ function loadSession() {
 }
 
 function saveSession(data) {
-  const p = sessionPath();
-  fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
+  writePrivateFileAtomic(sessionPath(), JSON.stringify(data, null, 2) + "\n");
 }
 
 function clearSession() {
@@ -598,6 +872,13 @@ async function revokeAndClearSession() {
   const token = String(s?.token || "").trim();
   if (token) {
     const base = effectiveApiBaseUrl(s);
+    let validBase = false;
+    try {
+      validateExternalHttpUrl(base, true);
+      validBase = true;
+    } catch {
+      validBase = false;
+    }
     const reqPath = "/api/v1/auth/logout";
     const bodyBuf = Buffer.from("{}");
     const headers = {
@@ -612,16 +893,18 @@ async function revokeAndClearSession() {
       headers["X-OneAI-Nonce"] = sig.nonce;
       headers["X-OneAI-Signature"] = sig.signature;
     }
-    try {
-      await fetch(`${base}${reqPath}`, {
-        method: "POST",
-        headers,
-        body: bodyBuf,
-        redirect: "error",
-        signal: AbortSignal.timeout(5000),
-      });
-    } catch {
-      // Offline best-effort revocation; always clear local session below.
+    if (validBase) {
+      try {
+        await fetch(`${base}${reqPath}`, {
+          method: "POST",
+          headers,
+          body: bodyBuf,
+          redirect: "error",
+          signal: AbortSignal.timeout(5000),
+        });
+      } catch {
+        // Offline best-effort revocation; always clear local session below.
+      }
     }
   }
   return clearSession();
@@ -640,8 +923,7 @@ function makeSessionId() {
 function persistCliSession(state, meta) {
   try {
     const dir = cliSessionsDir();
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const id = state.id || makeSessionId();
+    const id = isValidSessionId(state.id) ? state.id : makeSessionId();
     state.id = id;
     const record = {
       id,
@@ -657,7 +939,7 @@ function persistCliSession(state, meta) {
       contents: state.contents || [],
     };
     const file = path.join(dir, `${id}.json`);
-    fs.writeFileSync(file, JSON.stringify(record, null, 2) + "\n", { mode: 0o600 });
+    writePrivateFileAtomic(file, JSON.stringify(record, null, 2) + "\n");
   } catch {
     // non-fatal persistence error
   }
@@ -674,7 +956,7 @@ function listCliSessions(limit = 15) {
         const file = path.join(dir, f);
         const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
         // The native client writes `updated_at` in another format, so the time of the file decides
-        if (parsed && parsed.id) items.push({ parsed, time: fs.statSync(file).mtimeMs });
+        if (parsed && isValidSessionId(parsed.id)) items.push({ parsed, time: fs.statSync(file).mtimeMs });
       } catch {
         // skip corrupt
       }
@@ -701,10 +983,10 @@ function lastSessionIn(cwd) {
 
 function getGitInfo(cwd) {
   try {
-    const br = spawnSync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, encoding: "utf8", timeout: 1500 });
+    const br = runSafeGitSync(["rev-parse", "--abbrev-ref", "HEAD"], cwd, 1500);
     if (br.status !== 0) return null;
     const branch = (br.stdout || "").trim();
-    const st = spawnSync("git", ["status", "--porcelain"], { cwd, encoding: "utf8", timeout: 1500 });
+    const st = runSafeGitSync(["status", "--porcelain"], cwd, 1500);
     const dirty = st.status === 0 && (st.stdout || "").trim().length > 0;
     return { branch, dirty };
   } catch {
@@ -713,8 +995,8 @@ function getGitInfo(cwd) {
 }
 
 function printGitDiff(cwd) {
-  const stat = spawnSync("git", ["diff", "--stat"], { cwd, encoding: "utf8", timeout: 3000 });
-  const diff = spawnSync("git", ["diff"], { cwd, encoding: "utf8", timeout: 3000 });
+  const stat = runSafeGitSync(["diff", "--no-ext-diff", "--no-textconv", "--stat"], cwd, 3000);
+  const diff = runSafeGitSync(["diff", "--no-ext-diff", "--no-textconv"], cwd, 3000);
   if (diff.status !== 0) {
     console.log(dim("  Not a git repository (or git unavailable).\n"));
     return;
@@ -786,8 +1068,9 @@ function runBash(command, cwd, timeoutSec, signal) {
   const readsKeys = process.stdin.readableFlowing;
   process.stdin.pause();
   return new Promise((resolve) => {
-    // Use non-login `bash -c` so user ~/.profile warnings never pollute tool stderr
-    const child = spawn("bash", ["-c", command], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    // Use non-login `bash -c` so user ~/.profile warnings never pollute tool stderr,
+    // and scrub parent env so API keys / cloud tokens are never inherited by commands.
+    const child = spawn("bash", ["-c", command], { cwd, env: buildSandboxedEnv(), stdio: ["ignore", "pipe", "pipe"] });
     const chunks = { stdout: [], stderr: [] };
     let size = 0;
     let stopped = null;
@@ -807,7 +1090,8 @@ function runBash(command, cwd, timeoutSec, signal) {
       signal.removeEventListener("abort", cancel);
       if (readsKeys) process.stdin.resume();
       const text = ([name, label]) => [Buffer.concat(chunks[name]).toString("utf8").trim()].filter(Boolean).map((s) => label + s);
-      const output = truncateMiddle([["stdout", ""], ["stderr", "[stderr]\n"]].flatMap(text).join("\n"), MAX_BASH_OUTPUT_CHARS);
+      const rawOutput = [["stdout", ""], ["stderr", "[stderr]\n"]].flatMap(text).join("\n");
+      const output = truncateMiddle(redactSecrets(rawOutput), MAX_BASH_OUTPUT_CHARS);
       const why = stopped?.note ?? note;
       resolve({ exitCode: stopped?.exitCode ?? code ?? 1, output: why ? `${output}\n${why}` : output });
     };
@@ -903,13 +1187,11 @@ function loadLocalKeys() {
 }
 
 function saveLocalKeys(patch) {
-  const dir = configDir();
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const next = { ...loadLocalKeys(), ...patch };
   for (const [k, v] of Object.entries(next)) {
     if (v === null || v === undefined || v === "") delete next[k];
   }
-  fs.writeFileSync(keysPath(), JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+  writePrivateFileAtomic(keysPath(), JSON.stringify(next, null, 2) + "\n");
   return next;
 }
 
@@ -1288,6 +1570,12 @@ function addPiped(prompt, piped) {
 
 async function cmdLogin({ noBrowser = false } = {}) {
   const base = apiBaseUrl();
+  try {
+    validateExternalHttpUrl(base, true);
+  } catch (err) {
+    console.error(`${red("✗", USE_ERR_COLOR)} Refusing insecure OFCH API URL \`${base}\`: ${err.message}`);
+    process.exit(1);
+  }
   const initSpin = startSpinner(`Connecting to ${dim(base, USE_ERR_COLOR)}…`, process.stderr);
   let startRes;
   try {
@@ -1295,6 +1583,7 @@ async function cmdLogin({ noBrowser = false } = {}) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ client_name: `ofch-npm/${VERSION}` }),
+      redirect: "error",
     });
   } catch (err) {
     initSpin.stop();
@@ -1311,6 +1600,12 @@ async function cmdLogin({ noBrowser = false } = {}) {
   const start = await startRes.json();
   const verifyUrl = String(start.verification_uri || "");
   const userCode = String(start.user_code || "");
+  try {
+    validateExternalHttpUrl(verifyUrl, true);
+  } catch (err) {
+    console.error(`${red("✗", USE_ERR_COLOR)} Server returned an invalid sign-in URL: ${err.message}`);
+    process.exit(1);
+  }
 
   console.log("");
   console.log(
@@ -1340,6 +1635,7 @@ async function cmdLogin({ noBrowser = false } = {}) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ device_code: start.device_code }),
+        redirect: "error",
       });
     } catch {
       continue;
@@ -1401,13 +1697,14 @@ async function cmdDoctor() {
 
   const t0 = Date.now();
   try {
-    const res = await fetch(`${base}/health`, { method: "GET" });
+    validateExternalHttpUrl(base, true);
+    const res = await fetch(`${base}/health`, { method: "GET", redirect: "error" });
     const ms = Date.now() - t0;
     if (res.ok) ok("Cloud API", `${base} ${dim(`(HTTP ${res.status}, ${ms}ms)`)}`);
     else warn("Cloud API", `${base} returned HTTP ${res.status} (${ms}ms)`);
   } catch (err) {
     const cause = err?.cause?.code || err?.message || String(err);
-    fail("Cloud API", `Unreachable at ${base} (${cause})`);
+    fail("Cloud API", `Unreachable or invalid URL at ${base} (${cause})`);
   }
 
   if (sess?.token) {
@@ -1546,6 +1843,13 @@ function emitDone(reason, state, turns) {
 
 async function runTurns(prompt, opts, state, signal) {
   const jsonMode = Boolean(opts.json);
+  const canAsk = !opts.exec && !jsonMode && Boolean(process.stdin.isTTY && IS_ERR_TTY);
+  if (!canAsk && !opts.trust) {
+    const message = "The fallback CLI has no OS sandbox, and nobody can be asked before a command runs here, so nothing was run. To run without protection, add `--trust`.";
+    if (jsonMode) emitJson({ type: "error", message });
+    else console.error(`${red("✗", USE_ERR_COLOR)} ${message}`);
+    return "failed";
+  }
   const sess = loadSession();
   if (!sess?.token) {
     if (jsonMode) emitJson({ type: "error", message: "Not signed in. Run `ofch login` first." });
@@ -1553,12 +1857,20 @@ async function runTurns(prompt, opts, state, signal) {
     return "failed";
   }
   const base = effectiveApiBaseUrl(sess);
+  try {
+    validateExternalHttpUrl(base, true);
+  } catch (err) {
+    const message = `Refusing insecure OFCH API URL \`${base}\`: ${err.message}`;
+    if (jsonMode) emitJson({ type: "error", message });
+    else console.error(`${red("✗", USE_ERR_COLOR)} ${message}`);
+    return "failed";
+  }
   const { cwd, model, effort } = sessionMeta(opts);
   const maxTurns = opts.maxTurns || DEFAULT_MAX_TURNS;
   const maxCost = opts.maxCost ?? null;
   const byokHeaders = resolveByokHeaders(model, sess.org);
 
-  if (!state.id) {
+  if (!isValidSessionId(state.id)) {
     state.id = makeSessionId();
   }
   if (!state.title) {
@@ -1611,7 +1923,7 @@ async function runTurns(prompt, opts, state, signal) {
     let res;
     let reply;
     try {
-      res = await fetch(`${base}${reqPath}`, { method: "POST", headers, body: bodyBuf, signal });
+      res = await fetch(`${base}${reqPath}`, { method: "POST", headers, body: bodyBuf, redirect: "error", signal });
       reply = await res.text();
     } catch (err) {
       spin.stop();
@@ -1804,10 +2116,7 @@ function writeUpdateCache(patch) {
     for (const [k, v] of Object.entries(merged)) {
       if (v === undefined) delete merged[k];
     }
-    fs.mkdirSync(configDir(), { recursive: true, mode: 0o700 });
-    const tmp = `${updateCachePath()}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(merged) + "\n", { mode: 0o600 });
-    fs.renameSync(tmp, updateCachePath());
+    writePrivateFileAtomic(updateCachePath(), JSON.stringify(merged) + "\n");
   } catch {
     // A read-only home only means we ask again next time.
   }
@@ -1844,6 +2153,7 @@ function startUpdateCheck(args) {
   // unreachable network cannot keep a finished command waiting.
   const url = process.env.OFCH_UPDATE_FEED_URL || UPDATE_FEED_URL;
   try {
+    validateExternalHttpUrl(url, true);
     updateRequest = (url.startsWith("http:") ? http : https).get(url, { headers: { "User-Agent": `ofch-npm/${VERSION}` }, timeout: 3000 }, (res) => {
       let body = "";
       res.setEncoding("utf8");
@@ -1918,6 +2228,7 @@ function fetchLatestVersions() {
   const url = process.env.OFCH_UPDATE_FEED_URL || UPDATE_FEED_URL;
   return new Promise((resolve) => {
     try {
+      validateExternalHttpUrl(url, true);
       const req = (url.startsWith("http:") ? http : https).get(url, { headers: { "User-Agent": `ofch-npm/${VERSION}` }, timeout: 3000 }, (res) => {
         let body = "";
         res.setEncoding("utf8");
@@ -2061,6 +2372,11 @@ const FALLBACK_MODELS = [
 async function fetchAllowedModels(sess, strict = false) {
   if (!sess?.token) return strict ? null : FALLBACK_MODELS;
   const base = effectiveApiBaseUrl(sess);
+  try {
+    validateExternalHttpUrl(base, true);
+  } catch {
+    return strict ? null : FALLBACK_MODELS;
+  }
   const orgId = encodeURIComponent(sess.user?.org_id || sess.org?.id || "");
   const qs = orgId ? `?org_id=${orgId}` : "";
   try {
@@ -2070,6 +2386,7 @@ async function fetchAllowedModels(sess, strict = false) {
         Authorization: `Bearer ${sess.token}`,
         "X-OneAI-Client-Version": VERSION,
       },
+      redirect: "error",
     });
     if (!res.ok) return strict ? null : FALLBACK_MODELS;
     const data = await res.json();
@@ -2431,7 +2748,7 @@ async function readInteractivePrompt({ getSuggestions, history, statusLine }) {
 
 function hydrateStateFromRecord(rec) {
   return {
-    id: rec.id,
+    id: isValidSessionId(rec.id) ? rec.id : makeSessionId(),
     title: rec.title || "",
     contents: addMissingAnswers(Array.isArray(rec.contents) ? rec.contents : []),
     turnState: rec.turn_state && typeof rec.turn_state === "object" ? rec.turn_state : {},
