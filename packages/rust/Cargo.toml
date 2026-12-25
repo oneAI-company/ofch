@@ -1,6 +1,6 @@
 [package]
 name = "ofch"
-version = "0.6.14"
+version = "0.6.15"
 edition = "2021"
 description = "OFCH: One Fucking Cheap Harness - thin CLI for One AI Company's lean server-side agent harness"
 license = "MIT"
@@ -19,7 +19,7 @@ base64 = "0.22"
 crossterm = "0.28"
 hex = "0.4"
 hmac = "0.12"
-ofch-core = { version = "0.6.14", path = "../../crates/ofch-core" }
+ofch-core = { version = "0.6.15", path = "../../crates/ofch-core" }
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-webpki-roots"] }
 ring = "0.17"
