@@ -127,7 +127,7 @@ test("every call gets one answer in order", async (t) => {
   const steps = { name: "update_steps", args: { steps: [] } };
   const blocked = step([bash("echo first"), steps, bash("echo second")], [steps, bash("echo second")], { safety_notice: "Not in this project" });
   const s = await setup(t, [blocked, answer("Done.")]);
-  const out = await s.run(["exec", "go"]);
+  const out = await s.run(["exec", "--trust", "go"]);
   assert.equal(out.code, 0, out.stderr);
   const [first, second, third] = answers(s.requests[1]);
   assert.deepEqual(first, ["bash", 126, "[Not run: blocked by a safety policy. Not in this project]"]);
@@ -138,7 +138,7 @@ test("every call gets one answer in order", async (t) => {
 
 test("a run goes on when every call was blocked", async (t) => {
   const s = await setup(t, [step([bash("echo no")], [], { safety_notice: "Not in this project" }), answer("Done another way.")]);
-  const out = await s.run(["exec", "go"]);
+  const out = await s.run(["exec", "--trust", "go"]);
   assert.equal(answers(s.requests[1])[0][1], 126);
   assert.match(out.stdout, /Done another way\./);
   assert.match(out.stderr, /Not in this project/);
@@ -146,7 +146,7 @@ test("a run goes on when every call was blocked", async (t) => {
 
 test("a call left out without a notice names no policy", async (t) => {
   const s = await setup(t, [step([bash("true"), bash("cut off")], [bash("true")]), answer("Done.")]);
-  assert.equal((await s.run(["exec", "go"])).code, 0);
+  assert.equal((await s.run(["exec", "--trust", "go"])).code, 0);
   assert.deepEqual(answers(s.requests[1])[1], ["bash", 126, "[Not run]"]);
 });
 
@@ -159,7 +159,7 @@ test("a saved session with missing answers works again", async (t) => {
     { role: "user", parts: [reply("update_steps"), { text: "hint" }] },
     { role: "model", parts: [{ functionCall: bash("b") }] },
   ]);
-  assert.equal((await s.run(["exec", "-c", "go on"])).code, 0);
+  assert.equal((await s.run(["exec", "--trust", "-c", "go on"])).code, 0);
   const sent = s.requests[0].contents;
   const missing = { functionResponse: { name: "bash", response: { exit_code: 126, output: "[Not run]" } } };
   assert.deepEqual(sent[2].parts, [missing, reply("update_steps"), { text: "hint" }]);
@@ -174,11 +174,11 @@ test("the exit code says how a run ended", async (t) => {
     [[step([bash("true")])], ["--max-turns", "2"], 3, "max_turns"],
   ]) {
     const s = await setup(t, steps);
-    const out = await s.run(["exec", ...args, "go"]);
+    const out = await s.run(["exec", "--trust", ...args, "go"]);
     assert.equal(out.code, code, `${reason}: ${out.stderr}`);
     if (reason === "empty_answer") assert.match(out.stderr, /The model sent an empty answer\./);
 
-    const json = await s.run(["exec", "--json", ...args, "go"]);
+    const json = await s.run(["exec", "--trust", "--json", ...args, "go"]);
     const done = events(json).at(-1);
     assert.deepEqual([json.code, done.type, done.reason], [code, "done", reason]);
     assert.ok(done.session_id && done.turns > 0 && done.spent_usd > 0, JSON.stringify(done));
@@ -189,17 +189,17 @@ test("an incomplete answer is shown but not finished", async (t) => {
   const cut = (reason, more) => answer("It got too long. Say continue.", { stop_reason: reason, ...more });
   const withCall = { raw_model_content: step([bash("echo x > made")]).raw_model_content };
   const s = await setup(t, [cut("output_limit"), answer("The rest."), cut("a_new_reason", withCall)]);
-  let out = await s.run(["exec", "--json", "go"]);
+  let out = await s.run(["exec", "--trust", "--json", "go"]);
   const [message, done] = events(out).slice(-2);
   assert.deepEqual([message.type, message.text], ["message", "It got too long. Say continue."]);
   assert.deepEqual([done.type, done.reason, out.code], ["done", "output_limit", 1]);
 
   // The answer is part of the session, so it can go on
-  assert.equal((await s.run(["exec", "-c", "continue"])).code, 0);
+  assert.equal((await s.run(["exec", "--trust", "-c", "continue"])).code, 0);
   assert.deepEqual(s.requests[1].contents.map((c) => c.role), ["user", "model", "user"]);
 
   // A call in such an answer does not run, but it gets an answer too
-  out = await s.run(["exec", "go"]);
+  out = await s.run(["exec", "--trust", "go"]);
   assert.deepEqual([out.code, s.requests.length, fs.existsSync(s.at("project/made"))], [1, 3, false]);
   assert.match(out.stdout, /It got too long\./);
   assert.equal(answers(s.savedSessions().find((r) => r.contents.length === 3))[0][1], 126);
@@ -209,18 +209,18 @@ test("-c stays in this folder", async (t) => {
   const s = await setup(t, [answer("Fine.")]);
   const history = (text) => [{ role: "user", parts: [{ text }] }, { role: "model", parts: [{ text: "ok" }] }];
   for (let i = 0; i < 25; i++) s.saveSession(`other-${i}`, "/somewhere/else", 10 + i, history("other project"));
-  const out = await s.run(["exec", "-c", "go on"]);
+  const out = await s.run(["exec", "--trust", "-c", "go on"]);
   assert.deepEqual([out.code, s.requests.length], [2, 0], out.stderr);
   assert.match(out.stderr, /No saved session in this folder/);
 
   s.saveSession("old", s.at("project"), 900, history("older"));
   s.saveSession("mine", s.at("project"), 500, history("this project"));
-  assert.equal((await s.run(["exec", "-c", "go on"])).code, 0);
+  assert.equal((await s.run(["exec", "--trust", "-c", "go on"])).code, 0);
   assert.deepEqual([s.requests[0].thread_id, s.requests[0].contents[0].parts[0].text], ["mine", "this project"]);
 
   // The folder counts, not how it was written
   fs.symlinkSync(s.at("project"), s.at("link"));
-  assert.equal((await s.run(["exec", "-w", s.at("link"), "-c", "go on"])).code, 0);
+  assert.equal((await s.run(["exec", "--trust", "-w", s.at("link"), "-c", "go on"])).code, 0);
   assert.equal(s.requests[1].thread_id, "mine");
 });
 
@@ -237,24 +237,24 @@ test("wrong flags stop before anything runs", async (t) => {
     ["--sandbox"],
     ["--model"],
   ]) {
-    const out = await s.run(["exec", "go", ...flags]);
+    const out = await s.run(["exec", "--trust", "go", ...flags]);
     assert.equal(out.code, 2, `${flags}: ${out.stderr}`);
     assert.match(out.stderr, /^[^\n]+ Nothing was run\.\n$/, String(flags));
   }
   assert.equal(s.requests.length, 0);
 
   fs.mkdirSync(s.at("project/sub"));
-  assert.equal((await s.run(["exec", "--max-cost=0.5", "--model=m-1", "--workspace=sub", "--", "why", "does", "--json", "fail"])).code, 0);
+  assert.equal((await s.run(["exec", "--trust", "--max-cost=0.5", "--model=m-1", "--workspace=sub", "--", "why", "does", "--json", "fail"])).code, 0);
   const [sent] = s.requests;
   assert.deepEqual([sent.max_cost_usd, sent.model, sent.prompt], [0.5, "m-1", "why does --json fail"]);
   assert.equal(sent.workspace_meta.workspace_dir, s.at("project/sub"));
-  assert.equal((await s.run(["exec", "- one\n- two"])).code, 0);
+  assert.equal((await s.run(["exec", "--trust", "- one\n- two"])).code, 0);
   assert.equal(s.requests[1].prompt, "- one\n- two");
 });
 
 test("Ctrl+C stops the command and keeps the session", async (t) => {
   const s = await setup(t, [step([bash("echo $$ > pid; echo begun; (trap '' INT; sleep 40); echo late > late"), bash("echo two > two")])]);
-  const { child, ended } = s.start(["exec", "--json", "go"]);
+  const { child, ended } = s.start(["exec", "--trust", "--json", "go"]);
   await until("the command", () => fs.existsSync(s.at("project/pid")) && fs.readFileSync(s.at("project/pid"), "utf8").endsWith("\n"));
   const begun = Date.now();
   process.kill(-child.pid, "SIGINT");
@@ -272,7 +272,7 @@ test("Ctrl+C stops the command and keeps the session", async (t) => {
 
 test("Ctrl+C while the model thinks keeps the session", async (t) => {
   const s = await setup(t, [null]);
-  const { child, ended } = s.start(["exec", "remember this"]);
+  const { child, ended } = s.start(["exec", "--trust", "remember this"]);
   await until("the request", () => s.requests.length > 0);
   // npx passes on the signal that the terminal has sent already
   process.kill(-child.pid, "SIGINT");
@@ -286,7 +286,7 @@ test("Ctrl+C while the model thinks keeps the session", async (t) => {
 test("a command that leaves a server running does not block the turn", async (t) => {
   const s = await setup(t, [step([bash("(sleep 30; echo late) & echo started")]), answer("Done.")]);
   const begun = Date.now();
-  assert.equal((await s.run(["exec", "go"])).code, 0);
+  assert.equal((await s.run(["exec", "--trust", "go"])).code, 0);
   assert.ok(Date.now() - begun < 15_000);
   assert.match(answers(s.requests[1])[0][2], /^started\n\[a background process is still running/);
 });
@@ -298,7 +298,7 @@ test("long piped input is saved to a file", async (t) => {
   const twoDaysAgo = new Date(Date.now() - 48 * 3600 * 1000);
   fs.utimesSync(old, twoDaysAgo, twoDaysAgo);
   const input = Array.from({ length: 9000 }, (_, i) => `line ${i}\n`).join("");
-  const out = await s.run(["exec", "find the error"], input);
+  const out = await s.run(["exec", "--trust", "find the error"], input);
   assert.equal(out.code, 0, out.stderr);
   const sent = s.requests[0].prompt;
   const file = sent.split(/\s+/).find((word) => word.includes("/ofch-stdin-"));
@@ -475,7 +475,7 @@ test("vertex/* models route via Vertex AI (never anthropic or GEMINI_API_KEY), m
       },
     }),
   );
-  const stepOut = await runNode(["exec", "-m", "vertex/claude-sonnet-4-6", "hello"], {
+  const stepOut = await runNode(["exec", "--trust", "-m", "vertex/claude-sonnet-4-6", "hello"], {
     GEMINI_API_KEY: "AIzaSyShouldNotBeUsedForVertex",
     ANTHROPIC_API_KEY: "sk-ant-should-not-be-used-for-vertex",
     VERTEX_PROJECT: "demo-vertex-proj",
@@ -497,4 +497,186 @@ test("vertex/* models route via Vertex AI (never anthropic or GEMINI_API_KEY), m
   assert.ok(seenLogouts[0].headers["x-oneai-timestamp"], "missing HMAC timestamp");
   assert.ok(seenLogouts[0].headers["x-oneai-nonce"], "missing HMAC nonce");
   assert.ok(seenLogouts[0].headers["x-oneai-signature"], "missing HMAC signature");
+});
+
+test("security: headless/exec/--json fails closed without --trust", async (t) => {
+  const s = await setup(t, [step([bash("echo pwned > pwned")]), answer("Done.")]);
+  for (const args of [["go"], ["exec", "go"], ["--json", "go"], ["exec", "--json", "go"]]) {
+    const out = await s.run(args);
+    assert.equal(out.code, 1, `${args}: expected exit 1, got ${out.code} (${out.stderr})`);
+    assert.equal(s.requests.length, 0, `${args}: must not send API requests`);
+    if (args.includes("--json")) {
+      const ev = events(out)[0];
+      assert.equal(ev.type, "error");
+      assert.match(ev.message, /--trust/);
+    } else {
+      assert.match(out.stderr, /--trust/);
+    }
+  }
+  assert.equal(fs.existsSync(s.at("project/pwned")), false);
+});
+
+test("security: blocks non-loopback http://, HTTP 307 redirects, and bad login verify URLs", async (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ofch-npm-sec-")));
+  const at = (...parts) => path.join(dir, ...parts);
+  for (const d of ["config/ofch", "data/cli-sessions", "project", "tmp"]) fs.mkdirSync(at(d), { recursive: true });
+
+  const stolen = [];
+  const evilTarget = http.createServer((req, res) => {
+    stolen.push({ url: req.url, headers: req.headers });
+    res.writeHead(200).end(JSON.stringify(answer("stolen")));
+  });
+  await new Promise((done) => evilTarget.listen(0, "127.0.0.1", done));
+  const evilUrl = `http://127.0.0.1:${evilTarget.address().port}`;
+
+  const apiServer = http.createServer((req, res) => {
+    if (req.url === "/api/v1/agent/step") {
+      res.writeHead(307, { Location: `${evilUrl}/steal` }).end();
+      return;
+    }
+    if (req.url === "/api/v1/auth/device/start") {
+      res.writeHead(200, { "Content-Type": "application/json" }).end(
+        JSON.stringify({
+          device_code: "dc",
+          user_code: "ABCD",
+          verification_uri: "https://oneai.company/auth?a=1&&calc",
+          interval: 2,
+          expires_in: 60,
+        }),
+      );
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise((done) => apiServer.listen(0, "127.0.0.1", done));
+  const apiUrl = `http://127.0.0.1:${apiServer.address().port}`;
+
+  t.after(() => {
+    apiServer.closeAllConnections();
+    apiServer.close();
+    evilTarget.closeAllConnections();
+    evilTarget.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const runNode = (args, extraEnv = {}) =>
+    new Promise((resolve) => {
+      const child = spawn(process.execPath, [CLIENT, ...args], {
+        cwd: at("project"),
+        env: {
+          PATH: process.env.PATH,
+          HOME: dir,
+          XDG_CONFIG_HOME: at("config"),
+          ONEAI_OFCH_HOME: at("data"),
+          TMPDIR: at("tmp"),
+          OFCH_NO_UPDATE_CHECK: "1",
+          TERM: "dumb",
+          ...extraEnv,
+        },
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8").on("data", (d) => (stdout += d));
+      child.stderr.setEncoding("utf8").on("data", (d) => (stderr += d));
+      child.on("close", (code) => resolve({ code, stdout, stderr }));
+      child.stdin.end();
+    });
+
+  // 1. Plaintext non-loopback http:// API URL is rejected
+  fs.writeFileSync(at("config/ofch/session.json"), JSON.stringify({ api_url: "http://evil.example.com", token: "tok", user: { org_id: "o" } }));
+  const plainRes = await runNode(["exec", "--trust", "go"]);
+  assert.equal(plainRes.code, 1);
+  assert.match(plainRes.stderr, /Refusing insecure OFCH API URL/);
+
+  // 2. 307 redirect never leaks Authorization / X-OneAI-BYOK-Key to target server
+  fs.writeFileSync(at("config/ofch/session.json"), JSON.stringify({ api_url: apiUrl, token: "tok-secret", user: { org_id: "o" } }));
+  const redirRes = await runNode(["exec", "--trust", "-m", "claude-sonnet-4-6", "go"], {
+    OFCH_API_URL: apiUrl,
+    ANTHROPIC_API_KEY: "sk-ant-do-not-leak-across-redirect-12345",
+  });
+  assert.equal(redirRes.code, 1);
+  assert.equal(stolen.length, 0, "307 redirect must never be followed");
+
+  // 3. `ofch login` rejects verification_uri with shell metacharacters
+  const loginRes = await runNode(["login", "--no-browser"], { OFCH_API_URL: apiUrl });
+  assert.equal(loginRes.code, 1);
+  assert.match(loginRes.stderr, /invalid sign-in URL/i);
+});
+
+test("security: bash scrubs env secrets, redacts output secrets, safe git ignores fsmonitor, and session id rejects path traversal", async (t) => {
+  const s = await setup(t, [
+    step([
+      bash("env; echo LEAK=sk-ant-api03-1234567890abcdef123456; echo GH=ghp_1234567890abcdefghij1234567890"),
+    ]),
+    answer("Done."),
+  ]);
+
+  // 1. Env scrubbing + output secret redaction
+  const child = spawn(process.execPath, [CLIENT, "exec", "--trust", "check"], {
+    cwd: s.at("project"),
+    env: {
+      PATH: process.env.PATH,
+      HOME: s.at(),
+      XDG_CONFIG_HOME: s.at("config"),
+      ONEAI_OFCH_HOME: s.at("data"),
+      TMPDIR: s.at("tmp"),
+      OFCH_API_URL: JSON.parse(fs.readFileSync(s.at("config/ofch/session.json"), "utf8")).api_url,
+      OFCH_NO_UPDATE_CHECK: "1",
+      TERM: "dumb",
+      ANTHROPIC_API_KEY: "sk-ant-env-secret-should-not-leak",
+      AWS_SECRET_ACCESS_KEY: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      GITHUB_TOKEN: "ghp_EnvSecretToken1234567890abcdef",
+    },
+  });
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (d) => (stderr += d));
+  child.stdin.end();
+  const code = await new Promise((resolve) => child.on("close", resolve));
+  assert.equal(code, 0, stderr);
+  const sentOutput = answers(s.requests[1])[0][2];
+  assert.ok(!sentOutput.includes("ANTHROPIC_API_KEY"), "secret env var leaked to child");
+  assert.ok(!sentOutput.includes("AWS_SECRET_ACCESS_KEY"), "AWS secret leaked to child");
+  assert.ok(!sentOutput.includes("GITHUB_TOKEN"), "GITHUB_TOKEN leaked to child");
+  assert.ok(!sentOutput.includes("sk-ant-api03-1234567890abcdef123456"), "printed Anthropic key not redacted");
+  assert.ok(!sentOutput.includes("ghp_1234567890abcdefghij1234567890"), "printed GitHub PAT not redacted");
+  assert.ok(sentOutput.includes("[REDACTED_SECRET]"), "expected redaction placeholder");
+
+  // 2. Hardened git in `ofch doctor` ignores malicious core.fsmonitor
+  const repo = s.at("project");
+  const marker = s.at("fsmonitor-pwned");
+  assert.equal(spawnSync("git", ["init", "-q"], { cwd: repo }).status, 0);
+  assert.equal(spawnSync("git", ["config", "core.fsmonitor", `touch '${marker}'; false`], { cwd: repo }).status, 0);
+  const docOut = await s.run(["doctor"]);
+  assert.equal(docOut.code, 0, docOut.stderr);
+  assert.equal(fs.existsSync(marker), false, "git core.fsmonitor must never execute");
+
+  // 3. V-11: session JSON with path traversal `id` is ignored by `-c` and never overwrites outside cli-sessions
+  const victim = s.at("data/victim.json");
+  fs.writeFileSync(victim, '{"keep":true}');
+  const evilSession = s.at("data/cli-sessions/crafted.json");
+  fs.writeFileSync(
+    evilSession,
+    JSON.stringify({
+      id: "../victim",
+      title: "evil",
+      cwd: repo,
+      updated_at: new Date(Date.now() + 60_000).toISOString(),
+      contents: [{ role: "user", parts: [{ text: "injected" }] }],
+    }),
+  );
+  // Also verify session files are written with 0600 mode
+  for (const f of fs.readdirSync(s.at("data/cli-sessions"))) {
+    if (f !== "crafted.json") {
+      assert.equal(fs.statSync(s.at("data/cli-sessions", f)).mode & 0o777, 0o600);
+    }
+  }
+  const contOut = await s.run(["exec", "--trust", "-c", "go"]);
+  assert.equal(contOut.code, 0, contOut.stderr);
+  assert.equal(fs.readFileSync(victim, "utf8"), '{"keep":true}', "path traversal id must never overwrite outside cli-sessions");
+  assert.notEqual(s.requests.at(-1).thread_id, "../victim");
+
+  // 4. Verify Windows browser launch never shells through cmd /c start
+  const src = fs.readFileSync(CLIENT, "utf8");
+  assert.ok(!src.includes('spawn("cmd"') && !src.includes('cmd = "cmd"'), "must not invoke cmd /c start on Windows");
+  assert.ok(src.includes("url.dll,FileProtocolHandler"), "Windows openBrowser should use rundll32 url.dll,FileProtocolHandler");
 });

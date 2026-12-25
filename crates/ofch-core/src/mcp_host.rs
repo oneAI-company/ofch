@@ -6,7 +6,7 @@
 
 use crate::mcp::{self, Launch};
 use crate::sandbox::redact_secrets;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -71,6 +71,9 @@ pub struct McpHost {
 impl McpHost {
     pub fn start(launch: Launch, ask: Arc<Ask>) -> std::io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
+        // Snapshot `mcp.json` once at host startup so any tampered or case-variant file created
+        // mid-turn can never be dynamically loaded into the running host.
+        let servers = Arc::new(mcp::load_servers());
         let host = Self {
             address: listener.local_addr()?.to_string(),
             token: hex::encode(rand::random::<[u8; 24]>()),
@@ -84,9 +87,9 @@ impl McpHost {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
-                let (token, ask, answers) = (token.clone(), ask.clone(), answers.clone());
+                let (token, ask, answers, servers) = (token.clone(), ask.clone(), answers.clone(), servers.clone());
                 let launch = Launch { stop: Arc::default(), ..launch.clone() };
-                std::thread::spawn(move || serve(stream, &token, launch, &ask, &answers));
+                std::thread::spawn(move || serve(stream, &token, launch, &ask, &answers, &servers));
             }
         });
         Ok(host)
@@ -109,7 +112,14 @@ impl Drop for McpHost {
     }
 }
 
-fn serve(mut stream: TcpStream, token: &str, launch: Launch, ask: &Arc<Ask>, answers: &Arc<LongAnswers>) {
+fn serve(
+    mut stream: TcpStream,
+    token: &str,
+    launch: Launch,
+    ask: &Arc<Ask>,
+    answers: &Arc<LongAnswers>,
+    servers: &Arc<Map<String, Value>>,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut line = String::new();
     if BufReader::new((&stream).take(MAX_REQUEST)).read_line(&mut line).is_err() {
@@ -122,9 +132,9 @@ fn serve(mut stream: TcpStream, token: &str, launch: Launch, ask: &Arc<Ask>, ans
     let args: Vec<String> = request["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
     let stop = launch.stop.clone();
     let (tx, done) = mpsc::channel();
-    let (ask, answers) = (ask.clone(), answers.clone());
+    let (ask, answers, servers) = (ask.clone(), answers.clone(), servers.clone());
     std::thread::spawn(move || {
-        let _ = tx.send(answer(&args, &launch, &*ask, &answers));
+        let _ = tx.send(answer(&args, &launch, &*ask, &answers, &servers));
     });
     // If the command was stopped, nobody waits for the answer, and a change must not happen any more
     let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
@@ -143,9 +153,14 @@ fn serve(mut stream: TcpStream, token: &str, launch: Launch, ask: &Arc<Ask>, ans
     let _ = writeln!(stream, "{}", json!({ "code": code, "text": text }));
 }
 
-fn answer(args: &[String], launch: &Launch, ask: &Ask, answers: &LongAnswers) -> (i32, String) {
+fn answer(
+    args: &[String],
+    launch: &Launch,
+    ask: &Ask,
+    answers: &LongAnswers,
+    servers: &Map<String, Value>,
+) -> (i32, String) {
     let word = |i: usize| args.get(i).map(String::as_str);
-    let servers = mcp::load_servers();
     let find = |name: &str| {
         let known = || servers.keys().cloned().collect::<Vec<_>>().join(", ");
         servers.get(name).ok_or_else(|| format!("Unknown MCP server `{name}`. Known: {}", known()))

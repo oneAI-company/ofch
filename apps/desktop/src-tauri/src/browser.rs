@@ -1,10 +1,13 @@
 //! Native Rust Chrome DevTools Protocol (CDP) browser controller & `--browser-cli` mode.
 //! Zero Electron bloat and zero Python runtime required.
 
-use crate::store::atomic_write_bytes;
+use crate::store::{
+    atomic_write_bytes_inside, ensure_private_dir_no_symlink, ensure_session_subdir,
+};
 use base64::Engine;
 use chrono::Utc;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -261,6 +264,48 @@ pub fn validate_navigation_url(raw: &str, blocked_daemon_port: Option<u16>) -> R
     Ok(parsed.to_string())
 }
 
+/// Validate every intercepted CDP `Fetch.requestPaused` request (navigations, redirects, iframes,
+/// XHR/fetch, WebSockets, and subresources) so localhost 302 redirects or JS `eval` can NEVER
+/// bypass `validate_navigation_url` to reach cloud metadata IPs, link-local hosts, `file://`,
+/// `chrome://`, or the Harness's own internal daemon port.
+pub fn validate_cdp_fetch_request(
+    raw_url: &str,
+    resource_type: &str,
+    blocked_daemon_port: Option<u16>,
+) -> Result<(), String> {
+    let u = raw_url.trim();
+    if u.is_empty() || u.eq_ignore_ascii_case("about:blank") {
+        return Ok(());
+    }
+    let lower = u.to_lowercase();
+    let is_document = matches!(resource_type, "" | "Document" | "SubDocument");
+
+    if !is_document {
+        // Inline `data:` subresources (e.g. CSS SVG icons, base64 images/fonts) are safe when
+        // not navigating a document/iframe.
+        if lower.starts_with("data:") {
+            return Ok(());
+        }
+        // For `blob:<origin>/...` subresources, validate the inner origin URL.
+        if let Some(rest) = lower.strip_prefix("blob:") {
+            let inner = &u[u.len() - rest.len()..];
+            return validate_navigation_url(inner, blocked_daemon_port).map(|_| ());
+        }
+    }
+
+    // Validate WebSocket URLs (`ws://` / `wss://`) using the same host/IP/port rules.
+    if let Some(rest) = lower.strip_prefix("ws://") {
+        let orig_rest = &u[u.len() - rest.len()..];
+        return validate_navigation_url(&format!("http://{orig_rest}"), blocked_daemon_port).map(|_| ());
+    }
+    if let Some(rest) = lower.strip_prefix("wss://") {
+        let orig_rest = &u[u.len() - rest.len()..];
+        return validate_navigation_url(&format!("https://{orig_rest}"), blocked_daemon_port).map(|_| ());
+    }
+
+    validate_navigation_url(u, blocked_daemon_port).map(|_| ())
+}
+
 fn key_params(key: &str) -> serde_json::Map<String, Value> {
     let mut m = serde_json::Map::new();
     let special: Option<(&str, i64, &str)> = match key {
@@ -370,8 +415,8 @@ struct SessionInner {
 
 pub struct BrowserSession {
     thread_id: String,
+    session_dir: PathBuf,
     profile_dir: PathBuf,
-    logs_dir: PathBuf,
     blocked_daemon_port: Option<u16>,
     state: Arc<Mutex<SessionInner>>,
     alive: Arc<AtomicBool>,
@@ -397,8 +442,8 @@ impl BrowserSession {
         let (ws_tx, _) = broadcast::channel(32);
         Self {
             thread_id,
+            session_dir,
             profile_dir,
-            logs_dir: session_dir.join("logs"),
             blocked_daemon_port,
             state: Arc::new(Mutex::new(SessionInner {
                 url: "about:blank".into(),
@@ -424,6 +469,19 @@ impl BrowserSession {
 
     pub fn subscribe_ws(&self) -> broadcast::Receiver<Value> {
         self.ws_tx.subscribe()
+    }
+
+    pub fn is_manual_auth(&self) -> bool {
+        self.state.lock().unwrap().manual_auth
+    }
+
+    #[cfg(test)]
+    pub fn set_manual_auth_for_test(&self, active: bool) {
+        self.state.lock().unwrap().manual_auth = active;
+    }
+
+    pub fn profile_dir(&self) -> &Path {
+        &self.profile_dir
     }
 
     pub fn is_running(&self) -> bool {
@@ -494,14 +552,25 @@ impl BrowserSession {
         let chrome_bin = find_chrome_binary().ok_or_else(|| {
             "No Chrome or Chromium binary found. Install Google Chrome or set ONEAI_CHROME_BIN.".to_string()
         })?;
-        let _ = fs::create_dir_all(&self.profile_dir);
-        let _ = fs::create_dir_all(&self.logs_dir);
+        if let Some(p) = self.profile_dir.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let canon_profile = ensure_private_dir_no_symlink(&self.profile_dir)
+            .map_err(|e| format!("Blocked unsafe browser profile directory: {e}"))?;
+        if let Some(p) = self.session_dir.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let _ = ensure_private_dir_no_symlink(&self.session_dir)
+            .map_err(|e| format!("Blocked unsafe session directory: {e}"))?;
+        let _ = ensure_session_subdir(&self.session_dir, "logs")
+            .map_err(|e| format!("Blocked unsafe session logs directory: {e}"))?;
         let headed = self.state.lock().unwrap().headed;
 
         let mut args: Vec<String> = vec![
             "--remote-debugging-pipe".into(),
-            format!("--user-data-dir={}", self.profile_dir.display()),
+            format!("--user-data-dir={}", canon_profile.display()),
             format!("--window-size={VIEWPORT_W},{VIEWPORT_H}"),
+            "--host-resolver-rules=MAP metadata.google.internal ~NOTFOUND,MAP metadata.goog ~NOTFOUND,MAP metadata ~NOTFOUND,MAP instance-data ~NOTFOUND".into(),
             "--no-first-run".into(),
             "--no-default-browser-check".into(),
             "--disable-background-networking".into(),
@@ -553,6 +622,8 @@ impl BrowserSession {
         let ws_tx_r = self.ws_tx.clone();
         let alive_r = self.alive.clone();
         let ack_tx = tx.clone();
+        let blocked_port_r = self.blocked_daemon_port;
+        let fetch_cmd_id = AtomicU64::new(800_000_000);
 
         tokio::spawn(async move {
             let mut from_chrome = BufReader::new(from_chrome);
@@ -579,6 +650,54 @@ impl BrowserSession {
                 match method {
                     // The page was closed
                     "Target.detachedFromTarget" => break,
+                    "Fetch.requestPaused" => {
+                        let req_id = params.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
+                        let req_url = params
+                            .get("request")
+                            .and_then(|r| r.get("url"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let res_type = params
+                            .get("resourceType")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if !req_id.is_empty() {
+                            let cid = fetch_cmd_id.fetch_add(1, Ordering::Relaxed);
+                            let mut reply = match validate_cdp_fetch_request(req_url, res_type, blocked_port_r) {
+                                Ok(()) => json!({
+                                    "id": cid,
+                                    "method": "Fetch.continueRequest",
+                                    "params": { "requestId": req_id },
+                                }),
+                                Err(reason) => {
+                                    let entry = json!({
+                                        "kind": "blocked",
+                                        "error": reason,
+                                        "url": req_url.chars().take(200).collect::<String>(),
+                                        "type": res_type,
+                                        "ts": Utc::now().format("%H:%M:%S").to_string(),
+                                    });
+                                    {
+                                        let mut st = state_r.lock().unwrap();
+                                        if st.network_errors.len() >= 50 {
+                                            st.network_errors.pop_front();
+                                        }
+                                        st.network_errors.push_back(entry.clone());
+                                    }
+                                    let _ = ws_tx_r.send(json!({ "type": "network_error", "entry": entry }));
+                                    json!({
+                                        "id": cid,
+                                        "method": "Fetch.failRequest",
+                                        "params": { "requestId": req_id, "errorReason": "BlockedByClient" },
+                                    })
+                                }
+                            };
+                            if let Some(sess_id) = data.get("sessionId").filter(|v| !v.is_null()) {
+                                reply["sessionId"] = sess_id.clone();
+                            }
+                            let _ = ack_tx.send(reply.to_string());
+                        }
+                    }
                     "Page.screencastFrame" => {
                         let sid = params.get("sessionId").and_then(|v| v.as_i64());
                         let b64 = params.get("data").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -737,6 +856,12 @@ impl BrowserSession {
         self.send_cdp("Page.enable", None, 10).await?;
         self.send_cdp("Runtime.enable", None, 10).await?;
         self.send_cdp("Network.enable", None, 10).await?;
+        self.send_cdp(
+            "Fetch.enable",
+            Some(json!({ "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] })),
+            10,
+        )
+        .await?;
         self.send_cdp("DOM.enable", None, 10).await?;
         self.send_cdp(
             "Emulation.setDeviceMetricsOverride",
@@ -957,7 +1082,8 @@ impl BrowserSession {
     }
 
     async fn screenshot(&self, filename: &str) -> Result<String, String> {
-        let _ = fs::create_dir_all(&self.logs_dir);
+        let canon_logs = ensure_session_subdir(&self.session_dir, "logs")
+            .map_err(|e| format!("Blocked unsafe session logs directory: {e}"))?;
         let mut fname = if filename.trim().is_empty() {
             format!("browser-{}.png", Utc::now().timestamp_millis())
         } else {
@@ -970,18 +1096,41 @@ impl BrowserSession {
         if !fname.to_lowercase().ends_with(".png") {
             fname.push_str(".png");
         }
-        let out_path = self.logs_dir.join(fname);
+        let out_path = canon_logs.join(&fname);
         let res = self.send_cdp("Page.captureScreenshot", Some(json!({ "format": "png" })), 15).await?;
         let b64 = res.get("data").and_then(|v| v.as_str()).unwrap_or("");
         let raw = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .map_err(|e| e.to_string())?;
-        atomic_write_bytes(&out_path, &raw).map_err(|e| e.to_string())?;
+        atomic_write_bytes_inside(&canon_logs, &out_path, &raw)
+            .map_err(|e| format!("Blocked unsafe screenshot write: {e}"))?;
         Ok(out_path.to_string_lossy().to_string())
     }
 
     pub async fn execute(&self, action: &str, params: &Value) -> Result<Value, String> {
+        self.execute_with_scope(action, params, true).await
+    }
+
+    pub async fn execute_with_scope(
+        &self,
+        action: &str,
+        params: &Value,
+        full_ipc: bool,
+    ) -> Result<Value, String> {
         let act = action.trim().to_lowercase();
+        if !full_ipc {
+            if matches!(act.as_str(), "manual_auth" | "resume_auth" | "set_mode") {
+                return Err(format!(
+                    "Blocked: {act} is UI-only and requires full X-OneAI-IPC-Token authentication."
+                ));
+            }
+            if self.is_manual_auth() {
+                return Err(
+                    "Blocked: browser automation is paused while interactive manual_auth sign-in is active."
+                        .into(),
+                );
+            }
+        }
         if act == "status" {
             return Ok(self.status_payload());
         }
@@ -1152,7 +1301,11 @@ impl BrowserSession {
         let chrome_bin = find_chrome_binary().ok_or_else(|| {
             "No Chrome or Chromium binary found. Install Google Chrome or set ONEAI_CHROME_BIN.".to_string()
         })?;
-        let _ = fs::create_dir_all(&self.profile_dir);
+        if let Some(p) = self.profile_dir.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let _ = ensure_private_dir_no_symlink(&self.profile_dir)
+            .map_err(|e| format!("Blocked unsafe browser profile directory: {e}"))?;
         self.stop_unlocked().await;
 
         let target_url = {
@@ -1292,15 +1445,26 @@ impl BrowserSession {
     }
 }
 
+fn short_profile_hash(input: &str) -> String {
+    let hex_full = hex::encode(Sha256::digest(input.as_bytes()));
+    hex_full[..16].to_string()
+}
+
 pub struct BrowserManager {
+    data_dir: PathBuf,
     sessions: Mutex<HashMap<String, Arc<BrowserSession>>>,
     sse_tx: broadcast::Sender<Value>,
     blocked_daemon_port: Option<u16>,
 }
 
 impl BrowserManager {
-    pub fn new(sse_tx: broadcast::Sender<Value>, blocked_daemon_port: Option<u16>) -> Self {
+    pub fn new(
+        data_dir: PathBuf,
+        sse_tx: broadcast::Sender<Value>,
+        blocked_daemon_port: Option<u16>,
+    ) -> Self {
         Self {
+            data_dir,
             sessions: Mutex::new(HashMap::new()),
             sse_tx,
             blocked_daemon_port,
@@ -1311,33 +1475,37 @@ impl BrowserManager {
         self.sessions.lock().unwrap().get(thread_id).cloned()
     }
 
-    pub fn get_or_create(&self, thread_id: &str, session_dir: PathBuf) -> Arc<BrowserSession> {
+    pub fn get_or_create(
+        &self,
+        thread_id: &str,
+        project_id: Option<&str>,
+        session_dir: PathBuf,
+    ) -> Arc<BrowserSession> {
         let mut map = self.sessions.lock().unwrap();
         if let Some(existing) = map.get(thread_id) {
             return existing.clone();
         }
-        // Store both the shared profile (`~/.oneai-desk/browser_profile`) and any concurrent
-        // per-thread fallback profiles (`~/.oneai-desk/browser_profiles/<tid>`) inside
-        // Seatbelt-denied directories so sandboxed agent bash can never read browser cookies.
-        let data_root = session_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .map(|p| p.to_path_buf());
-        let shared_profile = data_root
-            .as_ref()
-            .map(|root| root.join("browser_profile"))
-            .unwrap_or_else(|| session_dir.join("browser_profile"));
-        let shared_busy = map.values().any(|s| {
-            s.profile_dir == shared_profile
+        // Isolate browser profiles per project (or per thread when project_id is absent) strictly
+        // under Seatbelt-denied `<data_dir>/browser_profiles/` so untrusted repo threads never
+        // share SSO/cookies with unrelated projects, and never derive `data_dir` from `session_dir`.
+        let profiles_root = self.data_dir.join("browser_profiles");
+        let _ = ensure_private_dir_no_symlink(&profiles_root);
+        let primary_key = project_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|pid| format!("proj-{}", short_profile_hash(&format!("project:{pid}"))))
+            .unwrap_or_else(|| format!("thr-{}", short_profile_hash(&format!("thread:{thread_id}"))));
+        let primary_profile = profiles_root.join(primary_key);
+        let primary_busy = map.values().any(|s| {
+            s.profile_dir == primary_profile
                 && (s.is_running() || s.state.lock().unwrap().manual_auth)
         });
-        let profile_dir = if shared_busy {
-            data_root
-                .map(|root| root.join("browser_profiles").join(thread_id))
-                .unwrap_or_else(|| session_dir.join("browser_profile"))
+        let profile_dir = if primary_busy {
+            profiles_root.join(format!("thr-{}", short_profile_hash(&format!("thread:{thread_id}"))))
         } else {
-            shared_profile
+            primary_profile
         };
+        let _ = ensure_private_dir_no_symlink(&profile_dir);
         let sess = Arc::new(BrowserSession::new(
             thread_id.to_string(),
             session_dir,
@@ -1607,6 +1775,173 @@ mod tests {
         browser.stop().await;
         assert!(!browser.is_running());
         wait_until(&|| unsafe { libc::killpg(group, 0) } != 0).await; // no process is left
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_browser_manager_isolates_profiles_per_project_and_thread() {
+        let tmp = std::env::temp_dir().join(format!("oneai-v08-prof-{}", crate::store::random_hex(4)));
+        let data = tmp.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let mgr = BrowserManager::new(data.clone(), broadcast::channel(8).0, Some(4110));
+
+        let s_a = mgr.get_or_create("thr-1", Some("proj-alpha"), data.join("sessions/thr-1"));
+        let s_b = mgr.get_or_create("thr-2", Some("proj-beta"), data.join("sessions/thr-2"));
+        let s_none = mgr.get_or_create("thr-3", None, data.join("sessions/thr-3"));
+
+        let profiles_root = data.join("browser_profiles");
+        let global_legacy = data.join("browser_profile");
+        assert!(s_a.profile_dir().starts_with(&profiles_root));
+        assert!(s_b.profile_dir().starts_with(&profiles_root));
+        assert!(s_none.profile_dir().starts_with(&profiles_root));
+        assert_ne!(s_a.profile_dir(), global_legacy.as_path());
+        assert_ne!(s_a.profile_dir(), s_b.profile_dir(), "distinct projects must have isolated profiles");
+        assert_ne!(s_a.profile_dir(), s_none.profile_dir());
+        assert_ne!(s_b.profile_dir(), s_none.profile_dir());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_validate_cdp_fetch_request_blocks_imds_redirects_daemon_and_ws() {
+        // Blocked document & subresource targets (IMDS, decimal IPv4, IPv4-mapped IPv6, AWS v6 IMDS, daemon port, file://, chrome://)
+        for (url, rtype) in [
+            ("http://169.254.169.254/latest/meta-data/", "Document"),
+            ("http://169.254.169.254/latest/meta-data/", "Fetch"),
+            ("http://2852039166/latest/meta-data/", "XHR"),
+            ("http://[::ffff:169.254.169.254]/latest/meta-data/", "Fetch"),
+            ("http://[fd00:ec2::254]/latest/meta-data/", "Document"),
+            ("http://metadata.google.internal/computeMetadata/v1/", "Fetch"),
+            ("http://127.0.0.1:4110/api/settings", "Fetch"),
+            ("ws://127.0.0.1:4110/api/threads/t1/browser/ws", "WebSocket"),
+            ("file:///etc/passwd", "Document"),
+            ("chrome://settings", "Document"),
+            ("data:text/html,<script>alert(1)</script>", "Document"),
+            ("blob:http://127.0.0.1:4110/0000-0000", "Fetch"),
+        ] {
+            assert!(
+                validate_cdp_fetch_request(url, rtype, Some(4110)).is_err(),
+                "expected CDP fetch guard to block {url} ({rtype})"
+            );
+        }
+
+        // Allowed normal web, dev servers, and safe non-document inline data/blob subresources
+        for (url, rtype) in [
+            ("https://example.com/", "Document"),
+            ("http://localhost:3000/app", "Document"),
+            ("http://localhost:3000/api/items", "Fetch"),
+            ("data:image/png;base64,iVBORw0KGgo=", "Image"),
+            ("blob:http://localhost:3000/worker-1", "Script"),
+        ] {
+            assert!(
+                validate_cdp_fetch_request(url, rtype, Some(4110)).is_ok(),
+                "expected CDP fetch guard to allow {url} ({rtype})"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_browser_screenshot_rejects_symlink_logs_and_blocks_token_during_manual_auth() {
+        let tmp = std::env::temp_dir().join(format!("oneai-v07-br-{}", crate::store::random_hex(4)));
+        let sess_dir = tmp.join("sess");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&sess_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, sess_dir.join("logs")).unwrap();
+
+        let browser = BrowserSession::new(
+            "t1".into(),
+            sess_dir.clone(),
+            tmp.join("profile"),
+            Some(4110),
+            broadcast::channel(8).0,
+        );
+        let err = browser.screenshot("leak.png").await.expect_err("symlinked logs dir must fail");
+        assert!(err.contains("Blocked unsafe session logs directory"), "{err}");
+        assert!(!outside.join("leak.png").exists(), "must never write through symlinked logs dir");
+
+        // During manual_auth, all non-full-IPC (`ONEAI_BROWSER_TOKEN`) actions are blocked
+        browser.state.lock().unwrap().manual_auth = true;
+        for act in ["status", "open", "eval", "snapshot", "close", "resume_auth", "set_mode"] {
+            let res = browser.execute_with_scope(act, &json!({}), false).await;
+            assert!(res.is_err(), "browser token action `{act}` must be blocked during manual_auth");
+        }
+        // Full IPC can still query status
+        assert!(browser.execute_with_scope("status", &json!({}), true).await.is_ok());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_chrome_cdp_fetch_blocks_localhost_302_redirect_to_daemon_port() {
+        if find_chrome_binary().is_none() || !cfg!(target_os = "macos") {
+            return;
+        }
+        // Dummy "daemon" server representing the blocked internal Harness IPC port
+        let hit_daemon = Arc::new(AtomicBool::new(false));
+        let hit_c = hit_daemon.clone();
+        let daemon_app = axum::Router::new().route(
+            "/secret",
+            axum::routing::get(move || {
+                let hit_c = hit_c.clone();
+                async move {
+                    hit_c.store(true, Ordering::SeqCst);
+                    "DAEMON_SECRET_LEAKED"
+                }
+            }),
+        );
+        let daemon_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let daemon_port = daemon_l.local_addr().unwrap().port();
+        let daemon_srv = tokio::spawn(async move { axum::serve(daemon_l, daemon_app).await.unwrap() });
+
+        // Allowed localhost page that tries BOTH a 302 redirect AND JS fetch() to the blocked daemon port
+        let redir_target = format!("http://127.0.0.1:{daemon_port}/secret");
+        let rt1 = redir_target.clone();
+        let rt2 = redir_target.clone();
+        let app = axum::Router::new()
+            .route(
+                "/redir",
+                axum::routing::get(move || {
+                    let rt1 = rt1.clone();
+                    async move { axum::response::Redirect::temporary(&rt1) }
+                }),
+            )
+            .route(
+                "/js",
+                axum::routing::get(move || {
+                    let html = format!(
+                        "<title>JS</title><script>fetch('{}').catch(() => {{ document.title = 'BLOCKED'; }});</script>",
+                        rt2
+                    );
+                    async move { axum::response::Html(html) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app_srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let tmp = std::env::temp_dir().join(format!("oneai-v08-cdp-{}", crate::store::random_hex(4)));
+        let browser = BrowserSession::new(
+            "t-cdp".into(),
+            tmp.join("session"),
+            tmp.join("profile"),
+            Some(daemon_port),
+            broadcast::channel(8).0,
+        );
+
+        // 1. 302 redirect to blocked daemon port must be stopped by CDP Fetch.requestPaused
+        let _ = browser.execute("open", &json!({ "url": format!("{base}/redir") })).await;
+        assert!(!hit_daemon.load(Ordering::SeqCst), "302 redirect bypassed CDP Fetch guard to reach daemon port!");
+
+        // 2. JS fetch() to blocked daemon port must also be stopped by CDP Fetch.requestPaused
+        let _ = browser.execute("open", &json!({ "url": format!("{base}/js") })).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!hit_daemon.load(Ordering::SeqCst), "JS fetch() bypassed CDP Fetch guard to reach daemon port!");
+
+        browser.stop().await;
+        daemon_srv.abort();
+        app_srv.abort();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

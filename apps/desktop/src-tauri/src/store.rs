@@ -50,19 +50,25 @@ pub fn get_real_home_dir() -> PathBuf {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) {
-    if !src.is_dir() {
+    if fs::symlink_metadata(src).map(|m| m.file_type().is_symlink() || !m.is_dir()).unwrap_or(true) {
         return;
     }
-    let _ = fs::create_dir_all(dst);
+    let _ = ensure_private_dir_no_symlink(dst);
     let Ok(entries) = fs::read_dir(src) else {
         return;
     };
     for entry in entries.flatten() {
         let sp = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&sp) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         let dp = dst.join(entry.file_name());
-        if sp.is_dir() {
+        if meta.is_dir() {
             copy_dir_recursive(&sp, &dp);
-        } else if sp.is_file() && !dp.exists() {
+        } else if meta.is_file() && !dp.exists() {
             let _ = fs::copy(&sp, &dp);
         }
     }
@@ -102,12 +108,12 @@ pub fn migrate_legacy_data_dir_if_needed(target: &Path, candidates: &[PathBuf]) 
             }
         }
     }
-    for dname in ["sessions", "cloud_skills", "browser_profile", "browser_profiles"] {
+    for dname in ["sessions", "cloud_skills", "browser_profile", "browser_profiles", "approvals"] {
         let sp = src.join(dname);
-        if sp.is_dir() {
+        if fs::symlink_metadata(&sp).map(|m| m.is_dir() && !m.file_type().is_symlink()).unwrap_or(false) {
             let dp = target.join(dname);
             copy_dir_recursive(&sp, &dp);
-            if dname == "sessions" {
+            if matches!(dname, "sessions" | "browser_profile" | "browser_profiles" | "approvals") {
                 enforce_private_dir_perms(&dp);
             }
         }
@@ -175,6 +181,127 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Validate a thread/session identifier before using it as a filename or directory component.
+/// Delegates to `ofch_core::validate::validate_session_id` (`^[A-Za-z0-9_-]{1,64}$`), rejecting
+/// path traversal (`..`), separators (`/`, `\`), leading dots, whitespace, and control chars.
+pub fn validate_thread_id(id: &str) -> Result<&str, String> {
+    ofch_core::validate::validate_session_id(id)
+}
+
+/// Create (if absent) and verify a private `0700` directory, refusing symlinks at `path`.
+/// Uses atomic `mode(0o700)` on Unix creation so no permissive window exists.
+pub fn ensure_private_dir_no_symlink(path: &Path) -> std::io::Result<PathBuf> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Refusing symlink directory: {}", path.display()),
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("Expected directory at {}", path.display()),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = fs::DirBuilder::new();
+                builder.mode(0o700);
+                match builder.create(path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                match fs::create_dir(path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            // Re-verify after creation in case of a concurrent symlink race
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Refusing non-directory or symlink at {}", path.display()),
+                ));
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    enforce_private_dir_perms(path);
+    fs::canonicalize(path)
+}
+
+/// Verify that `session_dir` is a real (non-symlink) directory strictly contained directly under
+/// `<data_dir>/sessions/<thread_id>`, creating it with `0700` if missing.
+pub fn verify_session_dir(data_dir: &Path, thread_id: &str) -> std::io::Result<PathBuf> {
+    let tid = validate_thread_id(thread_id)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let canon_data = ensure_private_dir_no_symlink(data_dir)?;
+    let canon_sessions = ensure_private_dir_no_symlink(&canon_data.join("sessions"))?;
+    let canon_sess = ensure_private_dir_no_symlink(&canon_sessions.join(tid))?;
+    if canon_sess.parent() != Some(canon_sessions.as_path()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Session directory escapes sessions root: {}", canon_sess.display()),
+        ));
+    }
+    Ok(canon_sess)
+}
+
+/// Verify and (if needed) create an immediate private `0700` subdirectory (`home`, `logs`, `uploads`)
+/// inside `session_dir`, rejecting symlinks on both `session_dir` and the subdirectory itself.
+pub fn ensure_session_subdir(session_dir: &Path, subdir: &str) -> std::io::Result<PathBuf> {
+    if subdir.is_empty()
+        || subdir.contains('/')
+        || subdir.contains('\\')
+        || subdir == "."
+        || subdir == ".."
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Invalid session subdirectory name: {subdir}"),
+        ));
+    }
+    let meta = fs::symlink_metadata(session_dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Refusing symlink or non-directory session_dir: {}", session_dir.display()),
+        ));
+    }
+    let canon_sess = fs::canonicalize(session_dir)?;
+    let canon_sub = ensure_private_dir_no_symlink(&canon_sess.join(subdir))?;
+    if canon_sub.parent() != Some(canon_sess.as_path()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Session subdir escapes session_dir: {}", canon_sub.display()),
+        ));
+    }
+    Ok(canon_sub)
+}
+
+/// Verify that `root` itself is not a symlink and canonicalize it.
+fn canonical_non_symlink_root(root: &Path) -> std::io::Result<PathBuf> {
+    let meta = fs::symlink_metadata(root)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Refusing symlink or non-directory root: {}", root.display()),
+        ));
+    }
+    fs::canonicalize(root)
+}
+
 /// Open a file in a folder that the agent can write to. A link there could lead to a file that is closed to the
 /// agent, so the file must really be below `root`, and no link is followed after this check.
 pub fn open_inside(root: &Path, path: &Path, opts: &mut fs::OpenOptions) -> std::io::Result<fs::File> {
@@ -192,6 +319,154 @@ pub fn open_inside(root: &Path, path: &Path, opts: &mut fs::OpenOptions) -> std:
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
     opts.custom_flags(NO_LINKS).open(real)
+}
+
+/// Read raw bytes from `path` strictly contained inside `root`, rejecting symlinks on `root`,
+/// intermediate directories, and `path` itself via `symlink_metadata` + `open_inside` (`O_NOFOLLOW_ANY`).
+pub fn safe_read_bytes_inside(root: &Path, path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let canon_root = canonical_non_symlink_root(root)?;
+    let target_meta = fs::symlink_metadata(path)?;
+    if target_meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("Refusing symlink read: {}", path.display()),
+        ));
+    }
+    let mut file = open_inside(&canon_root, path, fs::OpenOptions::new().read(true))?;
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+pub fn safe_read_string_inside(root: &Path, path: &Path) -> std::io::Result<String> {
+    let bytes = safe_read_bytes_inside(root, path)?;
+    String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+pub fn safe_read_json_inside(root: &Path, path: &Path, default: Value) -> Value {
+    safe_read_string_inside(root, path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(default)
+}
+
+/// Atomically write `data` to `path` strictly contained inside `root` (`0600`), rejecting symlinks on
+/// `root`, any intermediate directory between `root` and `path`, and `path` itself, using `open_inside`
+/// (`O_NOFOLLOW_ANY`) + `create_new(true)` for the temp file.
+pub fn atomic_write_bytes_inside(root: &Path, path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let canon_root = canonical_non_symlink_root(root)?;
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Target path has no parent")
+    })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Target path has no file name")
+    })?;
+
+    // Resolve `parent` relative to `root` without following any symlink component.
+    let canon_parent = if parent == root || parent == canon_root {
+        canon_root.clone()
+    } else {
+        let rel_parent = parent
+            .strip_prefix(root)
+            .or_else(|_| parent.strip_prefix(&canon_root))
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Target parent escapes root: {}", parent.display()),
+                )
+            })?;
+        let mut cur = canon_root.clone();
+        for comp in rel_parent.components() {
+            match comp {
+                std::path::Component::Normal(seg) => {
+                    let next = cur.join(seg);
+                    cur = ensure_private_dir_no_symlink(&next)?;
+                    if !cur.starts_with(&canon_root) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "Directory traversal escaped root",
+                        ));
+                    }
+                }
+                std::path::Component::CurDir => {}
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Forbidden path component inside root",
+                    ));
+                }
+            }
+        }
+        cur
+    };
+
+    let target = canon_parent.join(file_name);
+    if let Ok(m) = fs::symlink_metadata(&target) {
+        if m.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing to overwrite symlink: {}", target.display()),
+            ));
+        }
+    }
+
+    let name_str = file_name.to_string_lossy();
+    let tmp = canon_parent.join(format!(".{}.{}.tmp", name_str, random_hex(4)));
+    {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = open_inside(&canon_root, &tmp, &mut opts)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+
+    if let Ok(m) = fs::symlink_metadata(&target) {
+        if m.file_type().is_symlink() {
+            let _ = fs::remove_file(&tmp);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("Refusing symlink race on target: {}", target.display()),
+            ));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    enforce_private_file_perms(&target);
+    Ok(())
+}
+
+pub fn atomic_write_json_inside(root: &Path, path: &Path, value: &Value) -> std::io::Result<()> {
+    let mut s = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string());
+    s.push('\n');
+    atomic_write_bytes_inside(root, path, s.as_bytes())
+}
+
+pub fn safe_remove_file_inside(root: &Path, path: &Path) -> std::io::Result<()> {
+    let canon_root = canonical_non_symlink_root(root)?;
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Target path has no parent")
+    })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "Target path has no file name")
+    })?;
+    let pmeta = fs::symlink_metadata(parent)?;
+    if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let canon_parent = fs::canonicalize(parent)?;
+    if !canon_parent.starts_with(&canon_root) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    fs::remove_file(canon_parent.join(file_name))
 }
 
 pub fn atomic_write_json(path: &Path, value: &Value) -> std::io::Result<()> {
@@ -297,6 +572,17 @@ pub fn validate_settings_patch(patch: &Map<String, Value>) -> Result<(), String>
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 ofch_core::validate::validate_aws_region(trimmed)?;
+            }
+        }
+    }
+    if let Some(v) = patch.get("cloud_url") {
+        if !v.is_null() {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| "Invalid cloud_url: must be a string.".to_string())?;
+            let trimmed = raw.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                ofch_core::validate::validate_external_http_url(trimmed, true)?;
             }
         }
     }
@@ -413,12 +699,16 @@ impl DeskStore {
         let _ = fs::create_dir_all(&data_dir);
         enforce_private_dir_perms(&data_dir);
         let data_dir = fs::canonicalize(&data_dir).unwrap_or(data_dir);
-        let sessions_dir = data_dir.join("sessions");
-        let _ = fs::create_dir_all(&sessions_dir);
-        enforce_private_dir_perms(&sessions_dir);
-        let themes_dir = data_dir.join("themes");
-        let _ = fs::create_dir_all(&themes_dir);
-        enforce_private_dir_perms(&themes_dir);
+        let sessions_dir = ensure_private_dir_no_symlink(&data_dir.join("sessions"))
+            .unwrap_or_else(|_| data_dir.join("sessions"));
+        let themes_dir = ensure_private_dir_no_symlink(&data_dir.join("themes"))
+            .unwrap_or_else(|_| data_dir.join("themes"));
+        // Eagerly create Seatbelt-denied private directories with mode 0700 (rejecting symlinks)
+        // so macOS APFS case-insensitive variants (e.g. APPROVALS, BROWSER_PROFILE) can never be
+        // pre-planted on fresh installs.
+        for private_dir in ["approvals", "browser_profile", "browser_profiles"] {
+            let _ = ensure_private_dir_no_symlink(&data_dir.join(private_dir));
+        }
         let settings_path = data_dir.join("settings.json");
         let state_path = data_dir.join("state.json");
 
@@ -1313,10 +1603,18 @@ impl DeskStore {
     }
 
     pub fn session_dir_for(&self, thread_id: &str) -> PathBuf {
-        let d = self.sessions_dir.join(thread_id);
-        let _ = fs::create_dir_all(&d);
-        enforce_private_dir_perms(&d);
-        d
+        match verify_session_dir(&self.data_dir, thread_id) {
+            Ok(dir) => dir,
+            Err(_) => {
+                // Never follow or chmod a pre-planted symlink or invalid thread_id path;
+                // return the raw path so subsequent `open_inside` / symlink checks fail closed.
+                self.sessions_dir.join(thread_id)
+            }
+        }
+    }
+
+    pub fn verified_session_dir_for(&self, thread_id: &str) -> std::io::Result<PathBuf> {
+        verify_session_dir(&self.data_dir, thread_id)
     }
 }
 
@@ -1476,6 +1774,63 @@ mod tests {
         let mut clear = Map::new();
         clear.insert("vertex_project".into(), json!(""));
         assert!(store.try_update_settings(&clear).is_ok());
+
+        // V-14: cloud_url validation rejects lookalike loopback prefixes and non-loopback HTTP
+        for bad_cloud in [
+            "http://localhost.attacker.example",
+            "http://127.0.0.1.attacker.example:8080",
+            "http://evil.example",
+            "http://user@localhost:8080",
+            "file:///etc/passwd",
+        ] {
+            let mut p = Map::new();
+            p.insert("cloud_url".into(), json!(bad_cloud));
+            assert!(
+                store.try_update_settings(&p).is_err(),
+                "expected cloud_url={bad_cloud} to fail validation"
+            );
+        }
+        for ok_cloud in [
+            "https://api.oneai.company",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "",
+        ] {
+            let mut p = Map::new();
+            p.insert("cloud_url".into(), json!(ok_cloud));
+            assert!(
+                store.try_update_settings(&p).is_ok(),
+                "expected cloud_url={ok_cloud} to succeed"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_desk_store_eagerly_creates_private_0700_dirs_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("oneai-v01-dirs-{}", random_hex(4)));
+        let store = DeskStore::new(Some(tmp.clone()));
+        for sub in ["approvals", "browser_profile", "browser_profiles", "sessions", "themes"] {
+            let p = store.data_dir.join(sub);
+            let meta = fs::symlink_metadata(&p).unwrap_or_else(|e| panic!("missing {sub}: {e}"));
+            assert!(meta.is_dir() && !meta.file_type().is_symlink(), "{sub} must be a real dir");
+            let mode = meta.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{sub} must have mode 0700, got {mode:o}");
+        }
+
+        // Symlink pre-planted as a private directory must be rejected without touching target perms
+        let outside = tmp.join("outside-target");
+        fs::create_dir_all(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        let link_dir = store.data_dir.join("symlinked_dir");
+        std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+        assert!(ensure_private_dir_no_symlink(&link_dir).is_err());
+        let target_mode = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(target_mode, 0o755, "symlink target permissions must never be modified");
 
         let _ = fs::remove_dir_all(&tmp);
     }

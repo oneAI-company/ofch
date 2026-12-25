@@ -151,11 +151,10 @@ impl Connection {
             let mut words = wrap.iter().map(String::as_str).chain([cmd]).chain(args.iter().filter_map(|a| a.as_str()));
             let mut command = Command::new(words.next().unwrap_or(cmd));
             command.args(words);
+            // Scrub host shell secrets before applying explicit per-server `cfg["env"]`.
+            crate::sandbox::apply_sandbox_env(&mut command, None, &[]);
             if let Some(path) = &launch.path {
                 command.env("PATH", path);
-            }
-            if !launch.wrap.is_empty() && std::env::var_os("NPM_CONFIG_USERCONFIG").is_none() {
-                command.env("NPM_CONFIG_USERCONFIG", "/dev/null"); // npx stops when it cannot read ~/.npmrc
             }
             // Its own group, so that `npx` and the server it starts end together
             #[cfg(unix)]

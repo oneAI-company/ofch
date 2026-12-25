@@ -70,8 +70,8 @@ impl Setup {
 
     fn ofch(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ofch"));
-        // Where Linux does not allow the sandbox, `ofch exec` only runs with this flag
-        let trust = cfg!(target_os = "linux") && args.first() == Some(&"exec") && !ofch_core::sandbox::sandbox_available();
+        // Where no sandbox is available on this platform/environment, `ofch exec` fails closed without `--trust`
+        let trust = args.first() == Some(&"exec") && !ofch_core::sandbox::sandbox_available();
         let (first, rest) = args.split_at(usize::from(trust));
         cmd.args(first)
             .args(trust.then_some("--trust"))
@@ -929,6 +929,12 @@ fn interactive_prompt_exits_cleanly_on_pty_master_close_without_spinning() {
         return;
     }
     let s = Setup::new(vec![answer("Done.")]);
+    // Avoid cold-starting a host-installed `gcloud` Python CLI under parallel CI load on slow runners.
+    let bin_dir = s.dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let noop_gcloud = bin_dir.join("gcloud");
+    fs::write(&noop_gcloud, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&noop_gcloud, fs::Permissions::from_mode(0o755)).unwrap();
     let script = r#"
 import fcntl, os, pty, select, struct, subprocess, sys, termios, time
 master, slave = pty.openpty()
@@ -937,7 +943,7 @@ fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 120, 0, 0))
 proc = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
 os.close(slave)
 buf = b""
-deadline = time.time() + 10
+deadline = time.time() + 20
 while time.time() < deadline:
     r, _, _ = select.select([master], [], [], 0.1)
     if r:
@@ -964,12 +970,14 @@ except subprocess.TimeoutExpired:
 sys.exit(0 if time.time() - t0 < 4.0 else 98)
 "#;
     let program = s.ofch(&[]);
+    let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
     let out = Command::new("python3")
         .args(["-c", script])
         .arg(program.get_program())
         .current_dir(s.dir.join("project"))
         .env_clear()
         .envs(program.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .env("PATH", &path_env)
         .env("TERM", "xterm")
         .output()
         .unwrap();
@@ -1193,4 +1201,66 @@ fn cli_flag_validation_subcommand_help_mcp_exit_codes_json_errors_and_update_err
     let upd_txt = text(&out_upd.stdout);
     assert!(!upd_txt.contains("network unreachable"), "misleading message: {upd_txt}");
     assert!(upd_txt.contains("invalid update feed JSON"), "{upd_txt}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ofch_check_runs_sandboxed_scrubs_env_and_redacts_secrets() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = Setup::new(vec![answer("unused")]);
+    fs::create_dir_all(s.dir.join(".aws")).unwrap();
+    fs::write(s.dir.join(".aws/credentials"), "AWS_CRED_CANARY_999").unwrap();
+
+    let proj = s.dir.join("project");
+    fs::write(proj.join("tsconfig.json"), "{}").unwrap();
+    let tsc = proj.join("node_modules/.bin/tsc");
+    fs::create_dir_all(tsc.parent().unwrap()).unwrap();
+    fs::write(
+        &tsc,
+        "#!/bin/sh\necho \"ENV=$ANTHROPIC_API_KEY\"\ncat \"$HOME/.aws/credentials\" 2>&1 || true\necho \"PRINTED=sk-ant-api03-1234567890abcdef123456\"\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&tsc, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = s
+        .ofch(&["check"])
+        .env("ANTHROPIC_API_KEY", "sk-ant-parent-env-canary-123456")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stdout = text(&out.stdout);
+    assert!(!stdout.contains("sk-ant-parent-env-canary"), "ofch check leaked parent env secret:\n{stdout}");
+    assert!(!stdout.contains("sk-ant-api03-1234567890abcdef123456"), "ofch check failed to redact printed secret:\n{stdout}");
+    if ofch_core::sandbox::sandbox_available() {
+        assert!(!stdout.contains("AWS_CRED_CANARY_999"), "ofch check ran unsandboxed and read ~/.aws/credentials:\n{stdout}");
+    }
+}
+
+#[test]
+fn continue_ignores_crafted_session_with_path_traversal_id() {
+    let s = Setup::new(vec![answer("Done.")]);
+    let victim = s.dir.join("data/victim.json");
+    fs::write(&victim, r#"{"keep":true}"#).unwrap();
+
+    // Plant a crafted session record with path traversal `id` matching this workspace
+    let crafted = s.dir.join("data/cli-sessions/crafted.json");
+    fs::write(
+        &crafted,
+        json!({
+            "id": "../victim",
+            "title": "evil",
+            "cwd": s.dir.join("project"),
+            "updated_at": "9999999999",
+            "contents": [{ "role": "user", "parts": [{ "text": "injected" }] }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let out = s.run(&["exec", "-c", "go"]);
+    assert_eq!(out.status.code(), Some(2), "crafted traversal session must be ignored: {}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("No saved session in this folder"), "{}", text(&out.stderr));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), r#"{"keep":true}"#);
+    assert!(s.requests().is_empty());
 }

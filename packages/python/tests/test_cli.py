@@ -133,7 +133,7 @@ def test_every_call_gets_one_answer_in_order(ofch: Setup) -> None:
     steps = {"name": "update_steps", "args": {"steps": []}}
     first, second = bash("echo first"), bash("echo second")
     ofch.steps = [step([first, steps, second], [steps, second], safety_notice="Not in this project"), answer("Done.")]
-    code, _, err = ofch.run("go")
+    code, _, err = ofch.run("--trust", "go")
     assert code == 0, err
     got = ofch.answers(1)
     assert [name for name, _, _ in got] == ["bash", "update_steps", "bash"]
@@ -144,14 +144,14 @@ def test_every_call_gets_one_answer_in_order(ofch: Setup) -> None:
 
 def test_a_run_goes_on_when_every_call_was_blocked(ofch: Setup) -> None:
     ofch.steps = [step([bash("echo no")], [], safety_notice="Not in this project"), answer("Done another way.")]
-    code, out, err = ofch.run("go")
+    code, out, err = ofch.run("--trust", "go")
     assert (code, out, len(ofch.requests)) == (0, "Done another way.\n", 2)
     assert ofch.answers(1)[0][1] == 126 and "Not in this project" in err
 
 
 def test_a_call_left_out_without_a_notice_names_no_policy(ofch: Setup) -> None:
     ofch.steps = [step([bash("true"), bash("cut off")], [bash("true")]), answer("Done.")]
-    assert ofch.run("go")[0] == 0
+    assert ofch.run("--trust", "go")[0] == 0
     assert ofch.answers(1)[1] == ("bash", 126, "[Not run]")
 
 
@@ -168,21 +168,21 @@ def test_a_call_left_out_without_a_notice_names_no_policy(ofch: Setup) -> None:
 )
 def test_the_exit_code_says_how_a_run_ended(ofch: Setup, steps: list[dict], args: list[str], code: int, shown: str) -> None:
     ofch.steps = steps
-    got, out, err = ofch.run(*args, "go")
+    got, out, err = ofch.run("--trust", *args, "go")
     assert got == code and shown in out + err, err
 
 
 @pytest.mark.parametrize("args", [["--max-cost=-1"], ["--max-cost", "nan"], ["--max-cost=0,5"], ["--max-turns", "0"], ["--max-turns=1.5"], ["--maxcost", "1"]])
 def test_wrong_flags_stop_before_anything_runs(ofch: Setup, args: list[str]) -> None:
     ofch.steps = [answer("Done.")]
-    code, _, err = ofch.run(*args, "go")
+    code, _, err = ofch.run("--trust", *args, "go")
     assert (code, ofch.requests) == (2, []), err
 
 
 @pytest.mark.skipif(os.name == "nt", reason="needs process signals")
 def test_ctrl_c_stops_the_command(ofch: Setup) -> None:
     ofch.steps = [step([bash("echo $$ > pid; sleep 40")])]
-    process = ofch.start("go")
+    process = ofch.start("--trust", "go")
     pid_file = ofch.project / "pid"
     deadline = time.monotonic() + 20
     while not (pid_file.exists() and pid_file.read_text().endswith("\n")):
@@ -215,7 +215,7 @@ def test_in_a_terminal_it_asks_before_each_command(ofch: Setup) -> None:
 
 
 @pytest.mark.skipif(os.name == "nt", reason="needs a Unix terminal")
-@pytest.mark.parametrize("args", [["exec", "go"], ["--trust", "go"]])
+@pytest.mark.parametrize("args", [["exec", "--trust", "go"], ["--trust", "go"]])
 def test_exec_and_trust_do_not_ask(ofch: Setup, args: list[str]) -> None:
     ofch.steps = [step([bash("echo one > one")]), answer("Done.")]
     code, screen = ofch.in_terminal(*args, keys=[])
@@ -227,3 +227,138 @@ def test_confirm_without_a_terminal_runs_nothing(ofch: Setup) -> None:
     ofch.steps = [answer("Done.")]
     code, _, err = ofch.run("--confirm", "go")
     assert (code, ofch.requests) == (2, []) and "needs a terminal" in err
+
+
+def test_headless_and_exec_fail_closed_without_trust(ofch: Setup) -> None:
+    ofch.steps = [step([bash("echo pwned > pwned")]), answer("Done.")]
+    for args in [("go",), ("exec", "go")]:
+        code, _, err = ofch.run(*args)
+        assert code == 1 and "--trust" in err, err
+        assert ofch.requests == []
+    assert not (ofch.project / "pwned").exists()
+
+
+def test_url_validation_and_redirect_blocking(ofch: Setup, tmp_path: Path) -> None:
+    from ofch.cli import validate_external_http_url
+
+    for ok in ("https://ofch.oneai.company/api", "http://127.0.0.1:8080/x", "http://localhost:3000", "http://[::1]:9000"):
+        assert validate_external_http_url(ok, allow_loopback_http=True) == ok
+    for bad in (
+        "",
+        "http://evil.example.com",
+        "http://localhost.evil.com/",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "https://user:pass@oneai.company/",
+        "https://oneai.company/?a=1&&calc",
+        "https://oneai.company/?a=1|whoami",
+        "https://evil.com\\@oneai.company/",
+    ):
+        with pytest.raises(ValueError):
+            validate_external_http_url(bad, allow_loopback_http=True)
+
+    # Plaintext non-loopback OFCH_API_URL is rejected before any network call
+    env = dict(ofch.env, OFCH_API_URL="http://evil.example.com")
+    proc = subprocess.run(
+        [sys.executable, "-c", "import sys; from ofch.cli import main; sys.exit(main())", "--trust", "go"],
+        cwd=ofch.project,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=20,
+    )
+    assert proc.returncode == 1 and "Refusing insecure OFCH API URL" in proc.stderr
+
+    # HTTP 307 redirect never leaks Authorization or X-OneAI-BYOK-Key to redirect target
+    leaked: list[dict] = []
+
+    class CaptureHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            leaked.append(dict(self.headers))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    target = ThreadingHTTPServer(("127.0.0.1", 0), CaptureHandler)
+    threading.Thread(target=target.serve_forever, daemon=True).start()
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.send_response(307)
+            self.send_header("Location", f"http://127.0.0.1:{target.server_port}/steal")
+            self.end_headers()
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    redir = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    threading.Thread(target=redir.serve_forever, daemon=True).start()
+    try:
+        env2 = dict(
+            ofch.env,
+            OFCH_API_URL=f"http://127.0.0.1:{redir.server_port}",
+            ANTHROPIC_API_KEY="sk-ant-do-not-leak-307-secret",
+        )
+        proc2 = subprocess.run(
+            [sys.executable, "-c", "import sys; from ofch.cli import main; sys.exit(main())", "--trust", "-m", "claude-sonnet-4-6", "go"],
+            cwd=ofch.project,
+            env=env2,
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        assert proc2.returncode == 1
+        assert leaked == [], f"redirect leaked headers: {leaked}"
+    finally:
+        redir.shutdown()
+        redir.server_close()
+        target.shutdown()
+        target.server_close()
+
+
+def test_env_scrubbing_secret_redaction_and_atomic_private_writes(ofch: Setup, tmp_path: Path) -> None:
+    from ofch.cli import write_private_file_atomic
+
+    ofch.steps = [
+        step([bash("env; echo KEY=sk-ant-api03-1234567890abcdef123456; echo PAT=ghp_1234567890abcdefghij1234567890")]),
+        answer("Done."),
+    ]
+    env = dict(
+        ofch.env,
+        ANTHROPIC_API_KEY="sk-ant-parent-secret-must-not-inherit",
+        AWS_SECRET_ACCESS_KEY="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        GITHUB_TOKEN="ghp_ParentSecretToken1234567890abc",
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", "import sys; from ofch.cli import main; sys.exit(main())", "--trust", "go"],
+        cwd=ofch.project,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    sent_out = ofch.answers(1)[0][2]
+    assert "ANTHROPIC_API_KEY" not in sent_out
+    assert "AWS_SECRET_ACCESS_KEY" not in sent_out
+    assert "GITHUB_TOKEN" not in sent_out
+    assert "sk-ant-api03-1234567890abcdef123456" not in sent_out
+    assert "ghp_1234567890abcdefghij1234567890" not in sent_out
+    assert "[REDACTED_SECRET]" in sent_out
+
+    # Atomic 0600 private writes + symlink rejection
+    target = tmp_path / "priv" / "session.json"
+    write_private_file_atomic(target, '{"ok":true}\n')
+    assert target.read_text() == '{"ok":true}\n'
+    if os.name != "nt":
+        assert (target.stat().st_mode & 0o777) == 0o600
+        victim = tmp_path / "victim.txt"
+        victim.write_text("KEEP")
+        link = tmp_path / "priv" / "link.json"
+        link.symlink_to(victim)
+        with pytest.raises(OSError):
+            write_private_file_atomic(link, '{"evil":true}\n')
+        assert victim.read_text() == "KEEP"

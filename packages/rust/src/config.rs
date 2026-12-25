@@ -6,7 +6,7 @@ use base64::Engine as _;
 use ofch_core::diag::git_command;
 use ofch_core::validate::{
     validate_aws_region, validate_external_http_url, validate_gcp_project_id,
-    validate_google_token_uri, validate_vertex_location,
+    validate_google_token_uri, validate_session_id, validate_vertex_location,
 };
 use rand::RngCore;
 use serde_json::{json, Map, Value};
@@ -78,55 +78,8 @@ pub fn cli_sessions_dir() -> PathBuf {
 }
 
 fn write_private_json(path: &Path, val: &Value) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-    }
     let body = serde_json::to_string_pretty(val).map_err(|e| e.to_string())? + "\n";
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("private");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.tmp-{}-{:016x}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-
-    let mut open = fs::OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open.mode(0o600);
-    }
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = open.open(&tmp_path)?;
-        std::io::Write::write_all(&mut f, body.as_bytes())?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e.to_string());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-    }
-    // Atomic rename replaces `path` (even if a symlink was planted there) without ever following it.
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e.to_string());
-    }
-    Ok(())
+    ofch_core::validate::write_private_file_atomic(path, body.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// Saves piped text that is too long for the prompt. Only the user can read the file, and it is gone after a day.
@@ -1504,7 +1457,8 @@ pub fn make_session_id() -> String {
     format!("cli-{ts:x}-{}", hex::encode(rnd))
 }
 
-pub fn persist_cli_session(
+fn persist_cli_session_in(
+    dir: &Path,
     id: &str,
     title: &str,
     cwd: &Path,
@@ -1515,7 +1469,8 @@ pub fn persist_cli_session(
     base_thinking: &str,
     turn_state: &Value,
     contents: &[Value],
-) {
+) -> Result<(), String> {
+    let id = validate_session_id(id)?;
     let now_s = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let rec = json!({
         "id": id,
@@ -1530,7 +1485,34 @@ pub fn persist_cli_session(
         "turn_state": turn_state,
         "contents": contents,
     });
-    let _ = write_private_json(&cli_sessions_dir().join(format!("{id}.json")), &rec);
+    write_private_json(&dir.join(format!("{id}.json")), &rec)
+}
+
+pub fn persist_cli_session(
+    id: &str,
+    title: &str,
+    cwd: &Path,
+    model: &str,
+    effort: &str,
+    spent_usd: f64,
+    turns: usize,
+    base_thinking: &str,
+    turn_state: &Value,
+    contents: &[Value],
+) {
+    let _ = persist_cli_session_in(
+        &cli_sessions_dir(),
+        id,
+        title,
+        cwd,
+        model,
+        effort,
+        spent_usd,
+        turns,
+        base_thinking,
+        turn_state,
+        contents,
+    );
 }
 
 /// All saved sessions, newest first. A file is only read when the caller gets that far.
@@ -1546,7 +1528,11 @@ fn saved_sessions() -> impl Iterator<Item = Value> {
     files
         .into_iter()
         .filter_map(|(_, path)| serde_json::from_str::<Value>(&fs::read_to_string(path).ok()?).ok())
-        .filter(|s| s.get("id").is_some())
+        .filter(|s| {
+            s.get("id")
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| validate_session_id(id).is_ok())
+        })
 }
 
 pub fn list_cli_sessions(limit: usize) -> Vec<Value> {
@@ -1574,7 +1560,7 @@ pub fn get_git_info(cwd: &Path, wrap: &[String]) -> Option<(String, bool)> {
 }
 
 pub fn print_git_diff(cwd: &Path, wrap: &[String], c: bool) {
-    let Ok(diff) = git_command(cwd, wrap).arg("diff").output() else {
+    let Ok(diff) = git_command(cwd, wrap).args(["diff", "--no-ext-diff", "--no-textconv"]).output() else {
         println!("{}", dim("  Not a git repository (or git unavailable).\n", c));
         return;
     };
@@ -1588,7 +1574,7 @@ pub fn print_git_diff(cwd: &Path, wrap: &[String], c: bool) {
         println!("{}", dim("  Working tree clean — no unstaged diffs.\n", c));
         return;
     }
-    if let Ok(stat) = git_command(cwd, wrap).args(["diff", "--stat"]).output() {
+    if let Ok(stat) = git_command(cwd, wrap).args(["diff", "--no-ext-diff", "--no-textconv", "--stat"]).output() {
         let s = String::from_utf8_lossy(&stat.stdout);
         if !s.trim().is_empty() {
             println!("\n{}\n", dim(s.trim(), c));
@@ -1996,7 +1982,7 @@ mod snapshot_tests {
         fs::write(dir.join("notes.txt"), "user untracked").unwrap();
         fs::write(dir.join("agent.txt"), "uncommitted user work").unwrap();
         git_bytes(&dir, &[], None, &["add", "agent.txt"]).unwrap();
-        let staged = git_line(&dir, &[], None, &["diff", "--cached"]).unwrap();
+        let staged = git_line(&dir, &[], None, &["diff", "--no-ext-diff", "--no-textconv", "--cached"]).unwrap();
 
         let turn = command(&mut Snapshots::new(&dir), || {
             fs::write(dir.join("agent.txt"), "agent").unwrap();
@@ -2021,7 +2007,7 @@ mod snapshot_tests {
         assert!(!dir.join("new").exists(), "files the agent created must go");
         assert_eq!(read("user.txt"), "user work");
         assert_eq!(read("both.txt"), "user work on top");
-        assert_eq!(git_line(&dir, &[], None, &["diff", "--cached"]).unwrap(), staged, "index must not change");
+        assert_eq!(git_line(&dir, &[], None, &["diff", "--no-ext-diff", "--no-textconv", "--cached"]).unwrap(), staged, "index must not change");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2110,22 +2096,25 @@ mod snapshot_tests {
         use std::os::unix::fs::PermissionsExt;
         let tmp = env::temp_dir().join(format!("ofch-priv-{:x}", rand::random::<u64>()));
         let cfg_dir = tmp.join("cfg");
-        fs::create_dir_all(&cfg_dir).unwrap();
         let victim = tmp.join("victim.txt");
+        fs::create_dir_all(&tmp).unwrap();
         fs::write(&victim, "DO_NOT_TOUCH").unwrap();
-        let target = cfg_dir.join("session.json");
-        std::os::unix::fs::symlink(&victim, &target).unwrap();
 
-        write_private_json(&target, &json!({ "token": "secret" })).unwrap();
-
-        // Victim file must remain completely untouched
-        assert_eq!(fs::read_to_string(&victim).unwrap(), "DO_NOT_TOUCH");
-        // Target must now be a regular 0600 file, not a symlink
-        let meta = fs::symlink_metadata(&target).unwrap();
+        // Normal write creates 0700 parent dir and 0600 regular file atomically
+        let normal = cfg_dir.join("session.json");
+        write_private_json(&normal, &json!({ "token": "secret" })).unwrap();
+        let meta = fs::symlink_metadata(&normal).unwrap();
         assert!(!meta.file_type().is_symlink());
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         assert_eq!(fs::metadata(&cfg_dir).unwrap().permissions().mode() & 0o777, 0o700);
-        assert_eq!(load_json_obj(&target).get("token").and_then(|v| v.as_str()), Some("secret"));
+        assert_eq!(load_json_obj(&normal).get("token").and_then(|v| v.as_str()), Some("secret"));
+
+        // Symlink target must be rejected outright without touching the victim
+        let link = cfg_dir.join("link-session.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let err = write_private_json(&link, &json!({ "token": "evil" })).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "DO_NOT_TOUCH");
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -2293,5 +2282,39 @@ mod snapshot_tests {
         assert!(!probe_vertex_anthropic_enabled_with_base(&client, "my-gcp-proj", "attacker.example?", "claude-sonnet-4-6", "tok-test", Some(&base)));
         assert!(discover_local_vertex_models_with_base(&client, "proj/../../evil#", "global", "tok-test", Some(&base)).is_empty());
         assert_eq!(hit_paths.lock().unwrap().len(), hits_before, "invalid project/location must never issue network calls");
+    }
+
+    #[test]
+    fn persist_cli_session_rejects_path_traversal_and_symlinks() {
+        let tmp = env::temp_dir().join(format!("ofch-sess-sec-{}-{:x}", std::process::id(), rand::random::<u32>()));
+        let sessions_dir = tmp.join("cli-sessions");
+        fs::create_dir_all(&sessions_dir).unwrap();
+        let victim = tmp.join("victim.json");
+        fs::write(&victim, r#"{"keep":true}"#).unwrap();
+
+        for bad in ["../victim", "../../etc/passwd", "a/b", "a\\b", "", "..", &"x".repeat(65)] {
+            assert!(
+                persist_cli_session_in(&sessions_dir, bad, "evil", &tmp, "m", "auto", 0.0, 1, "", &json!({}), &[]).is_err(),
+                "must reject invalid session id {bad:?}"
+            );
+        }
+        assert_eq!(fs::read_to_string(&victim).unwrap(), r#"{"keep":true}"#);
+
+        // Valid session id writes cleanly inside sessions_dir
+        persist_cli_session_in(&sessions_dir, "cli-valid_123", "ok", &tmp, "m", "auto", 0.0, 1, "", &json!({}), &[]).unwrap();
+        assert!(sessions_dir.join("cli-valid_123.json").is_file());
+
+        // Symlink at target session file is rejected without touching victim
+        #[cfg(unix)]
+        {
+            let link = sessions_dir.join("cli-link.json");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(
+                persist_cli_session_in(&sessions_dir, "cli-link", "evil", &tmp, "m", "auto", 0.0, 1, "", &json!({}), &[]).is_err()
+            );
+            assert_eq!(fs::read_to_string(&victim).unwrap(), r#"{"keep":true}"#);
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

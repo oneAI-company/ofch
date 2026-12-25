@@ -7,11 +7,10 @@
 //!   lightweight `clientInit` frame so zero proprietary prompts ever live in the open-source client.
 //! - Also retains optional direct BYOK `vertex` / `api_key` fallback relays for advanced setups.
 
-use crate::remote::resolve_relay_url;
+use crate::remote::{relay_url_to_ws_base, resolve_relay_url};
 use axum::extract::ws::{CloseFrame as AxCloseFrame, Message as AxWsMsg, WebSocket as AxWebSocket};
 use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::{SinkExt, StreamExt};
-use rustls::RootCertStore;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,7 +18,6 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::Message as TungMsg;
-use tokio_tungstenite::Connector;
 
 const VOICES: &[&str] = &["Aoede", "Puck", "Charon", "Kore", "Fenrir", "Leda", "Orus", "Zephyr"];
 const DEFAULT_VOICE_FALLBACK_MODEL: &str = "gemini-live-2.5-flash-native-audio";
@@ -231,7 +229,8 @@ impl VoiceRelay {
         };
 
         let start = Instant::now();
-        let connector = build_rustls_ws_connector();
+        let upstream_url = upstream_req.uri().to_string();
+        let connector = crate::transport::build_ws_tls_connector(&upstream_url);
         let (upstream_ws, _) = match tokio::time::timeout(
             Duration::from_secs(15),
             tokio_tungstenite::connect_async_tls_with_config(
@@ -394,13 +393,7 @@ impl VoiceRelay {
             }
             let settings_map = settings.as_object().cloned().unwrap_or_default();
             let relay_url = resolve_relay_url(&settings_map);
-            let ws_base = if let Some(rest) = relay_url.strip_prefix("https://") {
-                format!("wss://{rest}")
-            } else if let Some(rest) = relay_url.strip_prefix("http://") {
-                format!("ws://{rest}")
-            } else {
-                format!("wss://{relay_url}")
-            };
+            let ws_base = relay_url_to_ws_base(&relay_url)?;
             let location = resolve_vertex_location(settings, location_override);
             let url = format!(
                 "{ws_base}/ws/remote/voice?location={}",
@@ -449,18 +442,6 @@ impl VoiceRelay {
         req.headers_mut().insert("x-goog-user-project", proj_val);
         Ok(req)
     }
-}
-
-fn build_rustls_ws_connector() -> Connector {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut root_store = RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("rustls protocol versions")
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-    Connector::Rustls(Arc::new(cfg))
 }
 
 pub fn build_vertex_ws_url(location: &str) -> Result<String, String> {
@@ -611,6 +592,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_voice_cloud_mode_rejects_non_loopback_http_relay_url() {
+        let relay = VoiceRelay::new();
+        for bad_url in [
+            "http://evil.example.com",
+            "http://localhost.attacker.example",
+            "http://127.0.0.1.attacker.example:8080",
+            "ws://evil.example.com",
+        ] {
+            let settings = json!({
+                "cloud_token": "tok-123",
+                "remote_relay_url": bad_url,
+            });
+            assert!(
+                relay.build_upstream_request(&settings, "cloud", None).await.is_err(),
+                "voice cloud mode must reject unsafe relay URL {bad_url}"
+            );
+        }
+
+        let ok_settings = json!({
+            "cloud_token": "tok-123",
+            "remote_relay_url": "https://relay.oneai.company",
+        });
+        let req = relay
+            .build_upstream_request(&ok_settings, "cloud", None)
+            .await
+            .expect("valid https relay URL must succeed");
+        assert!(req.uri().to_string().starts_with("wss://relay.oneai.company/ws/remote/voice"));
+    }
+
+    #[tokio::test]
     #[ignore]
     async fn live_vertex_voice_handshake() {
         let project = std::env::var("VERTEX_PROJECT").expect("set VERTEX_PROJECT");
@@ -626,7 +637,7 @@ mod tests {
             .build_upstream_request(&settings, "vertex", None)
             .await
             .expect("build upstream req");
-        let connector = build_rustls_ws_connector();
+        let connector = crate::transport::build_ws_tls_connector(&req.uri().to_string());
         let (mut ws, _) = tokio_tungstenite::connect_async_tls_with_config(
             req,
             None,

@@ -7,10 +7,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
+import stat
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -22,6 +26,35 @@ INTERVAL_MS = 60 * 60 * 1000
 RETRY_MS = 2 * 60 * 1000
 CHANNELS = ("npm", "pypi", "crates", "github")
 _VERSION = re.compile(r"(\d{1,6})\.(\d{1,6})\.(\d{1,6})", re.ASCII)
+_FORBIDDEN_URL_CHARS = re.compile(r'[\x00-\x1f\x7f\s\\"\'`<>|^;]')
+_VALID_URL_HOST = re.compile(r"^[A-Za-z0-9.\-:\[\]]+$")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise urllib.error.HTTPError(newurl or req.full_url, code, f"HTTP redirect ({code}) blocked", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+
+
+def _validate_feed_url(url: str) -> str:
+    if not url or _FORBIDDEN_URL_CHARS.search(url) or "&&" in url:
+        raise ValueError("invalid feed URL")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("userinfo not allowed")
+    host = (parsed.hostname or "").lower()
+    raw_netloc = parsed.netloc
+    raw_host = raw_netloc.rsplit(":", 1)[0] if (":" in raw_netloc and not raw_netloc.endswith("]")) else raw_netloc
+    if not host or not raw_host or not _VALID_URL_HOST.fullmatch(raw_host):
+        raise ValueError("invalid host")
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        return url
+    if scheme == "http" and (host in ("localhost", "127.0.0.1") or (host == "::1" and raw_host == "[::1]")):
+        return url
+    raise ValueError("only https:// or loopback http:// allowed")
 
 
 def parse_version(value: Any) -> tuple[int, ...] | None:
@@ -56,11 +89,34 @@ def _write_cache(next_check_ms: int, latest: dict[str, str], *, clear_snooze: bo
             data.pop("snoozed_version", None)
             data.pop("snoozed_until_ms", None)
         p = cache_path()
+        try:
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode) or stat.S_ISDIR(st.st_mode):
+                return
+        except FileNotFoundError:
+            pass
         p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(data) + "\n", encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, p)
+        raw = (json.dumps(data) + "\n").encode("utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        tmp = p.with_name(f".{p.name}.tmp-{os.getpid()}-{secrets.token_hex(8)}")
+        fd = os.open(tmp, flags, 0o600)
+        try:
+            os.write(fd, raw)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.replace(tmp, p)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
     except OSError:
         pass  # A read-only home only means we ask again next time.
 
@@ -72,11 +128,12 @@ def enabled() -> bool:
 
 def _refresh(previous: dict[str, Any], now_ms: int) -> None:
     try:
+        url = _validate_feed_url((os.environ.get("OFCH_UPDATE_FEED_URL") or FEED_URL).strip())
         req = urllib.request.Request(
-            os.environ.get("OFCH_UPDATE_FEED_URL") or FEED_URL,
+            url,
             headers={"User-Agent": f"ofch-py/{__version__}"},
         )
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=3) as resp:
             cli = json.loads(resp.read(65536))["cli"]
         latest = {c: cli[c] for c in CHANNELS if parse_version(cli.get(c))}
         _write_cache(now_ms + INTERVAL_MS, latest)
@@ -115,11 +172,12 @@ def run_update() -> int:
     """Check the feed now and upgrade via the detected Python installer."""
     argv, display_cmd, ephemeral = update_argv()
     try:
+        url = _validate_feed_url((os.environ.get("OFCH_UPDATE_FEED_URL") or FEED_URL).strip())
         req = urllib.request.Request(
-            os.environ.get("OFCH_UPDATE_FEED_URL") or FEED_URL,
+            url,
             headers={"User-Agent": f"ofch-py/{__version__}"},
         )
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=3) as resp:
             cli = json.loads(resp.read(65536))["cli"]
         latest_map = {c: cli[c] for c in CHANNELS if parse_version(cli.get(c))}
     except Exception:

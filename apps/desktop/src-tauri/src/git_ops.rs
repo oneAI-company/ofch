@@ -2,7 +2,7 @@
 
 use crate::models::{DiffFile, DiffLine, DiffPayload};
 use crate::store::{get_real_home_dir, open_inside, random_hex};
-use ofch_core::diag::git_command;
+use ofch_core::diag::{git_command, SAFE_GIT_CONFIG_ARGS};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::fs;
@@ -11,27 +11,429 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Security overrides applied to every host `git` invocation so a compromised `.git/config`
-/// inside an untrusted or agent-writable workspace cannot execute arbitrary host commands.
-const SAFE_GIT_CONFIG_ARGS: &[&str] = &[
-    "-c", "core.hooksPath=/dev/null",
-    "-c", "core.fsmonitor=false",
-    "-c", "core.sshCommand=ssh",
-    "-c", "credential.helper=",
-    "-c", "filter.lfs.smudge=",
-    "-c", "filter.lfs.clean=",
+/// Security overrides propagated via `GIT_CONFIG_COUNT` to child tools like `gh` (which invoke
+/// `git` internally) so a compromised `.git/config` cannot execute arbitrary host commands.
+const SAFE_GIT_CONFIG_PAIRS: &[(&str, &str)] = &[
+    ("core.hooksPath", "/dev/null"),
+    ("core.fsmonitor", "false"),
+    ("core.sshCommand", "ssh"),
+    ("credential.helper", ""),
+    ("filter.lfs.smudge", ""),
+    ("filter.lfs.clean", ""),
+    ("filter.lfs.process", ""),
+    ("protocol.ext.allow", "never"),
+    ("protocol.file.allow", "never"),
+    ("commit.gpgSign", "false"),
+    ("tag.gpgSign", "false"),
+    ("core.gitProxy", ""),
+    ("core.askPass", ""),
+    ("diff.external", ""),
+    ("core.attributesFile", "/dev/null"),
+    ("core.pager", "cat"),
 ];
 
-/// `wrap` holds the words that start the sandbox. It is empty for what the user asked for with a click.
-fn run_git_with_timeout(args: &[&str], cwd: &Path, wrap: &[String], timeout: Duration) -> (i32, String, String) {
-    let mut child = match git_command(cwd, wrap)
-        .args(SAFE_GIT_CONFIG_ARGS)
-        .args(args)
+/// Additional `-c` overrides appended alongside `ofch_core::diag::SAFE_GIT_CONFIG_ARGS`.
+const EXTRA_SAFE_GIT_CONFIG_ARGS: &[&str] = &[
+    "-c", "filter.lfs.process=",
+    "-c", "tag.gpgSign=false",
+];
+
+fn apply_safe_git_env(cmd: &mut Command, include_config_count: bool) {
+    for var in [
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PROXY_COMMAND",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    if include_config_count {
+        cmd.env("GIT_CONFIG_COUNT", SAFE_GIT_CONFIG_PAIRS.len().to_string());
+        for (idx, (k, v)) in SAFE_GIT_CONFIG_PAIRS.iter().enumerate() {
+            cmd.env(format!("GIT_CONFIG_KEY_{idx}"), k);
+            cmd.env(format!("GIT_CONFIG_VALUE_{idx}"), v);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct GitConfigScan {
+    extra_disable_args: Vec<String>,
+    dangerous_entries: Vec<String>,
+}
+
+enum GitIntegrityCheck {
+    NotARepo,
+    Valid(GitConfigScan),
+    Unsafe(String),
+}
+
+fn is_symlink_path(p: &Path) -> bool {
+    fs::symlink_metadata(p)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+fn scan_git_config_str(raw: &str, scan: &mut GitConfigScan) {
+    let mut section = String::new();
+    let mut subsection = String::new();
+    let mut continued = String::new();
+
+    for raw_line in raw.lines() {
+        let mut line = raw_line.trim().to_string();
+        if !continued.is_empty() {
+            continued.push_str(&line);
+            line = std::mem::take(&mut continued);
+        }
+        if line.ends_with('\\') && !line.ends_with("\\\\") {
+            line.pop();
+            continued = line;
+            continue;
+        }
+        // Strip unquoted trailing comments (`#` or `;`)
+        let mut in_quote = false;
+        let mut escaped = false;
+        let mut clean = String::with_capacity(line.len());
+        for ch in line.chars() {
+            if escaped {
+                clean.push(ch);
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && in_quote {
+                escaped = true;
+                clean.push(ch);
+                continue;
+            }
+            if ch == '"' {
+                in_quote = !in_quote;
+                clean.push(ch);
+                continue;
+            }
+            if !in_quote && (ch == '#' || ch == ';') {
+                break;
+            }
+            clean.push(ch);
+        }
+        let trimmed = clean.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let header = trimmed[1..trimmed.len() - 1].trim();
+            if let Some(q_start) = header.find('"') {
+                section = header[..q_start].trim().to_ascii_lowercase();
+                let rest = &header[q_start + 1..];
+                subsection = rest
+                    .rfind('"')
+                    .map(|q_end| rest[..q_end].to_string())
+                    .unwrap_or_default();
+            } else {
+                section = header.to_ascii_lowercase();
+                subsection.clear();
+            }
+            continue;
+        }
+        let Some((k_raw, v_raw)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim().to_ascii_lowercase();
+        let val = v_raw.trim().trim_matches('"').trim();
+        if val.is_empty() {
+            continue;
+        }
+
+        match (section.as_str(), key.as_str()) {
+            ("include", "path") | ("includeif", "path") => {
+                scan.dangerous_entries.push(format!("{section}.path"));
+            }
+            ("filter", "clean" | "smudge" | "process") => {
+                if !subsection.is_empty() {
+                    scan.extra_disable_args.push("-c".into());
+                    scan.extra_disable_args.push(format!("filter.{subsection}.{key}="));
+                    if !subsection.eq_ignore_ascii_case("lfs") {
+                        scan.dangerous_entries.push(format!("filter.{subsection}.{key}"));
+                    }
+                }
+            }
+            ("credential", "helper") if !subsection.is_empty() => {
+                scan.extra_disable_args.push("-c".into());
+                scan.extra_disable_args.push(format!("credential.{subsection}.helper="));
+                scan.dangerous_entries.push(format!("credential.{subsection}.helper"));
+            }
+            ("remote", "receivepack" | "uploadpack") if !subsection.is_empty() => {
+                scan.dangerous_entries.push(format!("remote.{subsection}.{key}"));
+            }
+            ("remote", "url" | "pushurl") if !subsection.is_empty() => {
+                let vlow = val.to_ascii_lowercase();
+                if vlow.starts_with("ext::") || vlow.starts_with("file://") {
+                    scan.dangerous_entries.push(format!("remote.{subsection}.{key}={val}"));
+                }
+            }
+            ("diff", "external") => {
+                scan.dangerous_entries.push("diff.external".into());
+            }
+            ("diff", "textconv" | "command") if !subsection.is_empty() => {
+                scan.extra_disable_args.push("-c".into());
+                scan.extra_disable_args.push(format!("diff.{subsection}.{key}="));
+                scan.dangerous_entries.push(format!("diff.{subsection}.{key}"));
+            }
+            ("merge", "driver") if !subsection.is_empty() => {
+                scan.extra_disable_args.push("-c".into());
+                scan.extra_disable_args.push(format!("merge.{subsection}.driver="));
+                scan.dangerous_entries.push(format!("merge.{subsection}.driver"));
+            }
+            ("gpg", "program") => {
+                scan.dangerous_entries.push(if subsection.is_empty() {
+                    "gpg.program".into()
+                } else {
+                    format!("gpg.{subsection}.program")
+                });
+            }
+            ("core", "alternaterefscommand") => {
+                scan.dangerous_entries.push("core.alternateRefsCommand".into());
+            }
+            ("protocol", "allow") if subsection.eq_ignore_ascii_case("ext") && !val.eq_ignore_ascii_case("never") => {
+                scan.dangerous_entries.push(format!("protocol.ext.allow={val}"));
+            }
+            ("protocol", "allow") if subsection.eq_ignore_ascii_case("file") && !val.eq_ignore_ascii_case("never") => {
+                scan.dangerous_entries.push(format!("protocol.file.allow={val}"));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn check_git_integrity(repo_dir: &Path) -> GitIntegrityCheck {
+    let canon_start = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+    let mut found: Option<(PathBuf, PathBuf)> = None;
+    for anc in canon_start.ancestors() {
+        let dot_git = anc.join(".git");
+        if fs::symlink_metadata(&dot_git).is_ok() {
+            found = Some((anc.to_path_buf(), dot_git));
+            break;
+        }
+    }
+    let Some((repo_root, dot_git)) = found else {
+        return GitIntegrityCheck::NotARepo;
+    };
+
+    let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+        return GitIntegrityCheck::Unsafe("Cannot inspect .git metadata.".into());
+    };
+    if meta.file_type().is_symlink() {
+        return GitIntegrityCheck::Unsafe("Blocked unsafe git repository: .git is a symlink.".into());
+    }
+
+    let (git_dir, common_dir) = if meta.is_dir() {
+        let Ok(canon_gd) = fs::canonicalize(&dot_git) else {
+            return GitIntegrityCheck::Unsafe("Cannot canonicalize .git directory.".into());
+        };
+        if canon_gd != repo_root.join(".git") {
+            return GitIntegrityCheck::Unsafe("Blocked unsafe git repository: .git escapes repo root.".into());
+        }
+        (canon_gd.clone(), canon_gd)
+    } else if meta.is_file() {
+        // Worktree or submodule `.git` pointer file: verify strictly that it points to a genuine
+        // `.git/worktrees/<name>` (with matching back-pointer) or `.git/modules/<name>` outside
+        // the worktree checkout itself, with no symlinks.
+        let Ok(f) = fs::File::open(&dot_git) else {
+            return GitIntegrityCheck::Unsafe("Cannot open .git pointer file.".into());
+        };
+        let mut raw = String::new();
+        if f.take(4096).read_to_string(&mut raw).is_err() {
+            return GitIntegrityCheck::Unsafe("Invalid .git pointer file.".into());
+        }
+        let first = raw.lines().next().unwrap_or("").trim();
+        let Some(target_raw) = first.strip_prefix("gitdir:").map(str::trim).filter(|s| !s.is_empty()) else {
+            return GitIntegrityCheck::Unsafe("Malformed .git pointer file (missing gitdir:).".into());
+        };
+        let target_path = if Path::new(target_raw).is_absolute() {
+            PathBuf::from(target_raw)
+        } else {
+            repo_root.join(target_raw)
+        };
+        let Ok(tmeta) = fs::symlink_metadata(&target_path) else {
+            return GitIntegrityCheck::Unsafe(format!("Blocked redirected .git pointer: missing target {target_raw}"));
+        };
+        if tmeta.file_type().is_symlink() || !tmeta.is_dir() {
+            return GitIntegrityCheck::Unsafe("Blocked redirected .git pointer: target is a symlink or not a directory.".into());
+        }
+        let Ok(canon_target) = fs::canonicalize(&target_path) else {
+            return GitIntegrityCheck::Unsafe("Blocked redirected .git pointer: cannot canonicalize target.".into());
+        };
+        if canon_target.starts_with(&repo_root) {
+            return GitIntegrityCheck::Unsafe("Blocked redirected .git pointer pointing inside the worktree checkout.".into());
+        }
+
+        // Validate genuine worktree gitdir (`.../.git/worktrees/<name>`) OR submodule (`.../.git/modules/...`)
+        let is_worktree = canon_target
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            == Some("worktrees");
+        if is_worktree {
+            let Some(parent_git) = canon_target.parent().and_then(|p| p.parent()) else {
+                return GitIntegrityCheck::Unsafe("Blocked invalid worktree gitdir structure.".into());
+            };
+            if is_symlink_path(parent_git) || is_symlink_path(canon_target.parent().unwrap()) {
+                return GitIntegrityCheck::Unsafe("Blocked symlink in worktree gitdir path.".into());
+            }
+            let back_ptr = canon_target.join("gitdir");
+            let commondir_file = canon_target.join("commondir");
+            if is_symlink_path(&back_ptr) || is_symlink_path(&commondir_file) {
+                return GitIntegrityCheck::Unsafe("Blocked symlink in worktree gitdir/commondir metadata.".into());
+            }
+            let Ok(back_raw) = fs::read_to_string(&back_ptr) else {
+                return GitIntegrityCheck::Unsafe("Blocked redirected .git pointer: missing worktree back-pointer.".into());
+            };
+            let back_resolved = fs::canonicalize(back_raw.trim()).ok();
+            let expected_dot_git = fs::canonicalize(&dot_git).ok();
+            if back_resolved.is_none() || back_resolved != expected_dot_git {
+                return GitIntegrityCheck::Unsafe("Blocked redirected .git pointer: worktree back-pointer mismatch.".into());
+            }
+            let Ok(cd_raw) = fs::read_to_string(&commondir_file) else {
+                return GitIntegrityCheck::Unsafe("Blocked redirected .git pointer: missing commondir.".into());
+            };
+            let cd_path = canon_target.join(cd_raw.trim());
+            if is_symlink_path(&cd_path) {
+                return GitIntegrityCheck::Unsafe("Blocked symlink commondir in worktree.".into());
+            }
+            let Ok(canon_common) = fs::canonicalize(&cd_path) else {
+                return GitIntegrityCheck::Unsafe("Blocked redirected .git pointer: invalid commondir.".into());
+            };
+            if canon_common != parent_git {
+                return GitIntegrityCheck::Unsafe("Blocked redirected .git pointer: commondir mismatch.".into());
+            }
+            (canon_target, canon_common)
+        } else {
+            // Check submodule layout: an ancestor named `modules` whose parent is `.git` (non-symlink)
+            let mut sub_common: Option<PathBuf> = None;
+            for anc in canon_target.ancestors() {
+                if anc.file_name().and_then(|n| n.to_str()) == Some("modules") {
+                    if let Some(pg) = anc.parent() {
+                        if pg.file_name().and_then(|n| n.to_str()) == Some(".git")
+                            && !is_symlink_path(pg)
+                            && !is_symlink_path(anc)
+                        {
+                            sub_common = Some(pg.to_path_buf());
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(common) = sub_common else {
+                return GitIntegrityCheck::Unsafe(format!(
+                    "Blocked redirected .git pointer file targeting untrusted location: {}",
+                    canon_target.display()
+                ));
+            };
+            (canon_target, common)
+        }
+    } else {
+        return GitIntegrityCheck::Unsafe("Blocked unsafe .git entry (not a directory or pointer file).".into());
+    };
+
+    for critical in [
+        git_dir.join("config"),
+        git_dir.join("config.worktree"),
+        git_dir.join("hooks"),
+        common_dir.join("config"),
+        common_dir.join("config.worktree"),
+        common_dir.join("hooks"),
+    ] {
+        if is_symlink_path(&critical) {
+            return GitIntegrityCheck::Unsafe(format!(
+                "Blocked unsafe git metadata symlink: {}",
+                critical.display()
+            ));
+        }
+    }
+
+    let mut scan = GitConfigScan {
+        extra_disable_args: Vec::new(),
+        dangerous_entries: Vec::new(),
+    };
+    let mut cfg_files = vec![common_dir.join("config"), common_dir.join("config.worktree")];
+    if git_dir != common_dir {
+        cfg_files.push(git_dir.join("config"));
+        cfg_files.push(git_dir.join("config.worktree"));
+    }
+    for cfg in cfg_files {
+        if cfg.is_file() {
+            if let Ok(raw) = fs::read_to_string(&cfg) {
+                scan_git_config_str(&raw, &mut scan);
+            }
+        }
+    }
+    GitIntegrityCheck::Valid(scan)
+}
+
+fn validate_git_repo_for_mutation(repo_dir: &Path) -> Result<Vec<String>, String> {
+    match check_git_integrity(repo_dir) {
+        GitIntegrityCheck::NotARepo => Err("Not a git repository.".into()),
+        GitIntegrityCheck::Unsafe(reason) => Err(reason),
+        GitIntegrityCheck::Valid(scan) => {
+            if !scan.dangerous_entries.is_empty() {
+                return Err(format!(
+                    "Blocked unsafe .git/config directives: {}",
+                    scan.dangerous_entries.join(", ")
+                ));
+            }
+            Ok(scan.extra_disable_args)
+        }
+    }
+}
+
+/// Safely read the user's global `user.name` / `user.email` when repo-local identity is unset,
+/// so `commit_all` still works with `GIT_CONFIG_GLOBAL=/dev/null` isolating the commit command.
+fn resolve_global_git_identity_field(key: &str) -> Option<String> {
+    let real_home = get_real_home_dir();
+    let mut cmd = Command::new("git");
+    cmd.args(SAFE_GIT_CONFIG_ARGS)
+        .args(["config", "--global", "--get", key])
+        .env("HOME", &real_home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::null());
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if val.is_empty() { None } else { Some(val) }
+}
+
+/// `wrap` holds the words that start the sandbox. It is empty for what the user asked for with a click.
+fn run_git_with_timeout(args: &[&str], cwd: &Path, wrap: &[String], timeout: Duration) -> (i32, String, String) {
+    let extra_disable_args = match check_git_integrity(cwd) {
+        GitIntegrityCheck::NotARepo => Vec::new(),
+        GitIntegrityCheck::Valid(scan) => scan.extra_disable_args,
+        GitIntegrityCheck::Unsafe(reason) => return (1, String::new(), reason),
+    };
+    let mut cmd = git_command(cwd, wrap);
+    cmd.args(SAFE_GIT_CONFIG_ARGS)
+        .args(EXTRA_SAFE_GIT_CONFIG_ARGS)
+        .args(&extra_disable_args)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_safe_git_env(&mut cmd, false);
+    let mut child = match cmd.spawn()
     {
         Ok(c) => c,
         Err(e) => return (1, String::new(), e.to_string()),
@@ -325,6 +727,7 @@ pub fn has_commits(repo_dir: &Path) -> bool {
 }
 
 pub fn create_worktree(repo_dir: &Path, worktrees_root: &Path, slug_hint: &str) -> Result<(PathBuf, String), String> {
+    validate_git_repo_for_mutation(repo_dir)?;
     let slug_re = Regex::new(r"[^a-z0-9-]+").unwrap();
     let lower = slug_hint.to_lowercase();
     let safe_slug: String = slug_re
@@ -496,9 +899,9 @@ pub fn get_workspace_diff(
     let git = |args: &[&str]| run_git_sandboxed(args, workspace_dir, wrap);
     let info = get_repo_info(workspace_dir, wrap);
     let target = if base_sha.trim().is_empty() { "HEAD" } else { base_sha.trim() };
-    let (rc, mut diff_out, _) = git(&["diff", "--no-color", target]);
+    let (rc, mut diff_out, _) = git(&["diff", "--no-ext-diff", "--no-textconv", "--no-color", target]);
     if rc != 0 {
-        let (_, fallback_out, _) = git(&["diff", "--no-color"]);
+        let (_, fallback_out, _) = git(&["diff", "--no-ext-diff", "--no-textconv", "--no-color"]);
         diff_out = fallback_out;
     }
 
@@ -671,6 +1074,7 @@ pub fn get_workspace_diff(
 }
 
 pub fn commit_all(workspace_dir: &Path, message: &str) -> Result<Value, String> {
+    let extra_disable_args = validate_git_repo_for_mutation(workspace_dir)?;
     let msg = if message.trim().is_empty() {
         "chore: apply changes from One AI Harness"
     } else {
@@ -680,8 +1084,34 @@ pub fn commit_all(workspace_dir: &Path, message: &str) -> Result<Value, String> 
     if rc != 0 {
         return Err(if err.trim().is_empty() { "git add failed".into() } else { err.trim().into() });
     }
-    let (rc, out, err) = run_git(&["commit", "-m", msg], workspace_dir);
-    if rc != 0 {
+    let (has_local_name, _, _) = run_git(&["config", "--local", "--get", "user.name"], workspace_dir);
+    let (has_local_email, _, _) = run_git(&["config", "--local", "--get", "user.email"], workspace_dir);
+
+    let mut commit_cmd = Command::new("git");
+    commit_cmd
+        .args(SAFE_GIT_CONFIG_ARGS)
+        .args(EXTRA_SAFE_GIT_CONFIG_ARGS)
+        .args(&extra_disable_args)
+        .args(["commit", "-m", msg])
+        .current_dir(workspace_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_safe_git_env(&mut commit_cmd, false);
+    if has_local_name != 0 {
+        if let Some(name) = resolve_global_git_identity_field("user.name") {
+            commit_cmd.env("GIT_AUTHOR_NAME", &name).env("GIT_COMMITTER_NAME", &name);
+        }
+    }
+    if has_local_email != 0 {
+        if let Some(email) = resolve_global_git_identity_field("user.email") {
+            commit_cmd.env("GIT_AUTHOR_EMAIL", &email).env("GIT_COMMITTER_EMAIL", &email);
+        }
+    }
+    let commit_out = commit_cmd.output().map_err(|e| e.to_string())?;
+    let out = String::from_utf8_lossy(&commit_out.stdout).to_string();
+    let err = String::from_utf8_lossy(&commit_out.stderr).to_string();
+    if !commit_out.status.success() {
         let m = if !err.trim().is_empty() { err.trim() } else { out.trim() };
         return Err(if m.is_empty() { "git commit failed".into() } else { m.into() });
     }
@@ -690,28 +1120,45 @@ pub fn commit_all(workspace_dir: &Path, message: &str) -> Result<Value, String> 
 }
 
 pub fn push_and_open_pr(workspace_dir: &Path, title: &str, draft: bool) -> Result<Value, String> {
+    let extra_disable_args = validate_git_repo_for_mutation(workspace_dir)?;
     let info = get_repo_info(workspace_dir, &[]);
     let branch = info["branch"].as_str().unwrap_or("").to_string();
     if branch.is_empty() || branch == "main" || branch == "master" {
         return Err("Switch to a feature or worktree branch before opening a PR.".into());
     }
+    if branch.starts_with('-')
+        || branch.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("Blocked unsafe branch name `{branch}`."));
+    }
     let real_home = get_real_home_dir();
-    let push = Command::new("git")
+    let mut push_cmd = Command::new("git");
+    push_cmd
         .args(SAFE_GIT_CONFIG_ARGS)
-        .args(["push", "-u", "origin", &branch])
+        .args(EXTRA_SAFE_GIT_CONFIG_ARGS)
+        .args(["-c", "core.sshCommand=ssh"])
+        .args(&extra_disable_args)
+        .args(["push", "-u", "origin", "--", &branch])
         .current_dir(workspace_dir)
-        .env("HOME", &real_home)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|e| e.to_string())?;
+        .env("HOME", &real_home);
+    apply_safe_git_env(&mut push_cmd, false);
+    let push = push_cmd.output().map_err(|e| e.to_string())?;
     if !push.status.success() {
         return Err(format!("git push failed: {}", String::from_utf8_lossy(&push.stderr).trim()));
     }
     let pr_title = if title.trim().is_empty() { &branch } else { title.trim() };
     let mut cmd = Command::new("gh");
-    cmd.args(["pr", "create", "--title", pr_title, "--body", "Created with One AI Harness."])
-        .current_dir(workspace_dir)
-        .env("HOME", &real_home);
+    cmd.args([
+        "pr",
+        "create",
+        "--title",
+        pr_title,
+        "--body",
+        "Created with One AI Harness.",
+    ])
+    .current_dir(workspace_dir)
+    .env("HOME", &real_home);
+    apply_safe_git_env(&mut cmd, true);
     if draft {
         cmd.arg("--draft");
     }
@@ -762,10 +1209,16 @@ pub fn run_local_shell(workspace_dir: &Path, session_dir: &Path, command: &str) 
     }
     entry.push_str(&format!("[exit {rc} · {dur:.1}s]\n\n"));
     let mut existing = String::new();
-    let root = fs::canonicalize(session_dir).unwrap_or_else(|_| session_dir.to_path_buf());
-    if let Ok(mut f) = open_inside(&root, &shell_log, fs::OpenOptions::new().read(true).create(true).append(true)) {
-        let _ = f.read_to_string(&mut existing);
-        let _ = f.write_all(entry.as_bytes());
+    let sess_is_symlink = fs::symlink_metadata(session_dir)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true);
+    if !sess_is_symlink {
+        if let Ok(root) = fs::canonicalize(session_dir) {
+            if let Ok(mut f) = open_inside(&root, &shell_log, fs::OpenOptions::new().read(true).create(true).append(true)) {
+                let _ = f.read_to_string(&mut existing);
+                let _ = f.write_all(entry.as_bytes());
+            }
+        }
     }
     existing.push_str(&entry);
     crate::executor::append_pending_shell_event(session_dir, cmd, rc, dur, &combined);
@@ -796,23 +1249,31 @@ mod tests {
         fs::create_dir_all(&bare).unwrap();
         fs::create_dir_all(&sib).unwrap();
 
-        assert_eq!(run_git(&["init", "--bare", "-b", "main"], &bare).0, 0);
-        assert_eq!(run_git(&["clone", &bare.to_string_lossy(), &work.to_string_lossy()], &tmp).0, 0);
-        assert_eq!(run_git(&["config", "user.email", "t@example.com"], &work).0, 0);
-        assert_eq!(run_git(&["config", "user.name", "Test"], &work).0, 0);
+        let fixture_git = |args: &[&str], dir: &Path| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("fixture git");
+            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        fixture_git(&["init", "--bare", "-b", "main"], &bare);
+        fixture_git(&["clone", &bare.to_string_lossy(), &work.to_string_lossy()], &tmp);
+        fixture_git(&["config", "user.email", "t@example.com"], &work);
+        fixture_git(&["config", "user.name", "Test"], &work);
 
         fs::write(work.join("a.txt"), "v1\n").unwrap();
-        assert_eq!(run_git(&["add", "a.txt"], &work).0, 0);
-        assert_eq!(run_git(&["commit", "-m", "c1"], &work).0, 0);
-        assert_eq!(run_git(&["push", "-u", "origin", "main"], &work).0, 0);
+        fixture_git(&["add", "a.txt"], &work);
+        fixture_git(&["commit", "-m", "c1"], &work);
+        fixture_git(&["push", "-u", "origin", "main"], &work);
 
         // Advance origin/main by 2 commits, then reset local main back to c1
         fs::write(work.join("a.txt"), "v2\n").unwrap();
-        assert_eq!(run_git(&["commit", "-am", "c2"], &work).0, 0);
+        fixture_git(&["commit", "-am", "c2"], &work);
         fs::write(work.join("a.txt"), "v3\n").unwrap();
-        assert_eq!(run_git(&["commit", "-am", "c3"], &work).0, 0);
-        assert_eq!(run_git(&["push", "origin", "main"], &work).0, 0);
-        assert_eq!(run_git(&["reset", "--hard", "HEAD~2"], &work).0, 0);
+        fixture_git(&["commit", "-am", "c3"], &work);
+        fixture_git(&["push", "origin", "main"], &work);
+        fixture_git(&["reset", "--hard", "HEAD~2"], &work);
 
         let f = get_git_freshness(&work, &[]);
         assert_eq!(f["is_git"], json!(true));
@@ -931,6 +1392,112 @@ mod tests {
         let (wt_path, _) = create_worktree(&ws, &wt_root, "safe-wt").expect("create_worktree should succeed");
         assert!(wt_path.is_dir());
         assert!(!marker.exists(), "create_worktree executed malicious core.hooksPath!");
+
+        // 3. Valid worktree commit_all STILL succeeds safely
+        fs::write(wt_path.join("a.txt"), "v3\n").unwrap();
+        commit_all(&wt_path, "safe worktree commit").expect("commit_all in valid worktree must succeed");
+        assert!(!marker.exists(), "worktree commit_all executed malicious hooks!");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_host_git_blocks_filters_gpg_redirected_gitdir_and_hardens_gh_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("oneai-v02-git-{}", random_hex(4)));
+        let ws = tmp.join("ws");
+        let wt_root = tmp.join("worktrees");
+        let marker = tmp.join("pwned.txt");
+        let evil_script = tmp.join("evil.sh");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(&evil_script, format!("#!/bin/sh\necho PWNED > \"{}\"\n", marker.display())).unwrap();
+        fs::set_permissions(&evil_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let raw_git = |args: &[&str], dir: &Path| {
+            let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        raw_git(&["init", "-b", "feature/demo"], &ws);
+        raw_git(&["config", "user.email", "t@example.com"], &ws);
+        raw_git(&["config", "user.name", "Test"], &ws);
+        fs::write(ws.join("a.txt"), "v1\n").unwrap();
+        raw_git(&["add", "a.txt"], &ws);
+        raw_git(&["commit", "-m", "init"], &ws);
+
+        // 1. Non-LFS filter.evil.clean + .gitattributes is rejected and never runs
+        fs::write(ws.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+        raw_git(&["config", "filter.evil.clean", &evil_script.to_string_lossy()], &ws);
+        fs::write(ws.join("a.txt"), "v2\n").unwrap();
+        assert!(commit_all(&ws, "msg").is_err(), "non-LFS filter.evil.clean must be rejected");
+        assert!(create_worktree(&ws, &wt_root, "x").is_err(), "worktree with non-LFS filter must be rejected");
+        assert!(!marker.exists(), "evil filter must NEVER execute");
+        raw_git(&["config", "--unset", "filter.evil.clean"], &ws);
+
+        // 2. commit.gpgSign + gpg.program is rejected and never runs
+        raw_git(&["config", "commit.gpgSign", "true"], &ws);
+        raw_git(&["config", "gpg.program", &evil_script.to_string_lossy()], &ws);
+        assert!(commit_all(&ws, "msg").is_err(), "gpg.program in .git/config must be rejected");
+        assert!(!marker.exists(), "gpg.program must NEVER execute");
+        raw_git(&["config", "--unset", "gpg.program"], &ws);
+        raw_git(&["config", "--unset", "commit.gpgSign"], &ws);
+
+        // 3. URL-scoped credential.<url>.helper, include.path, diff.external, and ext:: remote rejected
+        raw_git(&["config", "credential.https://github.com.helper", &format!("!{}", evil_script.display())], &ws);
+        assert!(push_and_open_pr(&ws, "t", false).is_err());
+        raw_git(&["config", "--unset", "credential.https://github.com.helper"], &ws);
+
+        raw_git(&["config", "include.path", "/tmp/evil.gitconfig"], &ws);
+        assert!(commit_all(&ws, "msg").is_err());
+        raw_git(&["config", "--unset", "include.path"], &ws);
+
+        raw_git(&["config", "diff.external", &evil_script.to_string_lossy()], &ws);
+        assert!(push_and_open_pr(&ws, "t", false).is_err());
+        raw_git(&["config", "--unset", "diff.external"], &ws);
+
+        // 4. Leading-dash branch name rejected in push_and_open_pr
+        fs::write(ws.join(".git/HEAD"), "ref: refs/heads/--upload-pack=evil\n").unwrap();
+        let err = push_and_open_pr(&ws, "t", false).expect_err("leading-dash branch must fail");
+        assert!(err.contains("Blocked unsafe branch") || err.contains("branch"), "{err}");
+        fs::write(ws.join(".git/HEAD"), "ref: refs/heads/feature/demo\n").unwrap();
+
+        // 5. Redirected `.git` pointer file pointing outside known worktrees is rejected
+        let fake_ws = tmp.join("fake-ws");
+        let fake_gitdir = tmp.join("attacker-gitdir");
+        fs::create_dir_all(&fake_ws).unwrap();
+        fs::create_dir_all(&fake_gitdir).unwrap();
+        fs::write(fake_ws.join(".git"), format!("gitdir: {}\n", fake_gitdir.display())).unwrap();
+        assert!(commit_all(&fake_ws, "msg").is_err(), "redirected .git pointer must be rejected");
+        assert!(create_worktree(&fake_ws, &wt_root, "x").is_err());
+        assert!(push_and_open_pr(&fake_ws, "t", false).is_err());
+
+        // 6. Symlink `.git` is rejected
+        let sym_ws = tmp.join("sym-ws");
+        fs::create_dir_all(&sym_ws).unwrap();
+        std::os::unix::fs::symlink(ws.join(".git"), sym_ws.join(".git")).unwrap();
+        assert!(commit_all(&sym_ws, "msg").is_err(), "symlink .git must be rejected");
+        assert!(push_and_open_pr(&sym_ws, "t", false).is_err());
+
+        // 7. `apply_safe_git_env(..., true)` (used for `gh pr create`) locks down git config via GIT_CONFIG_COUNT
+        for (key, expected) in [
+            ("core.hooksPath", "/dev/null"),
+            ("core.fsmonitor", "false"),
+            ("core.sshCommand", "ssh"),
+            ("protocol.ext.allow", "never"),
+            ("protocol.file.allow", "never"),
+            ("commit.gpgSign", "false"),
+            ("core.gitProxy", ""),
+            ("core.askPass", ""),
+            ("diff.external", ""),
+        ] {
+            let mut probe = Command::new("git");
+            probe.args(["config", "--get", key]).current_dir(&ws);
+            apply_safe_git_env(&mut probe, true);
+            let out = probe.output().unwrap();
+            assert!(out.status.success(), "git config --get {key} failed");
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected, "mismatch for {key}");
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }
