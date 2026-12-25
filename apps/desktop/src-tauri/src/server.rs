@@ -18,7 +18,7 @@ use crate::executor::{
 use crate::timers::{build_wakeup_prompt, format_duration_short, now_ms, ThreadTimer};
 use crate::git_ops::{
     commit_all, create_worktree, get_repo_info, get_workspace_diff, has_commits, is_git_repo,
-    list_sibling_directories, push_and_open_pr, run_local_shell,
+    list_sibling_directories, push_and_open_pr, run_local_shell, sync_local_checkout_to_default_branch,
 };
 use crate::models::{model_catalog, DEFAULT_CLOUD_URL, DEFAULT_FALLBACK_MODEL};
 use crate::remote::{
@@ -1323,11 +1323,39 @@ struct ThreadCreateReq {
     max_cost_usd: Option<f64>,
 }
 
-async fn create_worktree_async(state: &AppState, repo: &Path, title: &str) -> Result<(PathBuf, String), String> {
+async fn create_worktree_async(state: &AppState, repo: &Path, title: &str) -> Result<(PathBuf, String, String), String> {
     let (repo, root, title) = (repo.to_path_buf(), state.store.data_dir.join("worktrees"), title.to_string());
     tokio::task::spawn_blocking(move || create_worktree(&repo, &root, &title))
         .await
         .unwrap_or_else(|e| Err(e.to_string()))
+}
+
+fn has_active_local_run(state: &AppState, repo_path: &Path) -> bool {
+    let repo_canon = fs::canonicalize(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+    let active_ids: Vec<String> = state.active_runs.lock().unwrap().keys().cloned().collect();
+    active_ids.into_iter().any(|tid| {
+        state.store.get_thread(&tid).map_or(false, |t| {
+            let ws = t.get("workspace_path").and_then(|v| v.as_str()).unwrap_or("");
+            if ws.is_empty() {
+                return false;
+            }
+            let ws_canon = fs::canonicalize(ws).unwrap_or_else(|_| PathBuf::from(ws));
+            ws_canon == repo_canon
+        })
+    })
+}
+
+fn invalidate_project_git_cache(state: &AppState, repo_path: &Path) {
+    let key = repo_path.to_string_lossy().to_string();
+    let canon = fs::canonicalize(repo_path)
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    if let Ok(mut cache) = state.project_git_cache.lock() {
+        cache.remove(&key);
+        if let Some(c) = canon {
+            cache.remove(&c);
+        }
+    }
 }
 
 fn worktree_err(detail: &str) -> Response {
@@ -1350,23 +1378,36 @@ async fn h_create_thread(State(state): State<Arc<AppState>>, Json(req): Json<Thr
         .unwrap_or_else(|| "worktree".into());
     let mut branch = String::new();
     let mut base_sha = String::new();
+    let mut repo_synced = false;
 
     if is_git_repo(&repo_path) {
-        let info = get_repo_info(&repo_path, &state.git_wrap());
-        branch = info["branch"].as_str().unwrap_or("").to_string();
-        base_sha = info["head_sha"].as_str().unwrap_or("").to_string();
-        if ws_mode == "worktree" && !has_commits(&repo_path) {
+        let repo_has_commits = has_commits(&repo_path);
+        if ws_mode == "worktree" && !repo_has_commits {
             // Nothing to isolate from yet, and git cannot create a worktree without a commit
             ws_mode = "local".into();
-        } else if ws_mode == "worktree" {
-            // Never fall back to the real checkout: the user asked for an isolated copy
+        }
+        if ws_mode == "worktree" {
+            // Never fall back to the real checkout: the user asked for an isolated copy.
+            // `create_worktree` fetches and bases the new branch on the latest default branch (`origin/main`).
             match create_worktree_async(&state, &repo_path, req.title.as_deref().unwrap_or("task")).await {
-                Ok((wt, br)) => {
+                Ok((wt, br, sha)) => {
                     ws_path = wt;
                     branch = br;
+                    base_sha = sha;
+                    repo_synced = true;
                 }
                 Err(e) => return worktree_err(&e),
             }
+        } else {
+            if repo_has_commits && !has_active_local_run(&state, &repo_path) {
+                let repo_for_sync = repo_path.clone();
+                repo_synced = tokio::task::spawn_blocking(move || sync_local_checkout_to_default_branch(&repo_for_sync))
+                    .await
+                    .unwrap_or(false);
+            }
+            let info = get_repo_info(&repo_path, &state.git_wrap());
+            branch = info["branch"].as_str().unwrap_or("").to_string();
+            base_sha = info["head_sha"].as_str().unwrap_or("").to_string();
         }
     } else {
         ws_mode = "local".into();
@@ -1430,6 +1471,10 @@ async fn h_create_thread(State(state): State<Arc<AppState>>, Json(req): Json<Thr
     });
     let saved = state.store.save_thread(thread);
     state.store.session_dir_for(&tid);
+    if repo_synced {
+        invalidate_project_git_cache(&state, &repo_path);
+        state.broadcast(json!({ "type": "projects_changed" }));
+    }
     state.broadcast(json!({ "type": "threads_changed" }));
     Json(state.enrich_thread(saved)).into_response()
 }
@@ -1504,23 +1549,32 @@ async fn h_patch_thread(
                 // The work in the worktree is still there when the user switches back
                 t["saved_worktree_path"] = t["workspace_path"].clone();
                 t["saved_worktree_branch"] = t["branch"].clone();
+                t["saved_worktree_base_sha"] = t["base_sha"].clone();
                 t["workspace_path"] = Value::String(repo_path.to_string_lossy().to_string());
                 t["workspace_mode"] = Value::String("local".into());
-                t["branch"] = get_repo_info(&repo_path, &state.git_wrap())["branch"].clone();
+                let info = get_repo_info(&repo_path, &state.git_wrap());
+                t["branch"] = info["branch"].clone();
+                t["base_sha"] = info["head_sha"].clone();
             } else if !saved.is_empty() && Path::new(saved).is_dir() {
                 t["workspace_path"] = t["saved_worktree_path"].clone();
                 t["workspace_mode"] = Value::String("worktree".into());
                 t["branch"] = t["saved_worktree_branch"].clone();
+                if let Some(sb) = t.get("saved_worktree_base_sha").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    t["base_sha"] = Value::String(sb.to_string());
+                }
             } else if is_git_repo(&repo_path) {
                 let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("task");
                 if !has_commits(&repo_path) {
                     return worktree_err("the repository has no commits yet");
                 }
                 match create_worktree_async(&state, &repo_path, title).await {
-                    Ok((wt, br)) => {
+                    Ok((wt, br, sha)) => {
                         t["workspace_path"] = Value::String(wt.to_string_lossy().to_string());
                         t["workspace_mode"] = Value::String("worktree".into());
                         t["branch"] = Value::String(br);
+                        t["base_sha"] = Value::String(sha);
+                        invalidate_project_git_cache(&state, &repo_path);
+                        state.broadcast(json!({ "type": "projects_changed" }));
                     }
                     Err(e) => return worktree_err(&e),
                 }
@@ -1592,7 +1646,7 @@ fn build_thread_folder_entry(
                 branch = saved_wt_branch.clone();
             }
         } else {
-            let (wt, br) = create_worktree(resolved, worktrees_root, thread_title)?;
+            let (wt, br, _) = create_worktree(resolved, worktrees_root, thread_title)?;
             workspace_path = wt.to_string_lossy().to_string();
             eff_mode = "worktree".to_string();
             branch = br.clone();
@@ -6287,6 +6341,74 @@ mod tests {
         );
 
         srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_new_thread_starts_on_latest_origin_main_in_worktree_and_local_modes() {
+        let tmp = std::env::temp_dir().join(format!("oneai-newthr-main-{}", random_hex(4)));
+        let bare = tmp.join("origin.git");
+        let repo = tmp.join("repo");
+        let peer = tmp.join("peer");
+        fs::create_dir_all(&bare).unwrap();
+        let git_in = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        git_in(&bare, &["init", "--bare", "-q", "-b", "main"]);
+        git_in(&tmp, &["clone", "-q", &bare.to_string_lossy(), &repo.to_string_lossy()]);
+        fs::write(repo.join("ver.txt"), "v1\n").unwrap();
+        git_in(&repo, &["add", "ver.txt"]);
+        git_in(&repo, &["commit", "-q", "-m", "v1"]);
+        git_in(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+        // Peer pushes v2 so local `repo` is stale without even knowing it yet.
+        git_in(&tmp, &["clone", "-q", &bare.to_string_lossy(), &peer.to_string_lossy()]);
+        fs::write(peer.join("ver.txt"), "v2\n").unwrap();
+        git_in(&peer, &["commit", "-q", "-am", "v2"]);
+        git_in(&peer, &["push", "-q", "origin", "main"]);
+        let v2_sha = git_in(&peer, &["rev-parse", "--short", "HEAD"]).trim().to_string();
+
+        let state = AppState::new(Some(tmp.join("desk")), random_hex(32), "http://127.0.0.1:0".into());
+        let proj = state.store.add_project(&repo.to_string_lossy(), None).unwrap();
+
+        // 1. New worktree thread starts on v2 with matching base_sha, leaving local repo untouched at v1.
+        let req_wt: ThreadCreateReq =
+            serde_json::from_value(json!({ "project_id": proj["id"], "workspace_mode": "worktree" })).unwrap();
+        assert_eq!(h_create_thread(State(state.clone()), Json(req_wt)).await.status(), StatusCode::OK);
+        let wt_thr = state.store.list_threads()[0].clone();
+        assert_eq!(wt_thr["base_sha"], json!(v2_sha));
+        assert_eq!(
+            fs::read_to_string(Path::new(wt_thr["workspace_path"].as_str().unwrap()).join("ver.txt")).unwrap(),
+            "v2\n"
+        );
+        assert_eq!(fs::read_to_string(repo.join("ver.txt")).unwrap(), "v1\n");
+
+        // 2. Peer pushes v3; new local thread on clean checkout fast-forwards local repo to v3.
+        fs::write(peer.join("ver.txt"), "v3\n").unwrap();
+        git_in(&peer, &["commit", "-q", "-am", "v3"]);
+        git_in(&peer, &["push", "-q", "origin", "main"]);
+        let v3_sha = git_in(&peer, &["rev-parse", "--short", "HEAD"]).trim().to_string();
+
+        let req_local: ThreadCreateReq =
+            serde_json::from_value(json!({ "project_id": proj["id"], "workspace_mode": "local" })).unwrap();
+        assert_eq!(h_create_thread(State(state.clone()), Json(req_local)).await.status(), StatusCode::OK);
+        let local_thr = state
+            .store
+            .list_threads()
+            .into_iter()
+            .find(|t| t["workspace_mode"] == "local")
+            .unwrap();
+        assert_eq!(local_thr["branch"], json!("main"));
+        assert_eq!(local_thr["base_sha"], json!(v3_sha));
+        assert_eq!(fs::read_to_string(repo.join("ver.txt")).unwrap(), "v3\n");
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

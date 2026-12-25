@@ -417,28 +417,7 @@ fn resolve_global_git_identity_field(key: &str) -> Option<String> {
     if val.is_empty() { None } else { Some(val) }
 }
 
-/// `wrap` holds the words that start the sandbox. It is empty for what the user asked for with a click.
-fn run_git_with_timeout(args: &[&str], cwd: &Path, wrap: &[String], timeout: Duration) -> (i32, String, String) {
-    let extra_disable_args = match check_git_integrity(cwd) {
-        GitIntegrityCheck::NotARepo => Vec::new(),
-        GitIntegrityCheck::Valid(scan) => scan.extra_disable_args,
-        GitIntegrityCheck::Unsafe(reason) => return (1, String::new(), reason),
-    };
-    let mut cmd = git_command(cwd, wrap);
-    cmd.args(SAFE_GIT_CONFIG_ARGS)
-        .args(EXTRA_SAFE_GIT_CONFIG_ARGS)
-        .args(&extra_disable_args)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    apply_safe_git_env(&mut cmd, false);
-    let mut child = match cmd.spawn()
-    {
-        Ok(c) => c,
-        Err(e) => return (1, String::new(), e.to_string()),
-    };
-
+fn wait_child_with_timeout(mut child: std::process::Child, timeout: Duration) -> (i32, String, String) {
     let stdout_handle = child.stdout.take().map(|mut r| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -498,6 +477,30 @@ fn run_git_with_timeout(args: &[&str], cwd: &Path, wrap: &[String], timeout: Dur
         ),
         None => (124, String::new(), "git command timed out".to_string()),
     }
+}
+
+/// `wrap` holds the words that start the sandbox. It is empty for what the user asked for with a click.
+fn run_git_with_timeout(args: &[&str], cwd: &Path, wrap: &[String], timeout: Duration) -> (i32, String, String) {
+    let extra_disable_args = match check_git_integrity(cwd) {
+        GitIntegrityCheck::NotARepo => Vec::new(),
+        GitIntegrityCheck::Valid(scan) => scan.extra_disable_args,
+        GitIntegrityCheck::Unsafe(reason) => return (1, String::new(), reason),
+    };
+    let mut cmd = git_command(cwd, wrap);
+    cmd.args(SAFE_GIT_CONFIG_ARGS)
+        .args(EXTRA_SAFE_GIT_CONFIG_ARGS)
+        .args(&extra_disable_args)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_safe_git_env(&mut cmd, false);
+    cmd.env("SSH_ASKPASS_REQUIRE", "never");
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (1, String::new(), e.to_string()),
+    };
+    wait_child_with_timeout(child, timeout)
 }
 
 fn run_git(args: &[&str], cwd: &Path) -> (i32, String, String) {
@@ -562,24 +565,35 @@ pub fn get_git_freshness(path: &Path, wrap: &[String]) -> Value {
     let head_sha = head_lines.next().unwrap_or("").trim().to_string();
     let head_date = head_lines.next().unwrap_or("").trim().to_string();
 
-    // Find upstream tracking ref first; fallback to origin/main or origin/master (important for detached/worktree branches)
+    // Find upstream tracking ref first; fallback to origin/HEAD, origin/main, or origin/master
+    // (important for detached/worktree branches created with --no-track).
     let mut remote_ref = String::new();
     let (u_rc, u_out, _) = git(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]);
     if u_rc == 0 && !u_out.trim().is_empty() {
         remote_ref = u_out.trim().to_string();
     } else {
-        let (f_rc, f_out, _) = git(&[
-            "for-each-ref",
-            "--format=%(refname:short)",
-            "refs/remotes/origin/main",
-            "refs/remotes/origin/master",
-        ]);
-        if f_rc == 0 {
-            let refs: Vec<&str> = f_out.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
-            if refs.contains(&"origin/main") {
-                remote_ref = "origin/main".to_string();
-            } else if refs.contains(&"origin/master") {
-                remote_ref = "origin/master".to_string();
+        let (h_rc, h_out, _) = git(&["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]);
+        let head_cand = h_out.trim();
+        if h_rc == 0 && !head_cand.is_empty() && head_cand != "origin/HEAD" {
+            let (v_rc, _, _) = git(&["rev-parse", "--verify", "--quiet", head_cand]);
+            if v_rc == 0 {
+                remote_ref = head_cand.to_string();
+            }
+        }
+        if remote_ref.is_empty() {
+            let (f_rc, f_out, _) = git(&[
+                "for-each-ref",
+                "--format=%(refname:short)",
+                "refs/remotes/origin/main",
+                "refs/remotes/origin/master",
+            ]);
+            if f_rc == 0 {
+                let refs: Vec<&str> = f_out.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+                if refs.contains(&"origin/main") {
+                    remote_ref = "origin/main".to_string();
+                } else if refs.contains(&"origin/master") {
+                    remote_ref = "origin/master".to_string();
+                }
             }
         }
     }
@@ -726,7 +740,371 @@ pub fn has_commits(repo_dir: &Path) -> bool {
     run_git(&["rev-parse", "--verify", "--quiet", "HEAD"], repo_dir).0 == 0
 }
 
-pub fn create_worktree(repo_dir: &Path, worktrees_root: &Path, slug_hint: &str) -> Result<(PathBuf, String), String> {
+pub struct DefaultBranchSync {
+    /// Fully qualified ref to start a new worktree from (e.g. `refs/remotes/origin/main`, `refs/heads/main`, or `HEAD`).
+    pub start_ref: String,
+    /// Short SHA of `start_ref` if resolvable.
+    pub start_sha: String,
+    /// Remote name used, if any (e.g. `origin`).
+    pub remote: Option<String>,
+    /// Default branch name without remote prefix, if known (e.g. `main` or `master`).
+    pub default_branch: Option<String>,
+    /// True if a live `git fetch` succeeded during this call.
+    pub fetched: bool,
+}
+
+fn is_safe_git_ref_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn ref_exists(repo_dir: &Path, full_ref: &str) -> bool {
+    run_git(&["rev-parse", "--verify", "--quiet", full_ref], repo_dir).0 == 0
+}
+
+fn primary_remote(repo_dir: &Path) -> Option<(String, String)> {
+    let (rc, out, _) = run_git(&["remote", "get-url", "origin"], repo_dir);
+    if rc == 0 && !out.trim().is_empty() {
+        return Some(("origin".to_string(), out.trim().to_string()));
+    }
+    let (rc, out, _) = run_git(&["remote"], repo_dir);
+    if rc == 0 {
+        let remotes: Vec<&str> = out.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+        if remotes.len() == 1 && is_safe_git_ref_name(remotes[0]) {
+            let rem = remotes[0];
+            let (urc, uout, _) = run_git(&["remote", "get-url", "--", rem], repo_dir);
+            if urc == 0 && !uout.trim().is_empty() {
+                return Some((rem.to_string(), uout.trim().to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn remote_head_branch(repo_dir: &Path, remote: &str) -> Option<String> {
+    if !is_safe_git_ref_name(remote) {
+        return None;
+    }
+    let sym = format!("refs/remotes/{remote}/HEAD");
+    let (rc, out, _) = run_git(&["symbolic-ref", "--quiet", "--short", &sym], repo_dir);
+    if rc != 0 {
+        return None;
+    }
+    let raw = out.trim();
+    let prefix = format!("{remote}/");
+    let branch = raw.strip_prefix(&prefix).unwrap_or(raw).trim();
+    if branch == "HEAD" || !is_safe_git_ref_name(branch) {
+        None
+    } else {
+        Some(branch.to_string())
+    }
+}
+
+fn detect_default_branch_name(repo_dir: &Path, remote: Option<&str>) -> Option<String> {
+    if let Some(rem) = remote {
+        if let Some(b) = remote_head_branch(repo_dir, rem) {
+            return Some(b);
+        }
+        for cand in ["main", "master"] {
+            if ref_exists(repo_dir, &format!("refs/remotes/{rem}/{cand}")) {
+                return Some(cand.to_string());
+            }
+        }
+    }
+    for cand in ["main", "master"] {
+        if ref_exists(repo_dir, &format!("refs/heads/{cand}")) {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+/// Read trusted user-global credential helpers from `~/.gitconfig` (never repo-local `.git/config`)
+/// so private HTTPS remotes can authenticate during `git fetch` even with `GIT_CONFIG_GLOBAL=/dev/null`.
+fn resolve_global_credential_helpers(remote_url: &str) -> Vec<String> {
+    let lower = remote_url.trim().to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("http://") {
+        return Vec::new();
+    }
+    let real_home = get_real_home_dir();
+    let mut keys: Vec<String> = vec!["credential.helper".to_string()];
+    if let Ok(parsed) = reqwest::Url::parse(remote_url.trim()) {
+        if let Some(host) = parsed.host_str() {
+            let origin = match parsed.port() {
+                Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+                None => format!("{}://{host}", parsed.scheme()),
+            };
+            keys.push(format!("credential.{origin}.helper"));
+        }
+    }
+    let mut helpers = Vec::new();
+    for key in keys {
+        let mut cmd = Command::new("git");
+        cmd.args(SAFE_GIT_CONFIG_ARGS)
+            .args(["config", "--global", "--get-all", &key])
+            .env("HOME", &real_home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let v = line.trim();
+                    if v.is_empty() {
+                        helpers.clear();
+                    } else if !helpers.iter().any(|h| h == v) {
+                        helpers.push(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if helpers.is_empty() {
+        helpers.push("osxkeychain".to_string());
+    }
+    helpers
+}
+
+/// Run a read-only network git command (`fetch` / `remote set-head -a`) on an already-validated
+/// repository, keeping `.git/config` code-execution vectors blocked while allowing standard SSH
+/// (`core.sshCommand=ssh`) and trusted user-global HTTPS credential helpers.
+fn run_git_network_with_timeout(
+    repo_dir: &Path,
+    remote_url: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> (i32, String, String) {
+    let extra_disable_args = match validate_git_repo_for_mutation(repo_dir) {
+        Ok(args) => args,
+        Err(reason) => return (1, String::new(), reason),
+    };
+    let lower_url = remote_url.trim().to_ascii_lowercase();
+    if lower_url.is_empty()
+        || lower_url.starts_with('-')
+        || lower_url.starts_with("ext::")
+        || lower_url.starts_with("file://")
+    {
+        return (1, String::new(), "Blocked unsafe git remote URL.".to_string());
+    }
+
+    // Ensure Homebrew / login-shell credential helpers (e.g. `gh auth git-credential`) are on PATH.
+    crate::shell_path::ready();
+    let real_home = get_real_home_dir();
+    let mut cmd = Command::new("git");
+    cmd.args(SAFE_GIT_CONFIG_ARGS)
+        .args(EXTRA_SAFE_GIT_CONFIG_ARGS)
+        .args(["-c", "core.sshCommand=ssh"])
+        .args(&extra_disable_args);
+
+    for helper in resolve_global_credential_helpers(remote_url) {
+        cmd.arg("-c").arg(format!("credential.helper={helper}"));
+    }
+
+    // Unit tests clone from local bare repositories under temp_dir; production always keeps
+    // `protocol.file.allow=never` from SAFE_GIT_CONFIG_ARGS.
+    #[cfg(test)]
+    {
+        let temp_root = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+        let remote_path = Path::new(remote_url.trim());
+        if let Ok(canon_remote) = fs::canonicalize(remote_path) {
+            if canon_remote.starts_with(&temp_root) {
+                cmd.args(["-c", "protocol.file.allow=always"]);
+            }
+        }
+    }
+
+    cmd.args(args)
+        .current_dir(repo_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_safe_git_env(&mut cmd, false);
+    cmd.env("HOME", &real_home)
+        .env("SSH_ASKPASS_REQUIRE", "never");
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (1, String::new(), e.to_string()),
+    };
+    wait_child_with_timeout(child, timeout)
+}
+
+/// Best-effort fetch of the repository's default branch (`origin/main`, `origin/master`, or `<remote>/HEAD`)
+/// and resolution of the freshest start ref for a new thread. Never fails thread creation when offline.
+pub fn sync_default_branch_ref(repo_dir: &Path) -> DefaultBranchSync {
+    let remote_pair = primary_remote(repo_dir);
+    let remote = remote_pair.as_ref().map(|(name, _)| name.clone());
+    let mut default_branch = detect_default_branch_name(repo_dir, remote.as_deref());
+    let mut fetched = false;
+
+    if let Some((rem, rem_url)) = remote_pair.as_ref() {
+        let fetch_branch = |branch: &str| -> bool {
+            if !is_safe_git_ref_name(branch) {
+                return false;
+            }
+            let refspec = format!("refs/heads/{branch}:refs/remotes/{rem}/{branch}");
+            run_git_network_with_timeout(
+                repo_dir,
+                rem_url,
+                &["fetch", "--no-tags", "--", rem, &refspec],
+                Duration::from_secs(15),
+            )
+            .0 == 0
+        };
+
+        if let Some(b) = default_branch.clone() {
+            if fetch_branch(&b) {
+                fetched = true;
+            } else if run_git_network_with_timeout(
+                repo_dir,
+                rem_url,
+                &["remote", "set-head", rem, "-a"],
+                Duration::from_secs(10),
+            )
+            .0 == 0
+            {
+                if let Some(b2) = remote_head_branch(repo_dir, rem) {
+                    default_branch = Some(b2.clone());
+                    if b2 != b && fetch_branch(&b2) {
+                        fetched = true;
+                    }
+                }
+            }
+        } else {
+            let _ = run_git_network_with_timeout(
+                repo_dir,
+                rem_url,
+                &["remote", "set-head", rem, "-a"],
+                Duration::from_secs(10),
+            );
+            if let Some(b) = remote_head_branch(repo_dir, rem) {
+                default_branch = Some(b.clone());
+                if fetch_branch(&b) {
+                    fetched = true;
+                }
+            } else {
+                if run_git_network_with_timeout(
+                    repo_dir,
+                    rem_url,
+                    &["fetch", "--no-tags", "--", rem],
+                    Duration::from_secs(15),
+                )
+                .0 == 0
+                {
+                    fetched = true;
+                }
+                default_branch = detect_default_branch_name(repo_dir, Some(rem));
+            }
+        }
+    }
+
+    let start_ref = if let (Some(rem), Some(b)) = (remote.as_deref(), default_branch.as_deref()) {
+        let remote_full = format!("refs/remotes/{rem}/{b}");
+        if ref_exists(repo_dir, &remote_full) {
+            remote_full
+        } else {
+            let local_full = format!("refs/heads/{b}");
+            if ref_exists(repo_dir, &local_full) {
+                local_full
+            } else {
+                "HEAD".to_string()
+            }
+        }
+    } else if let Some(b) = default_branch.as_deref() {
+        let local_full = format!("refs/heads/{b}");
+        if ref_exists(repo_dir, &local_full) {
+            local_full
+        } else {
+            "HEAD".to_string()
+        }
+    } else {
+        "HEAD".to_string()
+    };
+
+    let (_, sha_raw, _) = run_git(&["rev-parse", "--short", &start_ref], repo_dir);
+    DefaultBranchSync {
+        start_ref,
+        start_sha: sha_raw.trim().to_string(),
+        remote,
+        default_branch,
+        fetched,
+    }
+}
+
+fn has_git_operation_in_progress(repo_dir: &Path) -> bool {
+    let (rc, out, _) = run_git(&["rev-parse", "--git-dir"], repo_dir);
+    if rc != 0 {
+        return true;
+    }
+    let raw = out.trim();
+    let git_dir = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        repo_dir.join(raw)
+    };
+    ["MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"]
+        .iter()
+        .any(|marker| git_dir.join(marker).exists())
+}
+
+/// Safely fetch and fast-forward a clean local checkout to the repository's latest default branch.
+/// Never discards uncommitted edits, detached-HEAD commits, or unpushed/diverged local commits.
+/// Returns `true` if remote refs or the local branch were updated.
+pub fn sync_local_checkout_to_default_branch(repo_dir: &Path) -> bool {
+    if validate_git_repo_for_mutation(repo_dir).is_err() {
+        return false;
+    }
+    let sync = sync_default_branch_ref(repo_dir);
+    let mut changed = sync.fetched;
+    let Some(def_branch) = sync.default_branch.as_deref() else {
+        return changed;
+    };
+    if !is_safe_git_ref_name(def_branch) || has_git_operation_in_progress(repo_dir) {
+        return changed;
+    }
+    let (st_rc, st_out, _) = run_git(&["status", "--porcelain", "--untracked-files=no"], repo_dir);
+    if st_rc != 0 || !st_out.trim().is_empty() {
+        return changed;
+    }
+    let (br_rc, br_out, _) = run_git(&["symbolic-ref", "--quiet", "--short", "HEAD"], repo_dir);
+    if br_rc != 0 {
+        return changed;
+    }
+    let cur_branch = br_out.trim();
+    let remote_full = sync
+        .remote
+        .as_deref()
+        .map(|rem| format!("refs/remotes/{rem}/{def_branch}"))
+        .filter(|r| ref_exists(repo_dir, r));
+
+    if cur_branch != def_branch {
+        let local_full = format!("refs/heads/{def_branch}");
+        let switched = if ref_exists(repo_dir, &local_full) {
+            run_git(&["checkout", def_branch], repo_dir).0 == 0
+        } else if let Some(ref rf) = remote_full {
+            run_git(&["checkout", "-b", def_branch, "--track", rf], repo_dir).0 == 0
+        } else {
+            false
+        };
+        if !switched {
+            return changed;
+        }
+        changed = true;
+    }
+
+    if let Some(ref rf) = remote_full {
+        if run_git(&["merge", "--ff-only", rf], repo_dir).0 == 0 {
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub fn create_worktree(repo_dir: &Path, worktrees_root: &Path, slug_hint: &str) -> Result<(PathBuf, String, String), String> {
     validate_git_repo_for_mutation(repo_dir)?;
     let slug_re = Regex::new(r"[^a-z0-9-]+").unwrap();
     let lower = slug_hint.to_lowercase();
@@ -744,10 +1122,16 @@ pub fn create_worktree(repo_dir: &Path, worktrees_root: &Path, slug_hint: &str) 
     if let Some(p) = wt_dir.parent() {
         let _ = fs::create_dir_all(p);
     }
+    let sync = sync_default_branch_ref(repo_dir);
     let wt_str = wt_dir.to_string_lossy().to_string();
-    // Checking out a large repository takes far longer than the default git timeout
-    let (rc, _, err) =
-        run_git_with_timeout(&["worktree", "add", "-b", &branch, &wt_str, "HEAD"], repo_dir, &[], Duration::from_secs(180));
+    // Checking out a large repository takes far longer than the default git timeout.
+    // `--no-track` keeps the new task branch from tracking `origin/main` as its push upstream.
+    let (rc, _, err) = run_git_with_timeout(
+        &["worktree", "add", "--no-track", "-b", &branch, &wt_str, &sync.start_ref],
+        repo_dir,
+        &[],
+        Duration::from_secs(180),
+    );
     if rc != 0 {
         // Clear the half-created checkout and branch; both names are unique to this call
         let _ = run_git(&["worktree", "remove", "--force", "--force", &wt_str], repo_dir);
@@ -757,7 +1141,13 @@ pub fn create_worktree(repo_dir: &Path, worktrees_root: &Path, slug_hint: &str) 
         return Err(format!("git worktree add failed: {}", err.trim()));
     }
     let resolved = fs::canonicalize(&wt_dir).unwrap_or(wt_dir);
-    Ok((resolved, branch))
+    let (_, wt_sha, _) = run_git(&["rev-parse", "--short", "HEAD"], &resolved);
+    let base_sha = if wt_sha.trim().is_empty() {
+        sync.start_sha
+    } else {
+        wt_sha.trim().to_string()
+    };
+    Ok((resolved, branch, base_sha))
 }
 
 pub fn is_binary_bytes(sample: &[u8]) -> bool {
@@ -1389,7 +1779,7 @@ mod tests {
         assert!(!marker.exists(), "commit_all executed malicious core.hooksPath!");
 
         // 2. create_worktree must NOT execute post-checkout hook
-        let (wt_path, _) = create_worktree(&ws, &wt_root, "safe-wt").expect("create_worktree should succeed");
+        let (wt_path, _, _) = create_worktree(&ws, &wt_root, "safe-wt").expect("create_worktree should succeed");
         assert!(wt_path.is_dir());
         assert!(!marker.exists(), "create_worktree executed malicious core.hooksPath!");
 
@@ -1498,6 +1888,173 @@ mod tests {
             assert!(out.status.success(), "git config --get {key} failed");
             assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected, "mismatch for {key}");
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    fn init_bare_with_two_clones(prefix: &str, default_branch: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let tmp = std::env::temp_dir().join(format!("{prefix}-{}", random_hex(4)));
+        let bare = tmp.join("origin.git");
+        let work = tmp.join("local-repo");
+        let peer = tmp.join("peer-repo");
+        fs::create_dir_all(&bare).unwrap();
+        let raw_git = |args: &[&str], dir: &Path| {
+            let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+
+        raw_git(&["init", "--bare", "-b", default_branch], &bare);
+        raw_git(&["clone", &bare.to_string_lossy(), &work.to_string_lossy()], &tmp);
+        raw_git(&["config", "user.email", "t@example.com"], &work);
+        raw_git(&["config", "user.name", "Test"], &work);
+
+        fs::write(work.join("f.txt"), "v1\n").unwrap();
+        raw_git(&["add", "f.txt"], &work);
+        raw_git(&["commit", "-m", "c1"], &work);
+        raw_git(&["push", "-u", "origin", default_branch], &work);
+
+        raw_git(&["clone", &bare.to_string_lossy(), &peer.to_string_lossy()], &tmp);
+        raw_git(&["config", "user.email", "p@example.com"], &peer);
+        raw_git(&["config", "user.name", "Peer"], &peer);
+
+        (tmp, bare, work, peer)
+    }
+
+    #[test]
+    fn test_create_worktree_fetches_and_starts_on_latest_origin_main() {
+        let (tmp, _bare, work, peer) = init_bare_with_two_clones("oneai-wt-sync", "main");
+        let raw_git = |args: &[&str], dir: &Path| {
+            let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+
+        // Upstream advances by 2 commits that `work` has never fetched.
+        fs::write(peer.join("f.txt"), "v2\n").unwrap();
+        raw_git(&["commit", "-am", "c2"], &peer);
+        fs::write(peer.join("f.txt"), "v3\n").unwrap();
+        raw_git(&["commit", "-am", "c3"], &peer);
+        raw_git(&["push", "origin", "main"], &peer);
+        let latest_sha = raw_git(&["rev-parse", "--short", "HEAD"], &peer).trim().to_string();
+
+        // Put `work` on a dirty feature branch so we also prove local checkout is untouched.
+        raw_git(&["checkout", "-b", "feat/wip"], &work);
+        fs::write(work.join("f.txt"), "local dirty edit\n").unwrap();
+
+        let wt_root = tmp.join("worktrees");
+        let (wt_dir, branch, base_sha) = create_worktree(&work, &wt_root, "fresh-task").unwrap();
+        assert!(branch.starts_with("oneai/fresh-task-"));
+        assert_eq!(base_sha, latest_sha);
+        assert_eq!(fs::read_to_string(wt_dir.join("f.txt")).unwrap(), "v3\n");
+
+        // Freshness in the new worktree is 0 behind, diff against base_sha is clean, and --no-track kept upstream unset.
+        let fresh = get_git_freshness(&wt_dir, &[]);
+        assert_eq!(fresh["behind"], json!(0));
+        assert_eq!(fresh["ahead"], json!(0));
+        let diff = get_workspace_diff(&wt_dir, &base_sha, &[], &tmp.join("desk-data"));
+        assert!(diff.files.is_empty());
+        assert_ne!(run_git(&["rev-parse", "--abbrev-ref", "@{u}"], &wt_dir).0, 0);
+
+        // Original checkout was NOT disturbed.
+        assert_eq!(run_git(&["rev-parse", "--abbrev-ref", "HEAD"], &work).1.trim(), "feat/wip");
+        assert_eq!(fs::read_to_string(work.join("f.txt")).unwrap(), "local dirty edit\n");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_create_worktree_supports_custom_default_branch_and_offline_fallback() {
+        let (tmp, _bare, work, peer) = init_bare_with_two_clones("oneai-wt-dev", "develop");
+        let raw_git = |args: &[&str], dir: &Path| {
+            let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+
+        fs::write(peer.join("f.txt"), "develop-v2\n").unwrap();
+        raw_git(&["commit", "-am", "dev2"], &peer);
+        raw_git(&["push", "origin", "develop"], &peer);
+        let dev2_sha = raw_git(&["rev-parse", "--short", "HEAD"], &peer).trim().to_string();
+
+        let (wt_dir, _br, base_sha) = create_worktree(&work, &tmp.join("wts"), "dev-task").unwrap();
+        assert_eq!(base_sha, dev2_sha);
+        assert_eq!(fs::read_to_string(wt_dir.join("f.txt")).unwrap(), "develop-v2\n");
+        let fresh = get_git_freshness(&wt_dir, &[]);
+        assert_eq!(fresh["remote_ref"], json!("origin/develop"));
+        assert_eq!(fresh["behind"], json!(0));
+
+        // Break remote URL to simulate offline: worktree still succeeds using cached origin/develop
+        raw_git(&["remote", "set-url", "origin", "https://127.0.0.1:1/nonexistent.git"], &work);
+        let (wt_off, _br2, off_sha) = create_worktree(&work, &tmp.join("wts"), "offline-task").unwrap();
+        assert_eq!(off_sha, dev2_sha);
+        assert_eq!(fs::read_to_string(wt_off.join("f.txt")).unwrap(), "develop-v2\n");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_create_worktree_local_only_repo_uses_local_main_not_feature_branch() {
+        let tmp = std::env::temp_dir().join(format!("oneai-wt-localonly-{}", random_hex(4)));
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let raw_git = |args: &[&str]| {
+            let out = Command::new("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+        raw_git(&["init", "-q", "-b", "main"]);
+        raw_git(&["config", "user.email", "t@example.com"]);
+        raw_git(&["config", "user.name", "Test"]);
+        fs::write(repo.join("f.txt"), "on-main\n").unwrap();
+        raw_git(&["add", "f.txt"]);
+        raw_git(&["commit", "-m", "main-c1"]);
+        let main_sha = raw_git(&["rev-parse", "--short", "HEAD"]).trim().to_string();
+
+        raw_git(&["checkout", "-b", "feat/side"]);
+        fs::write(repo.join("f.txt"), "on-feature\n").unwrap();
+        raw_git(&["commit", "-am", "feat-c1"]);
+
+        let (wt_dir, _br, base_sha) = create_worktree(&repo, &tmp.join("wts"), "from-main").unwrap();
+        assert_eq!(base_sha, main_sha);
+        assert_eq!(fs::read_to_string(wt_dir.join("f.txt")).unwrap(), "on-main\n");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_sync_local_checkout_fast_forwards_clean_and_protects_dirty_or_diverged() {
+        let (tmp, _bare, work, peer) = init_bare_with_two_clones("oneai-local-sync", "main");
+        let raw_git = |args: &[&str], dir: &Path| {
+            let out = Command::new("git").args(args).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+
+        // Advance origin/main to v2
+        fs::write(peer.join("f.txt"), "v2\n").unwrap();
+        raw_git(&["commit", "-am", "c2"], &peer);
+        raw_git(&["push", "origin", "main"], &peer);
+
+        // Clean feature branch -> switches to main and fast-forwards to v2
+        raw_git(&["checkout", "-b", "feat/old"], &work);
+        assert!(sync_local_checkout_to_default_branch(&work));
+        assert_eq!(run_git(&["rev-parse", "--abbrev-ref", "HEAD"], &work).1.trim(), "main");
+        assert_eq!(fs::read_to_string(work.join("f.txt")).unwrap(), "v2\n");
+
+        // Advance origin/main to v3, make `work` dirty -> MUST NOT overwrite dirty edit
+        fs::write(peer.join("f.txt"), "v3\n").unwrap();
+        raw_git(&["commit", "-am", "c3"], &peer);
+        raw_git(&["push", "origin", "main"], &peer);
+        fs::write(work.join("f.txt"), "uncommitted\n").unwrap();
+        sync_local_checkout_to_default_branch(&work);
+        assert_eq!(fs::read_to_string(work.join("f.txt")).unwrap(), "uncommitted\n");
+
+        // Commit local diverged change on main -> --ff-only MUST keep local commit intact
+        raw_git(&["commit", "-am", "local-diverged"], &work);
+        let local_sha = raw_git(&["rev-parse", "--short", "HEAD"], &work).trim().to_string();
+        sync_local_checkout_to_default_branch(&work);
+        assert_eq!(run_git(&["rev-parse", "--short", "HEAD"], &work).1.trim(), local_sha);
 
         let _ = fs::remove_dir_all(&tmp);
     }
