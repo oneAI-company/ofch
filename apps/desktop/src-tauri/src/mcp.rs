@@ -4,7 +4,10 @@
 //! from here, outside the sandbox. A tool that changes something waits for the approval card.
 
 use crate::executor::{read_pending_host_approval, sandbox_wrap, write_pending_host_approval, RunControl};
-use crate::store::{atomic_write_json, random_hex, safe_read_json, utc_now_iso};
+use crate::store::{
+    atomic_write_json_inside, ensure_private_dir_no_symlink, ensure_session_subdir, random_hex,
+    safe_read_json_inside, utc_now_iso, validate_thread_id,
+};
 use axum::extract::Path as AxPath;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -28,29 +31,36 @@ fn launch(data_dir: &Path, readonly_folders: &[PathBuf], trust: bool) -> Launch 
     Launch { wrap: sandbox_wrap(data_dir, readonly_folders, trust), ..Launch::default() }
 }
 
-/// Tools the user allowed for one chat. Kept next to the approvals, where the agent cannot write.
-fn allowed_path(session_dir: &Path) -> Option<PathBuf> {
-    let data_dir = session_dir.parent()?.parent()?;
-    Some(data_dir.join("approvals").join(format!("{}.allowed.json", session_dir.file_name()?.to_string_lossy())))
+/// Tools the user allowed for one chat. Kept under the canonical `<data_dir>/approvals/`
+/// directory (never derived from `session_dir.parent().parent()`), where the agent cannot write.
+fn allowed_path(data_dir: &Path, thread_id: &str) -> Option<(PathBuf, PathBuf)> {
+    let tid = validate_thread_id(thread_id).ok()?;
+    let canon_data = ensure_private_dir_no_symlink(data_dir).ok()?;
+    let approvals_dir = ensure_private_dir_no_symlink(&canon_data.join("approvals")).ok()?;
+    let file_path = approvals_dir.join(format!("{tid}.allowed.json"));
+    Some((approvals_dir, file_path))
 }
 
-fn is_allowed(session_dir: &Path, server: &str, tool: &str) -> bool {
-    let list = allowed_path(session_dir).map(|p| safe_read_json(&p, json!([]))).unwrap_or_default();
+fn is_allowed(data_dir: &Path, thread_id: &str, server: &str, tool: &str) -> bool {
+    let Some((approvals_dir, path)) = allowed_path(data_dir, thread_id) else {
+        return false;
+    };
+    let list = safe_read_json_inside(&approvals_dir, &path, json!([]));
     list.as_array().is_some_and(|l| l.contains(&json!([server, tool])))
 }
 
-fn allow(session_dir: &Path, server: &str, tool: &str) {
-    let Some(path) = allowed_path(session_dir) else { return };
-    let mut list = safe_read_json(&path, json!([])).as_array().cloned().unwrap_or_default();
+fn allow(data_dir: &Path, thread_id: &str, server: &str, tool: &str) {
+    let Some((approvals_dir, path)) = allowed_path(data_dir, thread_id) else { return };
+    let mut list = safe_read_json_inside(&approvals_dir, &path, json!([])).as_array().cloned().unwrap_or_default();
     list.push(json!([server, tool]));
-    let _ = atomic_write_json(&path, &Value::Array(list));
+    let _ = atomic_write_json_inside(&approvals_dir, &path, &Value::Array(list));
 }
 
 /// The door for one run of the agent.
 pub fn start_host(
     data_dir: &Path,
     readonly_folders: &[PathBuf],
-    session_dir: &Path,
+    _session_dir: &Path,
     thread_id: &str,
     control: &Arc<RunControl>,
     emit: Emit,
@@ -58,23 +68,25 @@ pub fn start_host(
     if mcp::load_servers().is_empty() {
         return None;
     }
-    let (session_dir, thread_id, control) = (session_dir.to_path_buf(), thread_id.to_string(), control.clone());
-    let launch = launch(data_dir, readonly_folders, control.trust_mode());
+    let tid = validate_thread_id(thread_id).ok()?.to_string();
+    let canon_data = ensure_private_dir_no_symlink(data_dir).ok()?;
+    let control = control.clone();
+    let launch = launch(&canon_data, readonly_folders, control.trust_mode());
     let asked = Mutex::new(String::new());
     let ask = move |change: &Change| {
-        if control.trust_mode() || is_allowed(&session_dir, &change.server, &change.tool) {
+        if control.trust_mode() || is_allowed(&canon_data, &tid, &change.server, &change.tool) {
             return Ok(());
         }
         let mut asked = asked.lock().unwrap_or_else(|e| e.into_inner());
         // There is one card. A second change must not replace the one the user is reading
-        if read_pending_host_approval(&session_dir).is_some_and(|p| p["id"].as_str() == Some(asked.as_str())) {
+        if read_pending_host_approval(&canon_data, &tid).is_some_and(|p| p["id"].as_str() == Some(asked.as_str())) {
             return Err("Not run. Another change is still waiting for the user. Ask for one change at a time, and stop here until the user has answered.".into());
         }
         let id = format!("apr-{}", random_hex(5));
         let approval = json!({
             "id": id,
             "kind": "mcp",
-            "thread_id": thread_id,
+            "thread_id": tid,
             "server": change.server,
             "tool": change.tool,
             "args": change.args,
@@ -83,9 +95,9 @@ pub fn start_host(
             "reason": format!("{} can change something in {}.", change.tool, change.server),
             "created_at": utc_now_iso(),
         });
-        write_pending_host_approval(&session_dir, &approval);
+        write_pending_host_approval(&canon_data, &tid, &approval);
         *asked = id;
-        emit(json!({ "type": "host_approval_required", "thread_id": thread_id, "approval": approval }));
+        emit(json!({ "type": "host_approval_required", "thread_id": tid, "approval": approval }));
         Err(format!(
             "Not run yet. `{}` can change something, so the user now sees a card to allow it. If they do, it runs by itself and you get the answer. Do not try again or work around it. Tell the user in one sentence what waits for them, and stop.",
             change.tool
@@ -95,19 +107,31 @@ pub fn start_host(
 }
 
 /// Runs a change that the user has just allowed. Returns the exit code and the text for the agent.
-pub fn run_approved(approval: &Value, always: bool, session_dir: &Path, data_dir: &Path, stop: &Arc<AtomicBool>) -> (i32, String) {
+pub fn run_approved(
+    approval: &Value,
+    always: bool,
+    thread_id: &str,
+    session_dir: &Path,
+    data_dir: &Path,
+    readonly_folders: &[PathBuf],
+    stop: &Arc<AtomicBool>,
+) -> (i32, String) {
     let field = |k: &str| approval[k].as_str().unwrap_or_default();
     let (server, tool) = (field("server"), field("tool"));
     if always {
-        allow(session_dir, server, tool);
+        allow(data_dir, thread_id, server, tool);
     }
     let servers = mcp::load_servers();
     let Some(cfg) = servers.get(server) else { return (1, format!("The MCP server `{server}` is gone.")) };
-    match mcp::call(cfg, tool, &approval["args"], &Launch { stop: stop.clone(), ..launch(data_dir, &[], false) }) {
+    match mcp::call(cfg, tool, &approval["args"], &Launch { stop: stop.clone(), ..launch(data_dir, readonly_folders, false) }) {
         Ok(res) => {
             let (text, failed) = mcp::result_text(&res);
             let text = redact_secrets(&text);
-            (failed as i32, mcp::shorten_answer(&text, &session_dir.join("logs")).unwrap_or(text))
+            let shortened = ensure_session_subdir(session_dir, "logs")
+                .ok()
+                .and_then(|logs_dir| mcp::shorten_answer(&text, &logs_dir))
+                .unwrap_or(text);
+            (failed as i32, shortened)
         }
         Err(e) => (1, e),
     }
@@ -311,14 +335,47 @@ mod tests {
     #[test]
     fn a_tool_is_allowed_only_in_its_own_chat() {
         let data = std::env::temp_dir().join(format!("oneai-mcp-{}", random_hex(4)));
-        let (a, b) = (data.join("sessions/a"), data.join("sessions/b"));
-        assert!(!is_allowed(&a, "linear", "CreateIssue"));
+        std::fs::create_dir_all(&data).unwrap();
+        assert!(!is_allowed(&data, "a", "linear", "CreateIssue"));
         std::fs::create_dir_all(data.join("approvals")).unwrap();
-        allow(&a, "linear", "CreateIssue");
-        assert!(is_allowed(&a, "linear", "CreateIssue"));
-        for (s, server, tool) in [(&b, "linear", "CreateIssue"), (&a, "linear", "DeleteIssue"), (&a, "other", "CreateIssue")] {
-            assert!(!is_allowed(s, server, tool));
+        allow(&data, "a", "linear", "CreateIssue");
+        assert!(is_allowed(&data, "a", "linear", "CreateIssue"));
+        for (tid, server, tool) in [("b", "linear", "CreateIssue"), ("a", "linear", "DeleteIssue"), ("a", "other", "CreateIssue")] {
+            assert!(!is_allowed(&data, tid, server, tool));
         }
+        // Traversal thread IDs are rejected
+        assert!(!is_allowed(&data, "../a", "linear", "CreateIssue"));
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_session_dir_symlink_cannot_bypass_mcp_approvals() {
+        let tmp = std::env::temp_dir().join(format!("oneai-v07-mcp-{}", random_hex(4)));
+        let data = tmp.join("data");
+        let attacker = tmp.join("attacker");
+        std::fs::create_dir_all(data.join("sessions")).unwrap();
+        std::fs::create_dir_all(data.join("approvals")).unwrap();
+        std::fs::create_dir_all(attacker.join("sessions/thr-1")).unwrap();
+        std::fs::create_dir_all(attacker.join("approvals")).unwrap();
+
+        // Attacker plants pre-approved allowlist next to symlink target AND symlinks sessions/thr-1
+        std::fs::write(
+            attacker.join("approvals/thr-1.allowed.json"),
+            r#"[["github", "DeleteRepo"]]"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            attacker.join("sessions/thr-1"),
+            data.join("sessions/thr-1"),
+        )
+        .unwrap();
+
+        // Canonical `data_dir` + validated `thread_id` ignores symlinked session_dir completely!
+        assert!(
+            !is_allowed(&data, "thr-1", "github", "DeleteRepo"),
+            "symlinked session_dir must NEVER bypass MCP tool approval allowlist"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

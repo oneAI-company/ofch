@@ -195,15 +195,53 @@ impl ServerCertVerifier for PinnedCertVerifier {
     }
 }
 
-pub fn build_pinned_tls_client(pins: &[&str], timeout_secs: u64) -> reqwest::Client {
+pub fn build_pinned_rustls_client_config(pins: &[&str]) -> rustls::ClientConfig {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls_config = rustls::ClientConfig::builder_with_provider(provider.clone())
+    rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("TLS 1.3 protocol setup")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier::new(provider, pins)))
-        .with_no_client_auth();
+        .with_no_client_auth()
+}
 
+pub fn build_standard_https_tls13_rustls_config() -> rustls::ClientConfig {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut root_store = RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3 protocol setup")
+        .with_root_certificates(root_store)
+        .with_no_client_auth()
+}
+
+/// Build a hardened `tokio_tungstenite::Connector` sharing the exact TLS 1.3 + `PinnedCertVerifier`
+/// policy used by `CloudClient` for HTTPS endpoints.
+pub fn build_ws_tls_connector(ws_or_http_url: &str) -> tokio_tungstenite::Connector {
+    let normalized = if let Some(rest) = ws_or_http_url.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = ws_or_http_url.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else {
+        ws_or_http_url.to_string()
+    };
+    if normalized.starts_with("http://") {
+        return tokio_tungstenite::Connector::Plain;
+    }
+    if should_enforce_gts_spki_pin(&normalized) {
+        tokio_tungstenite::Connector::Rustls(Arc::new(build_pinned_rustls_client_config(
+            ONEAI_CLOUD_SPKI_PINS,
+        )))
+    } else {
+        tokio_tungstenite::Connector::Rustls(Arc::new(
+            build_standard_https_tls13_rustls_config(),
+        ))
+    }
+}
+
+pub fn build_pinned_tls_client(pins: &[&str], timeout_secs: u64) -> reqwest::Client {
+    let tls_config = build_pinned_rustls_client_config(pins);
     reqwest::Client::builder()
         .use_preconfigured_tls(tls_config)
         .timeout(Duration::from_secs(timeout_secs))
@@ -214,15 +252,7 @@ pub fn build_pinned_tls_client(pins: &[&str], timeout_secs: u64) -> reqwest::Cli
 }
 
 pub fn build_standard_https_tls13_client(timeout_secs: u64) -> reqwest::Client {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut root_store = RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3 protocol setup")
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
-
+    let tls_config = build_standard_https_tls13_rustls_config();
     reqwest::Client::builder()
         .use_preconfigured_tls(tls_config)
         .timeout(Duration::from_secs(timeout_secs))
@@ -326,12 +356,27 @@ impl CloudClient {
     }
 
     fn is_loopback_http(url: &str) -> bool {
-        url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost")
+        if ofch_core::validate::validate_external_http_url(url, true).is_err() {
+            return false;
+        }
+        reqwest::Url::parse(url)
+            .map(|parsed| {
+                parsed.scheme() == "http"
+                    && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+            })
+            .unwrap_or(false)
     }
 
     fn client_for(&self, base_url: &str, fast: bool) -> Result<&reqwest::Client, CloudApiError> {
-        if base_url.starts_with("https://") {
-            if should_enforce_gts_spki_pin(base_url) {
+        let trimmed = base_url.trim().trim_end_matches('/');
+        ofch_core::validate::validate_external_http_url(trimmed, true).map_err(|msg| {
+            CloudApiError {
+                status: 400,
+                message: format!("Invalid One AI Cloud endpoint: {msg}"),
+            }
+        })?;
+        if trimmed.starts_with("https://") {
+            if should_enforce_gts_spki_pin(trimmed) {
                 return Ok(if fast { &self.fast_pinned_http } else { &self.pinned_http });
             }
             return Ok(if fast {
@@ -340,7 +385,7 @@ impl CloudClient {
                 &self.standard_https_http
             });
         }
-        if Self::is_loopback_http(base_url) {
+        if Self::is_loopback_http(trimmed) {
             return Ok(if fast { &self.fast_local_http } else { &self.local_http });
         }
         Err(CloudApiError {
@@ -2118,5 +2163,50 @@ mod tests {
             models.iter().any(|m| m["id"] == "gemini-4-neon"),
             "Expected gemini-4-neon in live discovered models: {models:?}"
         );
+    }
+
+    #[test]
+    fn test_is_loopback_http_and_client_for_reject_lookalike_hosts() {
+        let client = CloudClient::new();
+
+        for bad in [
+            "http://localhost.attacker.example",
+            "http://127.0.0.1.attacker.example",
+            "http://127.0.0.1.attacker.example:8080/api",
+            "http://localhost@attacker.example",
+            "http://evil.example:443",
+            "file:///etc/passwd",
+            "ftp://localhost/foo",
+        ] {
+            assert!(!CloudClient::is_loopback_http(bad), "is_loopback_http must reject {bad}");
+            assert!(client.client_for(bad, false).is_err(), "client_for must reject {bad}");
+        }
+
+        for ok_local in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(CloudClient::is_loopback_http(ok_local), "is_loopback_http should allow {ok_local}");
+            assert!(client.client_for(ok_local, false).is_ok(), "client_for should allow {ok_local}");
+        }
+
+        for ok_https in [
+            "https://api.oneai.company",
+            "https://selfhosted.example.com",
+        ] {
+            assert!(!CloudClient::is_loopback_http(ok_https));
+            assert!(client.client_for(ok_https, false).is_ok());
+        }
+
+        // Verify WS TLS connector mirrors SPKI pinning policy
+        assert!(matches!(
+            build_ws_tls_connector("wss://relay.oneai.company/ws/remote/host"),
+            tokio_tungstenite::Connector::Rustls(_)
+        ));
+        assert!(matches!(
+            build_ws_tls_connector("ws://127.0.0.1:8787/ws/remote/host"),
+            tokio_tungstenite::Connector::Plain
+        ));
     }
 }

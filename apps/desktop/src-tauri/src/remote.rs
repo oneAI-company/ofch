@@ -586,7 +586,7 @@ pub fn spawn_remote_bridge(state: Arc<AppState>) {
                 urlencode_component(env!("CARGO_PKG_VERSION")),
             );
 
-            let mut ws_req = match ws_url.into_client_request() {
+            let mut ws_req = match ws_url.as_str().into_client_request() {
                 Ok(r) => r,
                 Err(e) => {
                     state.remote.set_error(format!("Invalid relay URL: {e}"));
@@ -598,7 +598,8 @@ pub fn spawn_remote_bridge(state: Arc<AppState>) {
                 ws_req.headers_mut().insert("Authorization", hv);
             }
 
-            match tokio_tungstenite::connect_async(ws_req).await {
+            let connector = crate::transport::build_ws_tls_connector(&ws_url);
+            match tokio_tungstenite::connect_async_tls_with_config(ws_req, None, false, Some(connector)).await {
                 Ok((ws_stream, _)) => {
                     backoff_secs = 2;
                     state.remote.set_connected(true);

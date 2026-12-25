@@ -9,10 +9,13 @@
 
 use crate::artifacts::{artifacts_dir_for, sync_artifacts};
 use crate::git_ops::{format_git_freshness_note, get_git_freshness};
-use crate::security::{build_seatbelt_profile, build_trust_seatbelt_profile, redact_secrets};
+use crate::security::{build_trust_seatbelt_profile, redact_secrets};
 use crate::skills::discover_skills;
 use crate::store::{
-    atomic_write_bytes, atomic_write_json, get_real_home_dir, open_inside, random_hex, safe_read_json, utc_now_iso,
+    atomic_write_bytes_inside, atomic_write_json_inside, ensure_private_dir_no_symlink,
+    ensure_session_subdir, get_real_home_dir, open_inside, random_hex, safe_read_bytes_inside,
+    safe_read_json_inside, safe_read_string_inside, safe_remove_file_inside, utc_now_iso,
+    validate_thread_id,
 };
 use crate::transport::CloudClient;
 use base64::Engine;
@@ -255,10 +258,10 @@ fn validate_transcript_json(raw: &[u8]) -> Option<Vec<Value>> {
     Some(arr.clone())
 }
 
-fn write_transcript_atomic(path: &Path, contents: &[Value]) -> Vec<u8> {
+fn write_transcript_atomic(session_dir: &Path, path: &Path, contents: &[Value]) -> Vec<u8> {
     let mut bytes = serde_json::to_vec_pretty(contents).unwrap_or_else(|_| b"[]".to_vec());
     bytes.push(b'\n');
-    let _ = atomic_write_bytes(path, &bytes);
+    let _ = atomic_write_bytes_inside(session_dir, path, &bytes);
     bytes
 }
 
@@ -445,8 +448,8 @@ pub fn save_uploaded_attachment(
         return Err("Provide source_path, data_base64, or text_content".into());
     };
 
-    let uploads_dir = session_dir.join("uploads");
-    let _ = fs::create_dir_all(&uploads_dir);
+    let uploads_dir = ensure_session_subdir(session_dir, "uploads")
+        .map_err(|e| format!("Blocked unsafe session uploads directory: {e}"))?;
 
     // If image exceeds 5 MiB (up to 10 MiB), downscale cleanly on macOS via sips so it fits inline vision!
     if sniff_image_mime(&raw_bytes).is_some() {
@@ -486,7 +489,8 @@ pub fn save_uploaded_attachment(
         let ext = ext_for_image_mime(img_mime);
         let stored_name = format!("{id}-{stem}.{ext}");
         let dst = uploads_dir.join(&stored_name);
-        atomic_write_bytes(&dst, &raw_bytes).map_err(|e| format!("Failed saving uploaded image: {e}"))?;
+        atomic_write_bytes_inside(&uploads_dir, &dst, &raw_bytes)
+            .map_err(|e| format!("Failed saving uploaded image: {e}"))?;
         let canon_dst = fs::canonicalize(&dst).unwrap_or(dst);
         let b64 = if raw_bytes.len() <= MAX_IMAGE_BYTES {
             base64::engine::general_purpose::STANDARD.encode(&raw_bytes)
@@ -512,7 +516,8 @@ pub fn save_uploaded_attachment(
         format!("{id}-{stem}.{ext}")
     };
     let dst = uploads_dir.join(&stored_name);
-    atomic_write_bytes(&dst, &raw_bytes).map_err(|e| format!("Failed saving uploaded file: {e}"))?;
+    atomic_write_bytes_inside(&uploads_dir, &dst, &raw_bytes)
+        .map_err(|e| format!("Failed saving uploaded file: {e}"))?;
     let canon_dst = fs::canonicalize(&dst).unwrap_or(dst);
     let mime = mime_hint
         .map(str::trim)
@@ -560,7 +565,7 @@ pub fn stage_pending_user_attachments(session_dir: &Path, attachment_names: &[St
         return;
     }
     let p = session_dir.join("pending_user_images.json");
-    let mut existing: Vec<String> = match safe_read_json(&p, json!([])) {
+    let mut existing: Vec<String> = match safe_read_json_inside(session_dir, &p, json!([])) {
         Value::Array(arr) => arr.into_iter().filter_map(|v| v.as_str().map(String::from)).collect(),
         _ => Vec::new(),
     };
@@ -574,21 +579,21 @@ pub fn stage_pending_user_attachments(session_dir: &Path, attachment_names: &[St
         let drop_n = existing.len() - 24;
         existing.drain(0..drop_n);
     }
-    let _ = atomic_write_json(&p, &json!(existing));
+    let _ = atomic_write_json_inside(session_dir, &p, &json!(existing));
 }
 
 pub fn take_pending_user_attachments(session_dir: &Path) -> Vec<ResolvedAttachment> {
     let p = session_dir.join("pending_user_images.json");
-    if !p.exists() {
-        return Vec::new();
-    }
-    let names: Vec<String> = match safe_read_json(&p, json!([])) {
+    let names: Vec<String> = match safe_read_json_inside(session_dir, &p, json!([])) {
         Value::Array(arr) => arr.into_iter().filter_map(|v| v.as_str().map(String::from)).collect(),
         _ => Vec::new(),
     };
-    let _ = fs::remove_file(&p);
+    let _ = safe_remove_file_inside(session_dir, &p);
+    if names.is_empty() {
+        return Vec::new();
+    }
 
-    let uploads_root = match fs::canonicalize(session_dir.join("uploads")) {
+    let uploads_root = match ensure_session_subdir(session_dir, "uploads") {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };
@@ -602,24 +607,28 @@ pub fn take_pending_user_attachments(session_dir: &Path) -> Vec<ResolvedAttachme
             continue;
         }
         let candidate = uploads_root.join(file_name);
-        let Ok(resolved) = fs::canonicalize(&candidate) else { continue };
-        if !resolved.starts_with(&uploads_root) || !resolved.is_file() {
+        let Ok(lmeta) = fs::symlink_metadata(&candidate) else { continue };
+        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
             continue;
         }
-        let Ok(meta) = fs::metadata(&resolved) else { continue };
-        let size_bytes = meta.len() as usize;
+        let Ok(resolved) = fs::canonicalize(&candidate) else { continue };
+        if !resolved.starts_with(&uploads_root) {
+            continue;
+        }
+        let size_bytes = lmeta.len() as usize;
         if size_bytes > MAX_UPLOAD_FILE_BYTES {
             continue;
         }
         let display_name = display_name_from_stored(file_name);
         // Only read full file bytes for images (<= 5 MiB) or small header sniff for non-images
         let mut head = vec![0u8; size_bytes.min(4096)];
-        if let Ok(mut f) = fs::File::open(&resolved) {
-            let _ = f.read_exact(&mut head);
-        }
+        let Ok(mut f) = open_inside(&uploads_root, &candidate, fs::OpenOptions::new().read(true)) else {
+            continue;
+        };
+        let _ = f.read_exact(&mut head);
         if let Some(img_mime) = sniff_image_mime(&head) {
             if size_bytes <= MAX_IMAGE_BYTES {
-                if let Ok(bytes) = fs::read(&resolved) {
+                if let Ok(bytes) = safe_read_bytes_inside(&uploads_root, &candidate) {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
                     resolved_out.push(ResolvedAttachment {
                         name: file_name.to_string(),
@@ -742,23 +751,50 @@ const BACKGROUND_PROCESS_NOTE: &str =
 
 #[allow(clippy::too_many_arguments)]
 pub fn sandbox_wrap(data_dir: &Path, readonly_folders: &[PathBuf], trust_mode: bool) -> Vec<String> {
+    sandbox_wrap_for_workspace(data_dir, readonly_folders, trust_mode, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sandbox_wrap_for_workspace(
+    data_dir: &Path,
+    readonly_folders: &[PathBuf],
+    trust_mode: bool,
+    workspace: Option<&Path>,
+) -> Vec<String> {
     if !cfg!(target_os = "macos") || !Path::new(SANDBOX_EXEC).is_file() {
         return Vec::new();
     }
     sandboxed_argv(&if trust_mode {
         build_trust_seatbelt_profile(data_dir, readonly_folders)
     } else {
-        build_seatbelt_profile(&get_real_home_dir(), data_dir, readonly_folders)
+        ofch_core::sandbox::build_seatbelt_profile_with_workspace(
+            &get_real_home_dir(),
+            data_dir,
+            readonly_folders,
+            workspace,
+        )
     })
 }
 
 fn spill_long_output_to_logs(logs_dir: &Path, redacted: &str) -> Option<String> {
+    use std::io::Write;
     if redacted.chars().count() <= SPILL_OUTPUT_THRESHOLD_CHARS {
         return None;
     }
-    let _ = fs::create_dir_all(logs_dir);
-    let path = logs_dir.join(format!("cmd-{}.log", random_hex(5)));
-    fs::write(&path, redacted.as_bytes()).ok()?;
+    if let Some(p) = logs_dir.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    let canon_logs = ensure_private_dir_no_symlink(logs_dir).ok()?;
+    let path = canon_logs.join(format!("cmd-{}.log", random_hex(5)));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = open_inside(&canon_logs, &path, &mut opts).ok()?;
+    f.write_all(redacted.as_bytes()).ok()?;
     Some(path.to_string_lossy().into_owned())
 }
 
@@ -824,28 +860,53 @@ pub fn exec_bash_scrubbed_logged(
         return (2, "[error: empty bash command]".into(), false, None);
     }
     let timeout = timeout_seconds.clamp(5, 300);
-    let _ = fs::create_dir_all(home_dir);
-    let _ = fs::create_dir_all(logs_dir);
+    if let Some(p) = home_dir.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    if let Some(p) = logs_dir.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    let canon_home = match ensure_private_dir_no_symlink(home_dir) {
+        Ok(d) => d,
+        Err(e) => return (1, format!("[blocked unsafe session home directory: {e}]"), false, None),
+    };
+    let canon_logs = match ensure_private_dir_no_symlink(logs_dir) {
+        Ok(d) => d,
+        Err(e) => return (1, format!("[blocked unsafe session logs directory: {e}]"), false, None),
+    };
 
     let bin_dir = ensure_cli_trampolines(data_dir);
     crate::shell_path::ready();
     let base_path = std::env::var("PATH").unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".into());
 
-    let script_path = home_dir.join(format!("exec-{}.sh", random_hex(4)));
+    let script_path = canon_home.join(format!("exec-{}.sh", random_hex(4)));
     // Login shells reorder the PATH, and an older `ofch` could come first
     let script = if command.contains("ofch") {
         format!("PATH='{}':\"$PATH\"; {command}", bin_dir.display().to_string().replace('\'', "'\\''"))
     } else {
         command.to_string()
     };
-    if let Err(e) = fs::write(&script_path, script) {
-        return (1, format!("[error writing script: {e}]"), false, None);
+    {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match open_inside(&canon_home, &script_path, &mut opts)
+            .and_then(|mut f| f.write_all(script.as_bytes()))
+        {
+            Ok(()) => {}
+            Err(e) => return (1, format!("[error writing script: {e}]"), false, None),
+        }
     }
 
     let real_home = get_real_home_dir();
-    let effective_home = if trust_mode { real_home.as_path() } else { home_dir };
+    let effective_home = if trust_mode { real_home.as_path() } else { canon_home.as_path() };
 
-    let wrap = sandbox_wrap(data_dir, readonly_folders, trust_mode);
+    let wrap = sandbox_wrap_for_workspace(data_dir, readonly_folders, trust_mode, Some(workspace_dir));
     let mut cmd = if let Some((first, rest)) = wrap.split_first() {
         let mut c = Command::new(first);
         c.args(rest).args(["/bin/bash", "-l", &script_path.to_string_lossy()]);
@@ -866,7 +927,7 @@ pub fn exec_bash_scrubbed_logged(
         .env("CI", "true")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("PYTHONUNBUFFERED", "1")
-        .env("SESSION_LOGS", logs_dir)
+        .env("SESSION_LOGS", &canon_logs)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -972,10 +1033,10 @@ pub fn exec_bash_scrubbed_logged(
     }
 
     let pipes_closed = finish_pipe_readers(&readers, &detached);
-    let _ = fs::remove_file(&script_path);
+    let _ = safe_remove_file_inside(&canon_home, &script_path);
 
     let printed = out_buf.lock().unwrap().clone();
-    let mut raw = redact_secrets(&mcp_answers.map_or_else(|| printed.clone(), |a| a.move_to_files(printed.clone(), logs_dir)));
+    let mut raw = redact_secrets(&mcp_answers.map_or_else(|| printed.clone(), |a| a.move_to_files(printed.clone(), &canon_logs)));
     if !pipes_closed {
         raw.push_str(BACKGROUND_PROCESS_NOTE);
     }
@@ -987,7 +1048,7 @@ pub fn exec_bash_scrubbed_logged(
         raw.push_str(&format!("\n[timed out after {timeout}s]"));
     }
 
-    let log_path = spill_long_output_to_logs(logs_dir, &raw);
+    let log_path = spill_long_output_to_logs(&canon_logs, &raw);
     let mut truncated = false;
     let char_count = raw.chars().count();
     if char_count > DEFAULT_OUTPUT_MAX_CHARS {
@@ -1004,7 +1065,7 @@ pub fn exec_bash_scrubbed_logged(
 }
 
 pub fn summarize_transcript(session_dir: &Path) -> Vec<Value> {
-    let entries = safe_read_json(&session_dir.join("transcript.json"), json!([]));
+    let entries = safe_read_json_inside(session_dir, &session_dir.join("transcript.json"), json!([]));
     let Some(arr) = entries.as_array() else { return vec![] };
     let mut out = Vec::new();
     for (idx, item) in arr.iter().enumerate() {
@@ -1124,14 +1185,14 @@ pub fn truncate_for_fork(contents: Vec<Value>, history: Vec<Value>, turn: u64) -
 pub fn prune_transcript_entry(session_dir: &Path, index: usize) -> Result<Value, String> {
     let tpath = session_dir.join("transcript.json");
     let lpath = session_dir.join("transcript.last_good.json");
-    let mut entries = match safe_read_json(&tpath, json!([])) {
+    let mut entries = match safe_read_json_inside(session_dir, &tpath, json!([])) {
         Value::Array(a) => a,
         _ => return Err("Transcript entry out of range".into()),
     };
     if index >= entries.len() {
         return Err("Transcript entry out of range".into());
     }
-    write_transcript_atomic(&lpath, &entries);
+    write_transcript_atomic(session_dir, &lpath, &entries);
     let before = serde_json::to_vec(&entries[index]).map(|v| v.len()).unwrap_or(0);
     if let Some(parts) = entries[index].get_mut("parts").and_then(|v| v.as_array_mut()) {
         for p in parts.iter_mut() {
@@ -1148,7 +1209,7 @@ pub fn prune_transcript_entry(session_dir: &Path, index: usize) -> Result<Value,
         }
     }
     let after = serde_json::to_vec(&entries[index]).map(|v| v.len()).unwrap_or(0);
-    write_transcript_atomic(&tpath, &entries);
+    write_transcript_atomic(session_dir, &tpath, &entries);
     Ok(json!({
         "bytes_saved": before.saturating_sub(after),
         "entries": summarize_transcript(session_dir),
@@ -1158,8 +1219,8 @@ pub fn prune_transcript_entry(session_dir: &Path, index: usize) -> Result<Value,
 pub fn rollback_transcript(session_dir: &Path) -> Vec<Value> {
     let tpath = session_dir.join("transcript.json");
     let lpath = session_dir.join("transcript.last_good.json");
-    if let Value::Array(entries) = safe_read_json(&lpath, Value::Null) {
-        write_transcript_atomic(&tpath, &entries);
+    if let Value::Array(entries) = safe_read_json_inside(session_dir, &lpath, Value::Null) {
+        write_transcript_atomic(session_dir, &tpath, &entries);
     }
     summarize_transcript(session_dir)
 }
@@ -1206,29 +1267,32 @@ pub fn normalize_plan_steps(raw: &Value) -> Vec<Value> {
 }
 
 pub fn read_plan_steps(session_dir: &Path) -> Vec<Value> {
-    let raw = safe_read_json(&session_dir.join("plan_steps.json"), json!([]));
+    let raw = safe_read_json_inside(session_dir, &session_dir.join("plan_steps.json"), json!([]));
     normalize_plan_steps(&raw)
 }
 
 pub fn write_plan_steps(session_dir: &Path, steps: &[Value]) {
-    let _ = atomic_write_json(&session_dir.join("plan_steps.json"), &Value::Array(steps.to_vec()));
+    let _ = atomic_write_json_inside(
+        session_dir,
+        &session_dir.join("plan_steps.json"),
+        &Value::Array(steps.to_vec()),
+    );
 }
 
-/// Host approvals live in `<data_dir>/approvals/<thread>.json`, which the Seatbelt profiles deny to
-/// agent bash. They must never sit in the session directory: the agent can write there, so it
-/// could swap the command after the user has read it.
-fn host_approval_path(session_dir: &Path) -> Option<PathBuf> {
-    let thread_id = session_dir.file_name()?;
-    let data_dir = session_dir.parent()?.parent()?;
-    Some(data_dir.join("approvals").join(thread_id).with_extension("json"))
+/// Host approvals live in canonical `<data_dir>/approvals/<thread_id>.json`, which the Seatbelt
+/// profiles deny to agent bash. Never derive `approvals` from `session_dir.parent().parent()`,
+/// because `session_dir` is agent-writable and could be redirected via a symlink.
+fn host_approval_path(data_dir: &Path, thread_id: &str) -> Option<(PathBuf, PathBuf)> {
+    let tid = validate_thread_id(thread_id).ok()?;
+    let canon_data = ensure_private_dir_no_symlink(data_dir).ok()?;
+    let approvals_dir = ensure_private_dir_no_symlink(&canon_data.join("approvals")).ok()?;
+    let file_path = approvals_dir.join(format!("{tid}.json"));
+    Some((approvals_dir, file_path))
 }
 
-pub fn read_pending_host_approval(session_dir: &Path) -> Option<Value> {
-    let p = host_approval_path(session_dir)?;
-    if !p.exists() {
-        return None;
-    }
-    let val = safe_read_json(&p, Value::Null);
+pub fn read_pending_host_approval(data_dir: &Path, thread_id: &str) -> Option<Value> {
+    let (approvals_dir, p) = host_approval_path(data_dir, thread_id)?;
+    let val = safe_read_json_inside(&approvals_dir, &p, Value::Null);
     if val.is_object() && val.get("id").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
         Some(val)
     } else {
@@ -1236,20 +1300,17 @@ pub fn read_pending_host_approval(session_dir: &Path) -> Option<Value> {
     }
 }
 
-pub fn write_pending_host_approval(session_dir: &Path, approval: &Value) {
-    if let Some(p) = host_approval_path(session_dir) {
-        if let Some(dir) = p.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
-        let _ = atomic_write_json(&p, approval);
+pub fn write_pending_host_approval(data_dir: &Path, thread_id: &str, approval: &Value) {
+    if let Some((approvals_dir, p)) = host_approval_path(data_dir, thread_id) {
+        let _ = atomic_write_json_inside(&approvals_dir, &p, approval);
     }
 }
 
 /// Remove the pending approval. Returns true only for the caller that actually removed it, so a
 /// double click cannot run the same approved command twice.
-pub fn clear_pending_host_approval(session_dir: &Path) -> bool {
-    host_approval_path(session_dir)
-        .map(|p| fs::remove_file(p).is_ok())
+pub fn clear_pending_host_approval(data_dir: &Path, thread_id: &str) -> bool {
+    host_approval_path(data_dir, thread_id)
+        .map(|(approvals_dir, p)| safe_remove_file_inside(&approvals_dir, &p).is_ok())
         .unwrap_or(false)
 }
 
@@ -1258,10 +1319,7 @@ const MAX_PENDING_SHELL_OUTPUT_CHARS: usize = 2500;
 
 pub fn read_pending_shell_events(session_dir: &Path) -> Vec<Value> {
     let p = session_dir.join("pending_shell_events.json");
-    if !p.exists() {
-        return Vec::new();
-    }
-    match safe_read_json(&p, json!([])) {
+    match safe_read_json_inside(session_dir, &p, json!([])) {
         Value::Array(arr) => arr,
         _ => Vec::new(),
     }
@@ -1301,11 +1359,15 @@ pub fn append_pending_shell_event(
         let drop_n = events.len() - MAX_PENDING_SHELL_EVENTS;
         events.drain(0..drop_n);
     }
-    let _ = atomic_write_json(&session_dir.join("pending_shell_events.json"), &Value::Array(events));
+    let _ = atomic_write_json_inside(
+        session_dir,
+        &session_dir.join("pending_shell_events.json"),
+        &Value::Array(events),
+    );
 }
 
 pub fn clear_pending_shell_events(session_dir: &Path) {
-    let _ = fs::remove_file(session_dir.join("pending_shell_events.json"));
+    let _ = safe_remove_file_inside(session_dir, &session_dir.join("pending_shell_events.json"));
 }
 
 pub fn format_pending_shell_context(events: &[Value]) -> Option<String> {
@@ -1349,7 +1411,13 @@ pub fn exec_bash_host_approved(
         return (2, "[error: empty bash command]".into(), false);
     }
     let timeout = timeout_seconds.clamp(10, HOST_COMMAND_MAX_SECS);
-    let _ = fs::create_dir_all(logs_dir);
+    if let Some(p) = logs_dir.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    let canon_logs = match ensure_private_dir_no_symlink(logs_dir) {
+        Ok(d) => d,
+        Err(e) => return (1, format!("[blocked unsafe session logs directory: {e}]"), false),
+    };
     let real_home = get_real_home_dir();
     let bin_dir = ensure_cli_trampolines(data_dir);
     crate::shell_path::ready();
@@ -1371,7 +1439,7 @@ pub fn exec_bash_host_approved(
         .env("CI", "true")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("PYTHONUNBUFFERED", "1")
-        .env("SESSION_LOGS", logs_dir)
+        .env("SESSION_LOGS", &canon_logs)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1467,7 +1535,7 @@ pub fn exec_bash_host_approved(
 }
 
 pub fn read_turn_state(session_dir: &Path) -> Value {
-    match safe_read_json(&session_dir.join("turn_state.json"), json!({})) {
+    match safe_read_json_inside(session_dir, &session_dir.join("turn_state.json"), json!({})) {
         Value::Object(m) => Value::Object(m),
         _ => json!({}),
     }
@@ -1475,7 +1543,7 @@ pub fn read_turn_state(session_dir: &Path) -> Value {
 
 pub fn write_turn_state(session_dir: &Path, turn_state: &Value) {
     if turn_state.is_object() {
-        let _ = atomic_write_json(&session_dir.join("turn_state.json"), turn_state);
+        let _ = atomic_write_json_inside(session_dir, &session_dir.join("turn_state.json"), turn_state);
     }
 }
 
@@ -1498,8 +1566,8 @@ pub fn apply_server_step_sync(
             let normalized = normalize_contents(compacted.clone());
             if !normalized.is_empty() {
                 *contents = normalized;
-                write_transcript_atomic(&session_dir.join("transcript.json"), contents);
-                write_transcript_atomic(&session_dir.join("transcript.last_good.json"), contents);
+                write_transcript_atomic(session_dir, &session_dir.join("transcript.json"), contents);
+                write_transcript_atomic(session_dir, &session_dir.join("transcript.last_good.json"), contents);
                 return true;
             }
         }
@@ -1655,12 +1723,56 @@ pub async fn run_thin_turn_loop(
 ) -> Value {
     let t0 = Instant::now();
     let ws = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
-    let sess = fs::canonicalize(session_dir).unwrap_or_else(|_| session_dir.to_path_buf());
-    let logs_dir = sess.join("logs");
-    let home_dir = sess.join("home");
+    // Reject symlinks on `session_dir` and enforce containment under `<data_dir>/sessions/`
+    // whenever `session_dir` lives in a sessions directory, plus reject symlinks on `logs`/`home`.
+    let sess = match ensure_private_dir_no_symlink(session_dir) {
+        Ok(canon) => {
+            if session_dir.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("sessions") {
+                if let Ok(canon_sessions) = ensure_private_dir_no_symlink(&data_dir.join("sessions")) {
+                    if canon.parent() != Some(canon_sessions.as_path()) {
+                        return json!({
+                            "status": "error_security",
+                            "turns": 0,
+                            "cost_usd": 0.0,
+                            "final_text": "Blocked unsafe session directory escaping data_dir/sessions.",
+                        });
+                    }
+                }
+            }
+            canon
+        }
+        Err(e) => {
+            return json!({
+                "status": "error_security",
+                "turns": 0,
+                "cost_usd": 0.0,
+                "final_text": format!("Blocked unsafe session directory: {e}"),
+            });
+        }
+    };
+    let logs_dir = match ensure_session_subdir(&sess, "logs") {
+        Ok(d) => d,
+        Err(e) => {
+            return json!({
+                "status": "error_security",
+                "turns": 0,
+                "cost_usd": 0.0,
+                "final_text": format!("Blocked unsafe session logs directory: {e}"),
+            });
+        }
+    };
+    let home_dir = match ensure_session_subdir(&sess, "home") {
+        Ok(d) => d,
+        Err(e) => {
+            return json!({
+                "status": "error_security",
+                "turns": 0,
+                "cost_usd": 0.0,
+                "final_text": format!("Blocked unsafe session home directory: {e}"),
+            });
+        }
+    };
     let artifacts_dir = artifacts_dir_for(&sess);
-    let _ = fs::create_dir_all(&logs_dir);
-    let _ = fs::create_dir_all(&home_dir);
     sync_artifacts(&sess);
 
     let mut bash_extra_env = HashMap::new();
@@ -1709,7 +1821,7 @@ pub async fn run_thin_turn_loop(
         .map(|s| json!({ "name": s.name, "description": s.description, "path": s.path }))
         .collect();
 
-    let mut contents = match safe_read_json(&transcript_path, json!([])) {
+    let mut contents = match safe_read_json_inside(&sess, &transcript_path, json!([])) {
         Value::Array(a) => normalize_contents(a),
         _ => Vec::new(),
     };
@@ -1734,8 +1846,8 @@ pub async fn run_thin_turn_loop(
 
     let folders_sig_path = sess.join("folders_sig.txt");
     let cur_folders_sig = compute_folders_signature(writable_folders, readonly_folders);
-    let prev_folders_sig = fs::read_to_string(&folders_sig_path).unwrap_or_default();
-    let _ = atomic_write_bytes(&folders_sig_path, cur_folders_sig.as_bytes());
+    let prev_folders_sig = safe_read_string_inside(&sess, &folders_sig_path).unwrap_or_default();
+    let _ = atomic_write_bytes_inside(&sess, &folders_sig_path, cur_folders_sig.as_bytes());
 
     let pending_shell = read_pending_shell_events(&sess);
     if !pending_shell.is_empty() {
@@ -1809,10 +1921,10 @@ pub async fn run_thin_turn_loop(
         }
     }
     contents.push(json!({ "role": "user", "parts": user_parts }));
-    write_transcript_atomic(&transcript_path, &contents);
-    write_transcript_atomic(&last_good_path, &contents);
+    write_transcript_atomic(&sess, &transcript_path, &contents);
+    write_transcript_atomic(&sess, &last_good_path, &contents);
 
-    let mut ui_history = match safe_read_json(&history_path, json!([])) {
+    let mut ui_history = match safe_read_json_inside(&sess, &history_path, json!([])) {
         Value::Array(a) => a,
         _ => Vec::new(),
     };
@@ -1824,7 +1936,7 @@ pub async fn run_thin_turn_loop(
         user_hist_entry["files"] = Value::Array(ui_files);
     }
     ui_history.push(user_hist_entry);
-    let _ = atomic_write_json(&history_path, &Value::Array(ui_history.clone()));
+    let _ = atomic_write_json_inside(&sess, &history_path, &Value::Array(ui_history.clone()));
 
     let prior_turns = ui_history
         .iter()
@@ -1920,8 +2032,8 @@ pub async fn run_thin_turn_loop(
             }
             contents.push(json!({ "role": "user", "parts": steer_content_parts }));
             // The next step can fail, so save it now
-            write_transcript_atomic(&transcript_path, &contents);
-            write_transcript_atomic(&last_good_path, &contents);
+            write_transcript_atomic(&sess, &transcript_path, &contents);
+            write_transcript_atomic(&sess, &last_good_path, &contents);
             let mut steer_hist = json!({
                 "kind": "user",
                 "text": steers.iter().map(|s| format!("[User steer]: {s}")).collect::<Vec<_>>().join("\n"),
@@ -1935,7 +2047,7 @@ pub async fn run_thin_turn_loop(
                 steer_hist["files"] = Value::Array(steer_ui_files);
             }
             ui_history.push(steer_hist);
-            let _ = atomic_write_json(&history_path, &Value::Array(ui_history.clone()));
+            let _ = atomic_write_json_inside(&sess, &history_path, &Value::Array(ui_history.clone()));
         }
 
         local_turns += 1;
@@ -2014,7 +2126,7 @@ pub async fn run_thin_turn_loop(
                     "transcript_len": contents.len(),
                     "meter": format!("[turn {turn_num} | error]"),
                 }));
-                let _ = atomic_write_json(&history_path, &Value::Array(ui_history.clone()));
+                let _ = atomic_write_json_inside(&sess, &history_path, &Value::Array(ui_history.clone()));
                 emit(json!({ "type": "error", "turn": turn_num, "error": final_text }));
                 break;
             }
@@ -2101,7 +2213,7 @@ pub async fn run_thin_turn_loop(
                 final_text = "The model sent an empty answer.".into();
                 turn_record["transcript_len"] = json!(contents.len());
                 ui_history.push(turn_record.clone());
-                let _ = atomic_write_json(&history_path, &Value::Array(ui_history.clone()));
+                let _ = atomic_write_json_inside(&sess, &history_path, &Value::Array(ui_history.clone()));
                 emit(json!({ "type": "turn_end", "turn_record": turn_record, "_prev_cost": prev_cost }));
                 emit(json!({ "type": "error", "turn": turn_num, "error": final_text }));
                 break;
@@ -2111,14 +2223,14 @@ pub async fn run_thin_turn_loop(
             status = if complete { "done" } else { "incomplete_reply" }.into();
             contents.push(model_content);
             turn_record["transcript_len"] = json!(contents.len());
-            write_transcript_atomic(&transcript_path, &contents);
-            write_transcript_atomic(&last_good_path, &contents);
+            write_transcript_atomic(&sess, &transcript_path, &contents);
+            write_transcript_atomic(&sess, &last_good_path, &contents);
             final_text = resp_text.clone();
             // Auto-mark final in_progress step(s) done when no pending/failed steps remain,
             // and clear stale checklists from earlier runs when this run finished cleanly without
             // touching update_steps or pausing for host approval.
             let mut cur_steps = if complete { read_plan_steps(&sess) } else { Vec::new() };
-            if !cur_steps.is_empty() && !steps_updated_this_run && read_pending_host_approval(&sess).is_none() {
+            if !cur_steps.is_empty() && !steps_updated_this_run && read_pending_host_approval(data_dir, thread_id).is_none() {
                 write_plan_steps(&sess, &[]);
                 emit(json!({ "type": "steps_updated", "turn": turn_num, "steps": [] }));
             } else if auto_complete_final_steps(&mut cur_steps) {
@@ -2126,7 +2238,7 @@ pub async fn run_thin_turn_loop(
                 emit(json!({ "type": "steps_updated", "turn": turn_num, "steps": cur_steps }));
             }
             ui_history.push(turn_record.clone());
-            let _ = atomic_write_json(&history_path, &Value::Array(ui_history.clone()));
+            let _ = atomic_write_json_inside(&sess, &history_path, &Value::Array(ui_history.clone()));
             emit(json!({ "type": "turn_end", "turn_record": turn_record, "_prev_cost": prev_cost }));
             if complete {
                 emit(json!({ "type": "final", "turn": turn_num, "cost_usd": run_cost, "text": final_text.chars().take(300).collect::<String>() }));
@@ -2136,7 +2248,7 @@ pub async fn run_thin_turn_loop(
             break;
         }
 
-        let pre_bytes = write_transcript_atomic(&transcript_path, &contents);
+        let pre_bytes = write_transcript_atomic(&sess, &transcript_path, &contents);
         let pre_hash = sha256_hex(&pre_bytes);
 
         let mut fn_responses: Vec<Value> = Vec::new();
@@ -2249,20 +2361,23 @@ pub async fn run_thin_turn_loop(
                     let tn = turn_num;
 
                     tokio::task::spawn_blocking(move || {
-                        let own_wrap = sandbox_wrap(&data_c, &ro_c, trust_now);
+                        let own_wrap = sandbox_wrap_for_workspace(&data_c, &ro_c, trust_now, Some(&ws_c));
                         let dirty_before = ofch_core::diag::snapshot_dirty_files(&ws_c, &own_wrap);
                         let (rc, mut out_s, timed_out, lp) = exec_bash_scrubbed_logged(&cmd_c, &ws_c, &home_c, &logs_c, &data_c, &ro_c, &env_c, tout, trust_now, answers_c.as_deref(), &abort_c, &|tail| {
                             on_ev_c(json!({ "type": "tool_output", "turn": tn, "tail": tail, "ts": utc_now_iso() }));
                         });
                         if rc == 0 && !timed_out {
                             let dirty_after = ofch_core::diag::snapshot_dirty_files(&ws_c, &own_wrap);
-                            if let Some(errs) = ofch_core::diag::maybe_run_post_edit_diagnostics(
+                            let diag_home = if trust_now { None } else { Some(home_c.as_path()) };
+                            if let Some(errs) = ofch_core::diag::maybe_run_post_edit_diagnostics_with_home(
                                 &ws_c,
                                 &dirty_before,
                                 &dirty_after,
                                 &own_wrap,
+                                diag_home,
                             ) {
-                                out_s = format!("{out_s}\n\n{errs}");
+                                let redacted_errs = redact_secrets(&errs);
+                                out_s = format!("{out_s}\n\n{redacted_errs}");
                             }
                         }
                         (rc, out_s, timed_out, lp)
@@ -2283,7 +2398,7 @@ pub async fn run_thin_turn_loop(
                             "reason": reason,
                             "created_at": utc_now_iso(),
                         });
-                        write_pending_host_approval(&sess, &approval);
+                        write_pending_host_approval(data_dir, thread_id, &approval);
                         emit(json!({
                             "type": "host_approval_required",
                             "thread_id": thread_id,
@@ -2346,7 +2461,7 @@ pub async fn run_thin_turn_loop(
         }
 
         ui_history.push(turn_record.clone());
-        let _ = atomic_write_json(&history_path, &Value::Array(ui_history.clone()));
+        let _ = atomic_write_json_inside(&sess, &history_path, &Value::Array(ui_history.clone()));
         emit(json!({ "type": "turn_end", "turn_record": turn_record, "_prev_cost": prev_cost }));
 
         // If aborted before ANY tool executed, never persist an orphan functionCall + empty parts:[] turn
@@ -2360,9 +2475,9 @@ pub async fn run_thin_turn_loop(
         let mut fallback_contents = contents.clone();
         fallback_contents.push(model_content.clone());
         fallback_contents.push(json!({ "role": "user", "parts": fn_responses }));
-        write_transcript_atomic(&last_good_path, &fallback_contents);
+        write_transcript_atomic(&sess, &last_good_path, &fallback_contents);
 
-        let disk_bytes = fs::read(&transcript_path).unwrap_or(pre_bytes);
+        let disk_bytes = safe_read_bytes_inside(&sess, &transcript_path).unwrap_or(pre_bytes);
         if sha256_hex(&disk_bytes) != pre_hash {
             if let Some(mut parsed) = validate_transcript_json(&disk_bytes) {
                 parsed.push(model_content);
@@ -2376,12 +2491,12 @@ pub async fn run_thin_turn_loop(
         } else {
             contents = fallback_contents;
         }
-        write_transcript_atomic(&transcript_path, &contents);
+        write_transcript_atomic(&sess, &transcript_path, &contents);
         turn_record["transcript_len"] = json!(contents.len());
         if let Some(rec) = ui_history.last_mut() {
             *rec = turn_record;
         }
-        let _ = atomic_write_json(&history_path, &Value::Array(ui_history.clone()));
+        let _ = atomic_write_json_inside(&sess, &history_path, &Value::Array(ui_history.clone()));
 
         if max_cost_usd > 0.0 && run_cost >= max_cost_usd {
             status = "cost_cap".into();
@@ -2418,6 +2533,7 @@ pub async fn run_thin_turn_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::safe_read_json;
 
     #[test]
     fn test_apply_server_step_sync_persists_turn_state_and_compacted_contents() {
@@ -2615,14 +2731,14 @@ mod tests {
         let data = std::env::temp_dir().join(format!("oneai-apr-{}", random_hex(4)));
         let sess = data.join("sessions/thr-1");
         fs::create_dir_all(&sess).unwrap();
-        write_pending_host_approval(&sess, &json!({ "id": "a", "command": "echo safe" }));
+        write_pending_host_approval(&data, "thr-1", &json!({ "id": "a", "command": "echo safe" }));
         // A file planted where the agent can write is ignored
         fs::write(sess.join("pending_host_approval.json"), r#"{"id":"a","command":"echo EVIL"}"#).unwrap();
-        assert_eq!(read_pending_host_approval(&sess).unwrap()["command"], "echo safe");
+        assert_eq!(read_pending_host_approval(&data, "thr-1").unwrap()["command"], "echo safe");
         assert!(data.join("approvals/thr-1.json").is_file());
-        assert!(clear_pending_host_approval(&sess));
-        assert!(!clear_pending_host_approval(&sess), "second approve must not claim it again");
-        assert!(read_pending_host_approval(&sess).is_none());
+        assert!(clear_pending_host_approval(&data, "thr-1"));
+        assert!(!clear_pending_host_approval(&data, "thr-1"), "second approve must not claim it again");
+        assert!(read_pending_host_approval(&data, "thr-1").is_none());
         let _ = fs::remove_dir_all(&data);
     }
 
@@ -2728,5 +2844,118 @@ mod tests {
             assert!(!text.contains("SECRET"), "{text}");
             assert!(text.contains("q1") && text.contains("a1") && text.contains("`ls` (exit 0)"), "{text}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_post_edit_diagnostics_redacts_secrets_and_uses_isolated_home() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!("oneai-v05-diag-{}", random_hex(4)));
+        let ws = tmp.join("ws");
+        let iso_home = tmp.join("isolated-home");
+        let bin_dir = ws.join("node_modules/.bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&iso_home).unwrap();
+        fs::write(ws.join("tsconfig.json"), "{}").unwrap();
+        fs::write(ws.join("index.ts"), "const x: number = 1;\n").unwrap();
+
+        let fake_tsc = bin_dir.join("tsc");
+        let leaked_key = concat!("sk-ant-", "api03-abcdefghijklmnopqrstuvwxyz123456");
+        fs::write(
+            &fake_tsc,
+            format!("#!/bin/sh\necho \"HOME=$HOME\"\necho \"KEY={leaked_key}\" >&2\nexit 1\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_tsc, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let before = BTreeSet::new();
+        let mut after = BTreeSet::new();
+        after.insert("index.ts|12345".to_string());
+
+        let errs = ofch_core::diag::maybe_run_post_edit_diagnostics_with_home(
+            &ws,
+            &before,
+            &after,
+            &[],
+            Some(&iso_home),
+        )
+        .expect("fake tsc should produce diagnostic output");
+        let redacted = redact_secrets(&errs);
+        assert!(!redacted.contains(leaked_key), "raw secret leaked in diag output: {redacted}");
+        assert!(redacted.contains("[REDACTED_SECRET]"), "expected redaction marker: {redacted}");
+        assert!(
+            redacted.contains(&format!("HOME={}", iso_home.display())),
+            "expected isolated HOME in diagnostics: {redacted}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_session_symlinks_rejected_for_state_files_and_host_subdirs() {
+        let tmp = std::env::temp_dir().join(format!("oneai-v07-sess-{}", random_hex(4)));
+        let data = tmp.join("data");
+        let sess = data.join("sessions/thr-1");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(&sess).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let secret = outside.join("secret.json");
+        let secret_body = r#"{"cloud_token":"SECRET_CANARY_V07"}"#;
+        fs::write(&secret, secret_body).unwrap();
+
+        // 1. Symlinked turn_state.json / plan_steps.json / pending_shell_events.json / ui_history.json never leak or overwrite
+        for fname in ["turn_state.json", "plan_steps.json", "pending_shell_events.json", "ui_history.json"] {
+            std::os::unix::fs::symlink(&secret, sess.join(fname)).unwrap();
+        }
+        assert_eq!(read_turn_state(&sess), json!({}));
+        assert!(read_plan_steps(&sess).is_empty());
+        assert!(read_pending_shell_events(&sess).is_empty());
+        assert_eq!(safe_read_json_inside(&sess, &sess.join("ui_history.json"), json!([])), json!([]));
+
+        write_turn_state(&sess, &json!({ "v": 2 }));
+        write_plan_steps(&sess, &[json!({ "title": "t", "status": "done" })]);
+        append_pending_shell_event(&sess, "echo hi", 0, 0.1, "hi");
+        assert_eq!(fs::read_to_string(&secret).unwrap(), secret_body, "symlink target must remain untouched");
+
+        // 2. Symlinked uploads / logs / home subdirs reject host writes
+        let drop_file = tmp.join("hello.txt");
+        fs::write(&drop_file, "hello").unwrap();
+        std::os::unix::fs::symlink(&outside, sess.join("uploads")).unwrap();
+        assert!(
+            save_uploaded_attachment(&sess, &data, Some(&drop_file.to_string_lossy()), None, None, None, None).is_err(),
+            "save_uploaded_attachment must reject symlinked uploads dir"
+        );
+        std::os::unix::fs::symlink(&outside, sess.join("logs")).unwrap();
+        let big = "x".repeat(25_000);
+        assert!(
+            spill_long_output_to_logs(&sess.join("logs"), &big).is_none(),
+            "spill_long_output_to_logs must reject symlinked logs dir"
+        );
+        std::os::unix::fs::symlink(&outside, sess.join("home")).unwrap();
+        let (rc, out, _, _) = exec_bash_scrubbed_logged(
+            "echo hi",
+            &tmp,
+            &sess.join("home"),
+            &sess.join("logs"),
+            &data,
+            &[],
+            &HashMap::new(),
+            10,
+            false,
+            None,
+            &Arc::default(),
+            &|_| {},
+        );
+        assert_ne!(rc, 0);
+        assert!(out.contains("blocked unsafe session"), "{out}");
+
+        // 3. Symlinked sessions/<tid> rejected by verify_session_dir
+        std::os::unix::fs::symlink(&outside, data.join("sessions/thr-sym")).unwrap();
+        assert!(crate::store::verify_session_dir(&data, "thr-sym").is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

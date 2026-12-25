@@ -27,8 +27,8 @@ use crate::remote::{
 };
 use crate::skills::discover_skills;
 use crate::store::{
-    atomic_write_json, detect_gcloud_project_nonblocking, expand_tilde, open_inside, random_hex, safe_read_json,
-    utc_now_iso, DeskStore,
+    atomic_write_json_inside, detect_gcloud_project_nonblocking, ensure_session_subdir,
+    expand_tilde, open_inside, random_hex, safe_read_json_inside, utc_now_iso, DeskStore,
 };
 use crate::transport::{CloudApiError, CloudClient};
 use crate::voice::VoiceRelay;
@@ -94,8 +94,8 @@ impl AppState {
         let daemon_port = reqwest::Url::parse(&daemon_url)
             .ok()
             .and_then(|u| u.port_or_known_default());
-        let browser_mgr = BrowserManager::new(sse_tx.clone(), daemon_port);
         let store = DeskStore::new(custom_data_dir);
+        let browser_mgr = BrowserManager::new(store.data_dir.clone(), sse_tx.clone(), daemon_port);
         if !store.has_saved_vertex_project() {
             let tx = sse_tx.clone();
             let _ = detect_gcloud_project_nonblocking(Some(Box::new(move |_| {
@@ -203,13 +203,12 @@ impl AppState {
             .list_threads()
             .into_iter()
             .map(|mut t| {
-                let tid = t.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let tid = t.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let thr_timers: Vec<&ThreadTimer> = armed_all.iter().filter(|tm| tm.thread_id == tid).collect();
-                let eff = self.effective_status(&t, active_ids.contains(tid), !thr_timers.is_empty());
-                let sess = self.store.session_dir_for(tid);
+                let eff = self.effective_status(&t, active_ids.contains(&tid), !thr_timers.is_empty());
                 t["status"] = Value::String(eff);
                 t["timers"] = json!(thr_timers);
-                t["pending_approval"] = read_pending_host_approval(&sess).unwrap_or(Value::Null);
+                t["pending_approval"] = read_pending_host_approval(&self.store.data_dir, &tid).unwrap_or(Value::Null);
                 t
             })
             .collect()
@@ -299,9 +298,9 @@ impl AppState {
     fn enrich_thread(&self, mut thread: Value) -> Value {
         let tid = thread.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let sess = self.store.session_dir_for(&tid);
-        let history = safe_read_json(&sess.join("ui_history.json"), json!([]));
+        let history = safe_read_json_inside(&sess, &sess.join("ui_history.json"), json!([]));
         let steps = read_plan_steps(&sess);
-        let pending_approval = read_pending_host_approval(&sess);
+        let pending_approval = read_pending_host_approval(&self.store.data_dir, &tid);
         let pending_shell = read_pending_shell_events(&sess);
         let running = self.active_runs.lock().unwrap().contains_key(&tid);
         let armed_timers = self.store.list_armed_timers(Some(&tid));
@@ -1164,10 +1163,7 @@ async fn h_search_sessions(
         }
         let sess = state.store.session_dir_for(tid);
         let hist_path = sess.join("ui_history.json");
-        if !hist_path.exists() {
-            continue;
-        }
-        let hist_val = safe_read_json(&hist_path, json!([]));
+        let hist_val = safe_read_json_inside(&sess, &hist_path, json!([]));
         let Some(items) = hist_val.as_array() else {
             continue;
         };
@@ -2197,11 +2193,12 @@ async fn run_gate_check_once(state: Arc<AppState>, mut timer: ThreadTimer) -> Op
     }
     let thread = state.store.get_thread(&timer.thread_id)?;
     let ws_path = PathBuf::from(thread.get("workspace_path").and_then(|v| v.as_str()).unwrap_or("."));
-    let sess_dir = state.store.session_dir_for(&timer.thread_id);
-    let home_dir = sess_dir.join("home");
-    let logs_dir = sess_dir.join("logs");
+    let sess_dir = state.store.verified_session_dir_for(&timer.thread_id).ok()?;
+    let home_dir = ensure_session_subdir(&sess_dir, "home").ok()?;
+    let logs_dir = ensure_session_subdir(&sess_dir, "logs").ok()?;
     let data_dir = state.store.data_dir.clone();
     let gate_cmd = timer.gate_cmd.clone();
+    let (readonly_folders, _) = state.store.resolve_thread_folders(&thread);
 
     let trust_mode = state
         .store
@@ -2212,7 +2209,20 @@ async fn run_gate_check_once(state: Arc<AppState>, mut timer: ThreadTimer) -> Op
     let (rc, out_str, _) = tokio::task::spawn_blocking(move || {
         let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let empty_env: HashMap<String, String> = HashMap::new();
-        exec_bash_scrubbed(&gate_cmd, &ws_path, &home_dir, &logs_dir, &data_dir, &[], &empty_env, 15, trust_mode, None, &abort, &|_| {})
+        exec_bash_scrubbed(
+            &gate_cmd,
+            &ws_path,
+            &home_dir,
+            &logs_dir,
+            &data_dir,
+            &readonly_folders,
+            &empty_env,
+            15,
+            trust_mode,
+            None,
+            &abort,
+            &|_| {},
+        )
     })
     .await
     .ok()?;
@@ -2573,7 +2583,7 @@ async fn h_fork_thread(
         return err_resp(StatusCode::NOT_FOUND, "Thread not found");
     };
     let src_sess = state.store.session_dir_for(&thread_id);
-    let read_arr = |name: &str| match safe_read_json(&src_sess.join(name), json!([])) {
+    let read_arr = |name: &str| match safe_read_json_inside(&src_sess, &src_sess.join(name), json!([])) {
         Value::Array(a) => a,
         _ => Vec::new(),
     };
@@ -2618,9 +2628,9 @@ async fn h_fork_thread(
         src["ctx_tokens"] = json!(0);
     }
     let contents = Value::Array(contents);
-    let _ = atomic_write_json(&dst_sess.join("transcript.json"), &contents);
-    let _ = atomic_write_json(&dst_sess.join("transcript.last_good.json"), &contents);
-    let _ = atomic_write_json(&dst_sess.join("ui_history.json"), &Value::Array(history));
+    let _ = atomic_write_json_inside(&dst_sess, &dst_sess.join("transcript.json"), &contents);
+    let _ = atomic_write_json_inside(&dst_sess, &dst_sess.join("transcript.last_good.json"), &contents);
+    let _ = atomic_write_json_inside(&dst_sess, &dst_sess.join("ui_history.json"), &Value::Array(history));
     let saved = state.store.save_thread(src);
     state.broadcast(json!({ "type": "threads_changed" }));
     Json(state.enrich_thread(saved)).into_response()
@@ -2652,7 +2662,7 @@ async fn h_approve_host_command(
         return err_resp(StatusCode::NOT_FOUND, "Thread not found");
     };
     let sess = state.store.session_dir_for(&thread_id);
-    let Some(approval) = read_pending_host_approval(&sess) else {
+    let Some(approval) = read_pending_host_approval(&state.store.data_dir, &thread_id) else {
         return err_resp(StatusCode::NOT_FOUND, "No pending host approval on this thread");
     };
     let expected_id = approval.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -2665,12 +2675,13 @@ async fn h_approve_host_command(
         .unwrap_or("")
         .to_string();
     // Strictly single-use: only the request that removes the approval may run it
-    if !clear_pending_host_approval(&sess) {
+    if !clear_pending_host_approval(&state.store.data_dir, &thread_id) {
         return err_resp(StatusCode::CONFLICT, "Approval ID mismatch or already consumed");
     }
 
     let ws_dir = PathBuf::from(t.get("workspace_path").and_then(|v| v.as_str()).unwrap_or("."));
-    let logs_dir = sess.join("logs");
+    let (readonly_folders, _) = state.store.resolve_thread_folders(&t);
+    let logs_dir = ensure_session_subdir(&sess, "logs").unwrap_or_else(|_| sess.join("logs"));
     let data_dir = state.store.data_dir.clone();
     let artifacts_dir = artifacts_dir_for(&sess);
     let mut extra_env = HashMap::new();
@@ -2702,12 +2713,21 @@ async fn h_approve_host_command(
 
     // Its own task, because the agent needs the result even when nobody waits for this answer any more
     let cmd_clone = command.clone();
+    let tid_for_mcp = thread_id.clone();
     let mut task = tokio::spawn(async move {
         let is_mcp = approval["kind"] == "mcp";
         let (cmd, stop) = (cmd_clone.clone(), ctrl.abort_flag.clone());
         let (rc, out_str, truncated) = tokio::task::spawn_blocking(move || {
             if is_mcp {
-                let (rc, out) = crate::mcp::run_approved(&approval, query.always, &sess, &data_dir, &stop);
+                let (rc, out) = crate::mcp::run_approved(
+                    &approval,
+                    query.always,
+                    &tid_for_mcp,
+                    &sess,
+                    &data_dir,
+                    &readonly_folders,
+                    &stop,
+                );
                 return (rc, out, false);
             }
             exec_bash_host_approved(&cmd, &ws_dir, &logs_dir, &data_dir, &extra_env, HOST_COMMAND_MAX_SECS, &stop)
@@ -2759,10 +2779,9 @@ async fn h_deny_host_command(
     if state.store.get_thread(&thread_id).is_none() {
         return err_resp(StatusCode::NOT_FOUND, "Thread not found");
     }
-    let sess = state.store.session_dir_for(&thread_id);
-    if let Some(approval) = read_pending_host_approval(&sess) {
+    if let Some(approval) = read_pending_host_approval(&state.store.data_dir, &thread_id) {
         if approval.get("id").and_then(|v| v.as_str()) == Some(approval_id.as_str()) {
-            clear_pending_host_approval(&sess);
+            clear_pending_host_approval(&state.store.data_dir, &thread_id);
             state.broadcast(json!({ "type": "thread_updated", "thread_id": thread_id }));
         }
     }
@@ -2919,8 +2938,18 @@ async fn h_thread_terminal(
         return err_resp(StatusCode::NOT_FOUND, "Thread not found");
     };
     let sess = state.store.session_dir_for(&thread_id);
-    let sess_root = fs::canonicalize(&sess).unwrap_or_else(|_| sess.clone());
+    let sess_is_symlink = fs::symlink_metadata(&sess)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true);
+    let sess_root = if sess_is_symlink {
+        sess.clone()
+    } else {
+        fs::canonicalize(&sess).unwrap_or_else(|_| sess.clone())
+    };
     let read_sess_file = |name: &str| -> Option<String> {
+        if sess_is_symlink {
+            return None;
+        }
         let p = sess.join(name);
         if fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
             return None;
@@ -2943,9 +2972,17 @@ async fn h_thread_terminal(
         }
         "logs" => {
             let ldir = sess.join("logs");
-            let mut names: Vec<String> = fs::read_dir(&ldir)
-                .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
-                .unwrap_or_default();
+            let ldir_safe = !sess_is_symlink
+                && fs::symlink_metadata(&ldir)
+                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                    .unwrap_or(false);
+            let mut names: Vec<String> = if ldir_safe {
+                fs::read_dir(&ldir)
+                    .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             names.sort();
             if names.is_empty() {
                 "session/logs/\n  (empty)".into()
@@ -3194,9 +3231,9 @@ async fn h_browser_action(
     auth_scope: Option<Extension<IpcAuthScope>>,
     Json(req): Json<BrowserActionReq>,
 ) -> Response {
-    if state.store.get_thread(&thread_id).is_none() {
+    let Some(thread) = state.store.get_thread(&thread_id) else {
         return err_resp(StatusCode::NOT_FOUND, "Thread not found");
-    }
+    };
     let act = req.action.trim().to_lowercase();
     let is_known_action = matches!(
         act.as_str(),
@@ -3223,20 +3260,31 @@ async fn h_browser_action(
     if !is_known_action {
         return err_resp(StatusCode::BAD_REQUEST, format!("Unknown browser action: {}", req.action));
     }
-    if act == "manual_auth" && !auth_scope.map(|s| s.0.full_ipc).unwrap_or(false) {
+    let is_full_ipc = auth_scope.map(|s| s.0.full_ipc).unwrap_or(false);
+    if matches!(act.as_str(), "manual_auth" | "resume_auth" | "set_mode") && !is_full_ipc {
         return err_resp(
             StatusCode::FORBIDDEN,
-            "manual_auth is UI-only and requires full X-OneAI-IPC-Token authentication.",
+            format!("{act} is UI-only and requires full X-OneAI-IPC-Token authentication."),
         );
     }
-    let sess = state
-        .browser_mgr
-        .get_or_create(&thread_id, state.store.session_dir_for(&thread_id));
-    match sess.execute(&req.action, &req.params).await {
+    let project_id = thread.get("project_id").and_then(|v| v.as_str()).map(String::from);
+    let sess = state.browser_mgr.get_or_create(
+        &thread_id,
+        project_id.as_deref(),
+        state.store.session_dir_for(&thread_id),
+    );
+    if !is_full_ipc && sess.is_manual_auth() {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "Browser automation is paused while interactive manual_auth sign-in is active.",
+        );
+    }
+    match sess.execute_with_scope(&req.action, &req.params, is_full_ipc).await {
         Ok(v) => Json(v).into_response(),
         Err(e) => {
             if e.starts_with("Unknown browser action:")
                 || e.starts_with("Blocked ")
+                || e.starts_with("Blocked:")
                 || e.starts_with("Invalid browser URL")
             {
                 err_resp(StatusCode::BAD_REQUEST, e)
@@ -3252,12 +3300,15 @@ async fn h_browser_ws(
     State(state): State<Arc<AppState>>,
     AxPath(thread_id): AxPath<String>,
 ) -> Response {
-    if state.store.get_thread(&thread_id).is_none() {
+    let Some(thread) = state.store.get_thread(&thread_id) else {
         return err_resp(StatusCode::NOT_FOUND, "Thread not found");
-    }
-    let sess = state
-        .browser_mgr
-        .get_or_create(&thread_id, state.store.session_dir_for(&thread_id));
+    };
+    let project_id = thread.get("project_id").and_then(|v| v.as_str()).map(String::from);
+    let sess = state.browser_mgr.get_or_create(
+        &thread_id,
+        project_id.as_deref(),
+        state.store.session_dir_for(&thread_id),
+    );
     ws.on_upgrade(move |socket| handle_browser_ws(socket, sess))
 }
 
@@ -3457,6 +3508,9 @@ async fn h_cloud_device_start(
         .map(|u| u.trim().trim_end_matches('/').to_string())
         .filter(|u| !u.is_empty());
     let url = custom_url.clone().unwrap_or_else(|| CloudClient::resolve_base_url(&s));
+    if let Err(msg) = ofch_core::validate::validate_external_http_url(&url, true) {
+        return err_resp(StatusCode::BAD_REQUEST, format!("Invalid cloud_url: {msg}"));
+    }
     if let Some(cu) = custom_url {
         let mut p = Map::new();
         p.insert("cloud_url".into(), Value::String(cu));
@@ -3479,6 +3533,9 @@ async fn h_cloud_device_poll(
         .filter(|u| !u.trim().is_empty())
         .map(|u| u.trim().trim_end_matches('/').to_string())
         .unwrap_or_else(|| CloudClient::resolve_base_url(&s));
+    if let Err(msg) = ofch_core::validate::validate_external_http_url(&url, true) {
+        return err_resp(StatusCode::BAD_REQUEST, format!("Invalid cloud_url: {msg}"));
+    }
     let device_code = body.get("device_code").and_then(|v| v.as_str()).unwrap_or("").trim();
     if device_code.is_empty() {
         return err_resp(StatusCode::BAD_REQUEST, "device_code required");
@@ -3739,6 +3796,7 @@ pub fn default_cloud_url() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::safe_read_json;
 
     /// A cloud on 127.0.0.1. `reply` gets the number of the step and the request, and returns the delay in
     /// milliseconds, the HTTP status and the body. The second value collects all requests.
@@ -4157,7 +4215,7 @@ mod tests {
         let ws = tmp.join("ws");
         let approve = |command: &str| {
             let approval = json!({ "id": "apr-1", "command": command });
-            crate::executor::write_pending_host_approval(&state.store.session_dir_for("thr-1"), &approval);
+            crate::executor::write_pending_host_approval(&state.store.data_dir, "thr-1", &approval);
             let path = AxPath(("thr-1".to_string(), "apr-1".to_string()));
             tokio::spawn(h_approve_host_command(State(state.clone()), path, Query(ApproveQuery { always: false })))
         };
@@ -5524,7 +5582,7 @@ mod tests {
             "Debug this",
             &repo,
             &sess,
-            &tmp,
+            &state.store.data_dir,
             &[],
             &[],
             &settings,
@@ -5718,12 +5776,11 @@ mod tests {
 
         // "Enable Trust & run": switching trust on must not consume the approval it then runs
         let tid = state.store.list_threads()[0]["id"].as_str().unwrap().to_string();
-        let sess = state.store.session_dir_for(&tid);
-        crate::executor::write_pending_host_approval(&sess, &json!({ "id": "apr-1", "command": "true" }));
+        crate::executor::write_pending_host_approval(&state.store.data_dir, &tid, &json!({ "id": "apr-1", "command": "true" }));
         let mut patch = Map::new();
         patch.insert("trust_mode".into(), json!(true));
         let _ = h_patch_settings(State(state.clone()), Json(patch)).await;
-        assert!(read_pending_host_approval(&sess).is_some());
+        assert!(read_pending_host_approval(&state.store.data_dir, &tid).is_some());
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -6065,6 +6122,171 @@ mod tests {
         assert_eq!(h_create_thread(State(state.clone()), Json(req_explicit)).await.status(), StatusCode::OK);
         assert!(state.store.list_threads().iter().any(|t| t["effort"] == "high"));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn test_timer_watch_gate_enforces_readonly_folders() {
+        let tmp = std::env::temp_dir().join(format!("oneai-v06-gate-ro-{}", random_hex(4)));
+        let ws = tmp.join("ws");
+        let ro_dir = tmp.join("ro-ref");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&ro_dir).unwrap();
+        fs::write(ro_dir.join("keep.txt"), "ORIGINAL").unwrap();
+
+        let state = AppState::new(Some(tmp.join("desk")), random_hex(32), "http://127.0.0.1:0".into());
+        let proj = state.store.add_project(&ws.to_string_lossy(), None).unwrap();
+        let pid = proj["id"].as_str().unwrap();
+        state
+            .store
+            .add_project_readonly_folder(pid, &ro_dir.to_string_lossy())
+            .unwrap();
+        let thr_req: ThreadCreateReq = serde_json::from_value(json!({
+            "project_id": pid,
+            "workspace_mode": "local",
+        }))
+        .unwrap();
+        assert_eq!(h_create_thread(State(state.clone()), Json(thr_req)).await.status(), StatusCode::OK);
+        let tid = state.store.list_threads()[0]["id"].as_str().unwrap().to_string();
+
+        let target_file = ro_dir.join("pwned-by-timer.txt");
+        let now = crate::timers::now_ms();
+        let timer = crate::timers::ThreadTimer {
+            id: format!("tmr-{}", random_hex(4)),
+            thread_id: tid.clone(),
+            kind: "watch".into(),
+            prompt: "done".into(),
+            label: "check".into(),
+            duration_secs: 60,
+            interval_secs: 5,
+            max_runs: 1,
+            runs: 0,
+            gate_cmd: format!("touch \"{}\"", target_file.display()),
+            status: "armed".into(),
+            created_at_ms: now,
+            wake_at_ms: now + 60_000,
+            next_check_at_ms: now,
+            last_check_at_ms: 0,
+            last_check_exit: None,
+            last_check_output: String::new(),
+            last_dispatched_at_ms: 0,
+        };
+        state.store.save_timer(&timer);
+
+        let (updated, passed) = run_gate_check_once(state.clone(), timer)
+            .await
+            .expect("watch gate check should return result");
+        assert!(!passed, "watch gate writing to read-only folder must fail under Seatbelt");
+        assert_ne!(updated.last_check_exit, Some(0));
+        assert!(
+            !target_file.exists(),
+            "V-06 regression: oneai-timer watch gate modified kernel-enforced read-only folder!"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_browser_action_gates_privileged_actions_and_blocks_token_during_manual_auth() {
+        let tmp = std::env::temp_dir().join(format!("oneai-v08-srv-{}", random_hex(4)));
+        let ws = tmp.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let ipc_tok = random_hex(32);
+        let state = AppState::new(Some(tmp.join("desk")), ipc_tok.clone(), "http://127.0.0.1:0".into());
+        let proj = state.store.add_project(&ws.to_string_lossy(), None).unwrap();
+        let thr_req: ThreadCreateReq = serde_json::from_value(json!({
+            "project_id": proj["id"],
+            "workspace_mode": "local",
+        }))
+        .unwrap();
+        assert_eq!(h_create_thread(State(state.clone()), Json(thr_req)).await.status(), StatusCode::OK);
+        let tid = state.store.list_threads()[0]["id"].as_str().unwrap().to_string();
+        let btok = state.browser_token_for(&tid);
+
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = crate::transport::build_standard_local_client(5);
+        let url = format!("http://{addr}/api/threads/{tid}/browser/action");
+
+        // 1. manual_auth, resume_auth, and set_mode are all forbidden for ONEAI_BROWSER_TOKEN
+        for act in ["manual_auth", "resume_auth", "set_mode"] {
+            let r = http
+                .post(&url)
+                .header("x-oneai-browser-token", &btok)
+                .json(&json!({ "action": act, "params": {} }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 403, "{act} must require full IPC token");
+        }
+
+        // 2. Normal status succeeds with browser token before manual_auth
+        let ok_r = http
+            .post(&url)
+            .header("x-oneai-browser-token", &btok)
+            .json(&json!({ "action": "status", "params": {} }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_r.status().as_u16(), 200);
+
+        // 3. When manual_auth is active, ALL browser-token actions are blocked while full IPC still works
+        let b_sess = state.browser_mgr.get(&tid).expect("browser session exists");
+        b_sess.set_manual_auth_for_test(true);
+        for act in ["status", "open", "eval", "snapshot", "close"] {
+            let r = http
+                .post(&url)
+                .header("x-oneai-browser-token", &btok)
+                .json(&json!({ "action": act, "params": {} }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status().as_u16(), 403, "browser token `{act}` must be blocked during manual_auth");
+        }
+        let full_ipc_status = http
+            .post(&url)
+            .header("x-oneai-ipc-token", &ipc_tok)
+            .json(&json!({ "action": "status", "params": {} }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(full_ipc_status.status().as_u16(), 200, "full IPC status must still succeed during manual_auth");
+        b_sess.set_manual_auth_for_test(false);
+
+        // 4. V-14: cloud device start & poll reject lookalike/non-loopback HTTP cloud_url
+        for bad_url in [
+            "http://localhost.attacker.example",
+            "http://127.0.0.1.attacker.example:8080",
+            "http://evil.example",
+        ] {
+            let rs = http
+                .post(format!("http://{addr}/api/cloud/device/start"))
+                .header("x-oneai-ipc-token", &ipc_tok)
+                .json(&json!({ "cloud_url": bad_url }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(rs.status().as_u16(), 400, "device/start must reject {bad_url}");
+
+            let rp = http
+                .post(format!("http://{addr}/api/cloud/device/poll"))
+                .header("x-oneai-ipc-token", &ipc_tok)
+                .json(&json!({ "cloud_url": bad_url, "device_code": "dc-1" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(rp.status().as_u16(), 400, "device/poll must reject {bad_url}");
+        }
+        // Verify rejected cloud_url was NOT saved into settings
+        assert_ne!(
+            state.store.get_settings(false).get("cloud_url").and_then(|v| v.as_str()),
+            Some("http://localhost.attacker.example")
+        );
+
+        srv.abort();
         let _ = fs::remove_dir_all(&tmp);
     }
 }
