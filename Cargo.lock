@@ -2478,6 +2478,7 @@ version = "0.6.17"
 dependencies = [
  "hex",
  "hmac",
+ "libc",
  "rand 0.8.8",
  "regex-lite",
  "reqwest 0.12.28",

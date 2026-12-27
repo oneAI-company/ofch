@@ -18,5 +18,6 @@ pub mod provider;
 pub mod rules;
 pub mod sandbox;
 pub mod signing;
+pub mod skills;
 pub mod themes;
 pub mod validate;
