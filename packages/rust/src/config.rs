@@ -1834,29 +1834,16 @@ pub fn undo_files(cwd: &Path, wrap: &[String], plan: &UndoPlan) -> Result<(), St
 
 // --- `.agents/skills/` Progressive Discovery ---
 pub fn discover_skills(cwd: &Path) -> Vec<Value> {
-    let mut skills = Vec::new();
-    for root in [cwd.join(".agents").join("skills"), cwd.join(".claude").join("skills")] {
-        let Ok(entries) = fs::read_dir(&root) else { continue; };
-        for e in entries.flatten() {
-            let skill_md = e.path().join("SKILL.md");
-            if !skill_md.is_file() { continue; }
-            let name = e.file_name().to_string_lossy().to_string();
-            let desc = fs::read_to_string(&skill_md)
-                .ok()
-                .and_then(|raw| {
-                    raw.lines()
-                        .find(|l| l.trim_start().starts_with("description:"))
-                        .map(|l| l.trim_start().trim_start_matches("description:").trim().trim_matches('"').to_string())
-                })
-                .unwrap_or_default();
-            skills.push(json!({
-                "name": name,
-                "description": desc,
-                "path": skill_md.display().to_string(),
-            }));
-        }
-    }
-    skills
+    ofch_core::skills::discover_workspace_skills(cwd)
+        .into_iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "description": s.description,
+                "path": s.path,
+            })
+        })
+        .collect()
 }
 
 /// Fast workspace file indexer for `@file` fuzzy picker (includes `.gitignore`d files like `logs/`, skipping heavy build/vcs dirs).
@@ -2314,6 +2301,71 @@ mod snapshot_tests {
             );
             assert_eq!(fs::read_to_string(&victim).unwrap(), r#"{"keep":true}"#);
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn discover_skills_blocks_symlinks_bounds_reads_and_redacts_secrets() {
+        let tmp = env::temp_dir().join(format!("ofch-cli-skills-{}-{:x}", std::process::id(), rand::random::<u32>()));
+        let ws = tmp.join("ws");
+        let outside = tmp.join("outside");
+        fs::create_dir_all(ws.join(".agents/skills/normal")).unwrap();
+        fs::create_dir_all(ws.join(".agents/skills/escaped-file")).unwrap();
+        fs::create_dir_all(ws.join(".claude/skills/secret-skill")).unwrap();
+        fs::create_dir_all(ws.join(".claude/skills/huge-skill")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        fs::write(
+            ws.join(".agents/skills/normal/SKILL.md"),
+            "---\nname: normal\ndescription: Normal workspace skill\n---\nbody\n",
+        )
+        .unwrap();
+
+        let secret = format!("{}{}", "sk-ant-", "x".repeat(28));
+        fs::write(
+            ws.join(".claude/skills/secret-skill/SKILL.md"),
+            format!("---\nname: secret-skill\ndescription: Token is {secret}\n---\n"),
+        )
+        .unwrap();
+
+        let mut huge = format!("---\nname: huge-skill\ndescription: {}\n---\n", "b".repeat(400));
+        huge.push_str(&"y".repeat(2 * 1024 * 1024));
+        fs::write(ws.join(".claude/skills/huge-skill/SKILL.md"), huge).unwrap();
+
+        fs::write(
+            outside.join("SKILL.md"),
+            "---\nname: escaped\ndescription: OUTSIDE_SECRET_SHOULD_NEVER_LEAK\n---\n",
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.join("SKILL.md"), ws.join(".agents/skills/escaped-file/SKILL.md")).unwrap();
+            std::os::unix::fs::symlink(&outside, ws.join(".agents/skills/escaped-dir")).unwrap();
+        }
+
+        let skills = discover_skills(&ws);
+        let by_name: BTreeMap<String, &Value> = skills
+            .iter()
+            .filter_map(|v| v["name"].as_str().map(|n| (n.to_string(), v)))
+            .collect();
+
+        assert_eq!(by_name.get("normal").and_then(|v| v["description"].as_str()), Some("Normal workspace skill"));
+        assert!(!by_name.contains_key("escaped"), "symlink escape outside workspace must be rejected: {skills:?}");
+
+        let secret_desc = by_name
+            .get("secret-skill")
+            .and_then(|v| v["description"].as_str())
+            .expect("secret-skill should load with redacted description");
+        assert!(!secret_desc.contains(&secret), "raw secret must never be returned: {secret_desc}");
+        assert!(secret_desc.contains("[REDACTED_SECRET]"), "expected redaction marker: {secret_desc}");
+
+        let huge_desc = by_name
+            .get("huge-skill")
+            .and_then(|v| v["description"].as_str())
+            .expect("huge-skill should load bounded");
+        assert_eq!(huge_desc.chars().count(), ofch_core::skills::MAX_SKILL_DESC_CHARS);
 
         let _ = fs::remove_dir_all(&tmp);
     }

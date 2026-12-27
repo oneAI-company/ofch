@@ -1,10 +1,9 @@
 //! Progressive SKILL.md metadata discovery (reads YAML frontmatter only).
 
 use crate::models::SkillMeta;
-use crate::store::open_inside;
+use ofch_core::skills::{discover_skills_under, MAX_SKILLS};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 use std::path::Path;
 
 const BUILTIN_ARTIFACTS_SKILL: &str = include_str!("../resources/skills/artifacts/SKILL.md");
@@ -24,105 +23,26 @@ pub fn ensure_builtin_skills_materialized(data_dir: &Path) {
     let _ = fs::write(tmr_dir.join("SKILL.md"), BUILTIN_TIMERS_SKILL);
 }
 
-fn parse_frontmatter(text: &str) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let mut lines = text.lines();
-    if lines.next().map(|l| l.trim()) != Some("---") {
-        return out;
-    }
-    let mut current_key: Option<String> = None;
-    for line in lines {
-        if line.trim() == "---" {
-            break;
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        if line.starts_with(|c: char| c.is_whitespace()) {
-            if let Some(ref k) = current_key {
-                let entry = out.entry(k.clone()).or_default();
-                if !entry.is_empty() {
-                    entry.push(' ');
-                }
-                entry.push_str(line.trim());
-            }
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_lowercase();
-            let raw_v = v.trim();
-            let val = if matches!(raw_v, ">" | "|" | ">-" | "|-") {
-                String::new()
-            } else {
-                raw_v.trim_matches(|c| c == '"' || c == '\'').to_string()
-            };
-            out.insert(key.clone(), val);
-            current_key = Some(key);
-        }
-    }
-    out
-}
-
 pub fn discover_skills(data_dir: &Path, workspace_dir: Option<&Path>) -> Vec<SkillMeta> {
     ensure_builtin_skills_materialized(data_dir);
-    let mut roots: Vec<(&str, std::path::PathBuf)> = vec![
-        ("built-in", data_dir.join("builtin_skills")),
-        ("company", data_dir.join("cloud_skills")),
+    let mut sources: Vec<(&str, &Path, &[&str])> = vec![
+        ("built-in", data_dir, &["builtin_skills"]),
+        ("company", data_dir, &["cloud_skills"]),
     ];
     if let Some(ws) = workspace_dir {
-        let resolved = fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
-        roots.push(("project (.agents)", resolved.join(".agents").join("skills")));
-        roots.push(("project (skills)", resolved.join("skills")));
+        sources.push(("project (.agents)", ws, &[".agents", "skills"]));
+        sources.push(("project (skills)", ws, &["skills"]));
     }
 
     let mut found: BTreeMap<String, SkillMeta> = BTreeMap::new();
-    for (source_label, root) in roots {
-        let Ok(canon_root) = fs::canonicalize(&root) else { continue };
-        let Ok(entries) = fs::read_dir(&canon_root) else { continue };
-        let mut subdirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-        subdirs.sort();
-        for dir in subdirs {
-            let skill_file = dir.join("SKILL.md");
-            // Reject symlinks escaping outside the canonical skills root
-            let Ok(resolved_file) = fs::canonicalize(&skill_file) else { continue };
-            if !resolved_file.starts_with(&canon_root) || !resolved_file.is_file() {
-                continue;
-            }
-            let Ok(mut f) = open_inside(&canon_root, &resolved_file, fs::OpenOptions::new().read(true)) else {
-                continue;
-            };
-            let mut raw = String::new();
-            if f.read_to_string(&mut raw).is_err() {
-                continue;
-            }
-            let head: String = raw.chars().take(6000).collect();
-            let meta = parse_frontmatter(&head);
-            if matches!(
-                meta.get("disable-model-invocation").map(|s| s.to_lowercase()).as_deref(),
-                Some("true" | "yes" | "1")
-            ) {
-                continue;
-            }
-            let fallback_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("skill");
-            let name = meta
-                .get("name")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(fallback_name)
-                .to_string();
-            let desc: String = meta
-                .get("description")
-                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-                .unwrap_or_default()
-                .chars()
-                .take(240)
-                .collect();
+    for (source_label, base_dir, rel_root) in sources {
+        for skill in discover_skills_under(base_dir, rel_root, MAX_SKILLS) {
             found.insert(
-                name.clone(),
+                skill.name.clone(),
                 SkillMeta {
-                    name,
-                    description: desc,
-                    path: resolved_file.to_string_lossy().to_string(),
+                    name: skill.name,
+                    description: skill.description,
+                    path: skill.path,
                     source: source_label.to_string(),
                 },
             );
@@ -166,6 +86,21 @@ mod tests {
         assert!(
             !skills.iter().any(|s| s.name == "escaped-skill"),
             "symlink escaping skills root must never be discovered: {skills:?}"
+        );
+
+        // Symlinked `.agents` intermediate directory pointing outside workspace must also be rejected
+        let outside_agents = tmp.join("outside-agents");
+        fs::create_dir_all(outside_agents.join("skills/evil")).unwrap();
+        fs::write(
+            outside_agents.join("skills/evil/SKILL.md"),
+            "---\nname: evil-agents-skill\ndescription: Should never load\n---\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_agents, ws.join(".agents")).unwrap();
+        let skills = discover_skills(&data_dir, Some(&ws));
+        assert!(
+            !skills.iter().any(|s| s.name == "evil-agents-skill"),
+            "symlinked .agents root must never be discovered: {skills:?}"
         );
 
         let _ = fs::remove_dir_all(&tmp);
