@@ -25,7 +25,7 @@ use ofch_core::images::read_image;
 use ofch_core::mcp::Launch;
 use ofch_core::mcp_host::{Change, McpHost};
 use ofch_core::provider::summarize_org_providers;
-use ofch_core::rules::discover_project_rules;
+use ofch_core::rules::{add_referenced_files, discover_project_rules, discover_referenced_files};
 use ofch_core::sandbox::{detect_sandbox_credential_denial, linux_sandbox_problem, redact_secrets, sandbox_available};
 use ofch_core::validate::{
     validate_aws_region, validate_external_http_url, validate_gcp_project_id,
@@ -1391,6 +1391,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
     if let Some(meta) = workspace_meta.as_object_mut() {
         discover_project_rules(&opts.workspace).add_to(meta);
     }
+    let referenced_files = discover_referenced_files(&opts.workspace, prompt);
     // Without a person at the terminal nobody can allow a blocked command
     let can_ask = !opts.exec_mode && !opts.json_mode && io::stdin().is_terminal() && io::stderr().is_terminal();
     // Without a sandbox and without questions nothing would protect the user's keys (all platforms)
@@ -1472,6 +1473,15 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         }
         state.total_turns += 1;
         let req_path = "/api/v1/agent/step";
+        let turn_workspace_meta = if turn == 1 && !referenced_files.is_empty() {
+            let mut m = workspace_meta.clone();
+            if let Some(obj) = m.as_object_mut() {
+                add_referenced_files(obj, &referenced_files);
+            }
+            m
+        } else {
+            workspace_meta.clone()
+        };
         let payload = json!({
             "org_id": org_id,
             "thread_id": state.id,
@@ -1483,7 +1493,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
             "prompt": prompt,
             "contents": state.contents,
             "turn_state": state.turn_state,
-            "workspace_meta": workspace_meta,
+            "workspace_meta": turn_workspace_meta,
             "last_tool": last_tool,
             "spent_usd": state.spent_usd,
             "max_cost_usd": opts.max_cost,

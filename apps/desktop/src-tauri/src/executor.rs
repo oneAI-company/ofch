@@ -1828,6 +1828,7 @@ pub async fn run_thin_turn_loop(
     let wrap = sandbox_wrap(data_dir, readonly_folders, control.trust_mode());
     let git_freshness = get_git_freshness(&ws, &wrap);
     let project_rules = ofch_core::rules::discover_project_rules(&ws);
+    let mut pending_referenced_files = ofch_core::rules::discover_referenced_files(&ws, prompt);
     let ro_paths_str: Vec<String> = readonly_folders
         .iter()
         .map(|p| p.to_string_lossy().to_string())
@@ -2048,6 +2049,8 @@ pub async fn run_thin_turn_loop(
             }
             ui_history.push(steer_hist);
             let _ = atomic_write_json_inside(&sess, &history_path, &Value::Array(ui_history.clone()));
+            let steer_text = steers.join("\n");
+            pending_referenced_files = ofch_core::rules::discover_referenced_files(&ws, &steer_text);
         }
 
         local_turns += 1;
@@ -2095,6 +2098,8 @@ pub async fn run_thin_turn_loop(
 
         if let Some(meta) = step_payload["workspace_meta"].as_object_mut() {
             project_rules.add_to(meta);
+            let refs = std::mem::take(&mut pending_referenced_files);
+            ofch_core::rules::add_referenced_files(meta, &refs);
         }
 
         let stopped = async {

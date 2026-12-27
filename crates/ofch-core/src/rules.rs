@@ -13,6 +13,176 @@ const MAX_FILE_CHARS: usize = 24_000;
 const MAX_TOTAL_CHARS: usize = 40_000;
 const MAX_SCOPED: usize = 40;
 
+const MAX_REFERENCED_FILES: usize = 3;
+const MAX_REFERENCED_TOTAL_CHARS: usize = 4_000;
+const MAX_REFERENCED_FILE_BYTES: u64 = 256 * 1024;
+const ALLOWED_REFERENCED_EXTS: &[&str] = &[
+    "md", "markdown", "mdx", "txt", "rst", "adoc", "org", "json", "yaml", "yml", "toml", "xml",
+    "csv", "sql", "py", "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "go", "java", "kt", "swift",
+    "c", "h", "cpp", "hpp", "cs", "rb", "php", "sh", "bash", "zsh", "html", "css", "scss", "vue",
+    "svelte", "graphql", "proto", "tf", "hcl",
+];
+const BLOCKED_PATH_COMPONENTS: &[&str] = &[".git", ".ssh", ".aws", ".gnupg"];
+const BLOCKED_NAME_SUBSTRINGS: &[&str] = &[
+    "secret",
+    "credential",
+    "password",
+    "token",
+    "private_key",
+    "id_rsa",
+    "id_ed25519",
+    "service-account",
+    "service_account",
+    "keychain",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+];
+
+/// A workspace text file explicitly named in the user's message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReferencedFile {
+    pub path: String,
+    pub text: String,
+    pub truncated: bool,
+}
+
+/// Add referenced workspace files to `workspace_meta` when any were found.
+pub fn add_referenced_files(meta: &mut Map<String, Value>, files: &[ReferencedFile]) {
+    if files.is_empty() {
+        return;
+    }
+    let items: Vec<Value> = files
+        .iter()
+        .map(|f| json!({ "path": f.path, "text": f.text, "truncated": f.truncated }))
+        .collect();
+    meta.insert("referenced_files".into(), Value::Array(items));
+}
+
+fn is_safe_referenced_path(rel: &Path) -> bool {
+    for comp in rel.components() {
+        let std::path::Component::Normal(os) = comp else { continue };
+        let low = os.to_string_lossy().to_ascii_lowercase();
+        if low == ".env" || low.starts_with(".env.") || BLOCKED_PATH_COMPONENTS.contains(&low.as_str()) {
+            return false;
+        }
+    }
+    let Some(name) = rel.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else {
+        return false;
+    };
+    if name == ".env" || name.starts_with(".env.") {
+        return false;
+    }
+    if BLOCKED_NAME_SUBSTRINGS.iter().any(|s| name.contains(s)) {
+        return false;
+    }
+    let Some(ext) = rel.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()) else {
+        return false;
+    };
+    ALLOWED_REFERENCED_EXTS.contains(&ext.as_str())
+}
+
+fn extract_candidate_paths(prompt: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in prompt.split_whitespace() {
+        let mut trimmed = raw;
+        loop {
+            let next = trimmed
+                .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'))
+                .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
+            if next == trimmed {
+                break;
+            }
+            trimmed = next;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let low = trimmed.to_ascii_lowercase();
+        if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("file://") || low.starts_with("mailto:") {
+            continue;
+        }
+        let cleaned = trimmed.strip_prefix('@').unwrap_or(trimmed);
+        // Ignore email addresses (an '@' remaining inside the token)
+        if cleaned.contains('@') {
+            continue;
+        }
+        let cleaned = cleaned.strip_prefix("./").unwrap_or(cleaned);
+        if cleaned.is_empty() || !cleaned.contains('.') {
+            continue;
+        }
+        out.push(cleaned.to_string());
+    }
+    out
+}
+
+/// Finds up to `MAX_REFERENCED_FILES` workspace text files explicitly named in `prompt`.
+///
+/// Only regular, non-binary files inside `cwd` (after resolving symlinks) with safe text extensions
+/// are read, secrets are redacted, and total output is capped at `MAX_REFERENCED_TOTAL_CHARS`.
+pub fn discover_referenced_files(cwd: &Path, prompt: &str) -> Vec<ReferencedFile> {
+    if prompt.trim().is_empty() {
+        return Vec::new();
+    }
+    let Ok(cwd_canon) = fs::canonicalize(cwd) else {
+        return Vec::new();
+    };
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut chars_left = MAX_REFERENCED_TOTAL_CHARS;
+    let mut found = Vec::new();
+
+    for cand in extract_candidate_paths(prompt) {
+        if found.len() >= MAX_REFERENCED_FILES || chars_left == 0 {
+            break;
+        }
+        let cand_path = Path::new(&cand);
+        let target = if cand_path.is_absolute() {
+            cand_path.to_path_buf()
+        } else {
+            cwd_canon.join(cand_path)
+        };
+        let Ok(real) = fs::canonicalize(&target) else {
+            continue;
+        };
+        if !real.starts_with(&cwd_canon) || !seen.insert(real.clone()) {
+            continue;
+        }
+        let Ok(rel) = real.strip_prefix(&cwd_canon) else {
+            continue;
+        };
+        if !is_safe_referenced_path(rel) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&real) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_REFERENCED_FILE_BYTES {
+            continue;
+        }
+        let Ok(raw) = fs::read(&real) else {
+            continue;
+        };
+        if raw.iter().take(4096).any(|&b| b == 0) {
+            continue;
+        }
+        let text = redact_secrets(String::from_utf8_lossy(&raw).trim());
+        if text.is_empty() {
+            continue;
+        }
+        let shown: String = text.chars().take(chars_left).collect();
+        let count = shown.chars().count();
+        chars_left = chars_left.saturating_sub(count);
+        let truncated = text.chars().nth(count).is_some();
+        let shown_path = rel.to_string_lossy().replace('\\', "/");
+        found.push(ReferencedFile {
+            path: shown_path,
+            text: shown,
+            truncated,
+        });
+    }
+    found
+}
+
 #[derive(Debug, PartialEq)]
 pub struct RuleDoc {
     pub path: String,
@@ -285,5 +455,57 @@ mod tests {
         assert_eq!(split_frontmatter("---\npaths: a, b\nother: c\n---\nx").0, ["a", "b"]);
         assert_eq!(split_frontmatter("---\ntitle: a\n---\nx"), (vec![], "x"));
         assert_eq!(split_frontmatter("---\nno end"), (vec![], "---\nno end"));
+    }
+
+    #[test]
+    fn referenced_files_reads_named_specs_and_blocks_sensitive_files() {
+        let secret_val = format!("KEY={}{}", "sk-ant-", "x".repeat(30));
+        let r = Repo::new(&[
+            ("docs/plan.md", "# Migration Plan\n1. Update auth\n"),
+            ("SPEC.md", &secret_val),
+            (".env", "API_KEY=nope"),
+            ("config/secrets.json", "{\"key\": \"nope\"}"),
+            ("credentials.yaml", "pass: nope"),
+            ("bin/data.md", "abc\0def"),
+        ]);
+        let found = discover_referenced_files(
+            &r.0,
+            "Read @docs/plan.md, `SPEC.md`, .env, config/secrets.json, credentials.yaml, bin/data.md and https://example.com/plan.md.",
+        );
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].path, "docs/plan.md");
+        assert!(found[0].text.contains("# Migration Plan"));
+        assert!(!found[0].truncated);
+        assert_eq!(found[1].path, "SPEC.md");
+        assert_eq!(found[1].text, "KEY=[REDACTED_SECRET]");
+    }
+
+    #[test]
+    fn referenced_files_caps_count_chars_and_deduplicates() {
+        let r = Repo::new(&[
+            ("a.md", &"a".repeat(3_000)),
+            ("b.md", &"b".repeat(2_000)),
+            ("c.md", "ccc"),
+            ("d.md", "ddd"),
+        ]);
+        let found = discover_referenced_files(&r.0, "read a.md ./a.md b.md c.md d.md");
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].path, "a.md");
+        assert_eq!(found[0].text.chars().count(), 3_000);
+        assert!(!found[0].truncated);
+        assert_eq!(found[1].path, "b.md");
+        assert_eq!(found[1].text.chars().count(), 1_000);
+        assert!(found[1].truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn referenced_files_blocks_symlink_escape() {
+        let outside = Repo::new(&[("outside.md", "TOP SECRET")]);
+        let r = Repo::new(&[("plan.md", "safe plan")]);
+        std::os::unix::fs::symlink(outside.0.join("outside.md"), r.0.join("leak.md")).unwrap();
+        let found = discover_referenced_files(&r.0, "read leak.md and plan.md");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, "plan.md");
     }
 }
