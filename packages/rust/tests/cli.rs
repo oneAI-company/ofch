@@ -413,6 +413,21 @@ fn wrong_flags_stop_before_anything_runs() {
     assert!(sent["workspace_meta"]["workspace_dir"].as_str().unwrap().ends_with("/project/sub"));
 }
 
+#[test]
+fn turn1_sends_referenced_files_once_and_omits_them_on_turn2() {
+    let s = Setup::new(vec![calls(&[bash("echo ok")]), answer("Done.")]);
+    fs::create_dir_all(s.dir.join("project/docs")).unwrap();
+    fs::write(s.dir.join("project/docs/plan.md"), "# Plan\nImplement feature X.\n").unwrap();
+    assert!(s.run(&["exec", "read docs/plan.md and implement it"]).status.success());
+    let reqs = s.requests();
+    assert_eq!(reqs.len(), 2);
+    let refs1 = reqs[0]["workspace_meta"]["referenced_files"].as_array().expect("turn 1 referenced_files");
+    assert_eq!(refs1.len(), 1);
+    assert_eq!(refs1[0]["path"].as_str(), Some("docs/plan.md"));
+    assert!(refs1[0]["text"].as_str().unwrap().contains("Implement feature X."));
+    assert!(reqs[1]["workspace_meta"].get("referenced_files").is_none());
+}
+
 /// What a terminal does for Ctrl+C: the signal goes to the program and everything it started.
 fn ctrl_c(pid: u32) {
     assert!(Command::new("/bin/kill").args(["-INT", "--", &format!("-{pid}")]).status().unwrap().success());
