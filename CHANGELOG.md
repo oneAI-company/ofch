@@ -2,6 +2,11 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.6.17
+
+- Preview named workspace files on turn one in CLI & Desktop
+- Keep secrets, env files, and outside links safely excluded
+
 ## 0.6.16
 
 - New desktop threads start on the latest default branch
