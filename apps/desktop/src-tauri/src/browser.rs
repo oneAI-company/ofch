@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -152,13 +153,108 @@ fn spawn_with_pipe(cmd: &mut Command) -> std::io::Result<(Child, UnixStream)> {
     Ok((cmd.spawn()?, ours))
 }
 
-/// Strictly validate and normalize browser navigation targets so the unsandboxed Chrome
-/// process can NEVER be used as a Seatbelt escape (blocks `file://`, `chrome://`, `data:`,
-/// `javascript:`, cloud metadata endpoints, and the Harness's own local daemon port).
-pub fn validate_navigation_url(raw: &str, blocked_daemon_port: Option<u16>) -> Result<String, String> {
+/// Returns `true` if `ip` is a cloud metadata or link-local address
+/// (including IPv4-mapped, IPv4-compatible, and NAT64 IPv6 representations).
+fn is_blocked_metadata_or_link_local_ip(ip: IpAddr) -> bool {
+    if let Some(v4) = ofch_core::validate::unwrap_mapped_ipv4(ip) {
+        // IPv4 link-local (169.254.0.0/16 — AWS/GCP/Azure/DO/Oracle IMDS) and Alibaba Cloud IMDS
+        return v4.is_link_local() || v4 == Ipv4Addr::new(100, 100, 100, 200);
+    }
+    if let IpAddr::V6(v6) = ip {
+        let segs = v6.segments();
+        // IPv6 link-local (fe80::/10) and AWS IPv6 IMDS (fd00:ec2::254)
+        let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+        return (segs[0] & 0xffc0) == 0xfe80 || is_aws_imds_v6;
+    }
+    false
+}
+
+/// Returns `true` if `ip` is loopback or unspecified (including `0.0.0.0/8` and
+/// IPv4-mapped / IPv4-compatible / NAT64 IPv6 representations).
+fn is_loopback_or_unspecified_ip(ip: IpAddr) -> bool {
+    if let Some(v4) = ofch_core::validate::unwrap_mapped_ipv4(ip) {
+        return v4.is_loopback() || v4.is_unspecified() || v4.octets()[0] == 0;
+    }
+    if let IpAddr::V6(v6) = ip {
+        return v6.is_loopback() || v6.is_unspecified();
+    }
+    false
+}
+
+fn check_resolved_ips(
+    ips: &[IpAddr],
+    explicit_localhost: bool,
+    port: Option<u16>,
+    blocked_daemon_port: Option<u16>,
+) -> Result<(), String> {
+    for &ip in ips {
+        if is_blocked_metadata_or_link_local_ip(ip) {
+            return Err("Blocked navigation to cloud metadata / link-local address.".into());
+        }
+        if is_loopback_or_unspecified_ip(ip) {
+            if !explicit_localhost {
+                return Err(
+                    "Blocked navigation to external hostname resolving to loopback / unspecified address."
+                        .into(),
+                );
+            }
+            if let Some(daemon_port) = blocked_daemon_port {
+                if port == Some(daemon_port) {
+                    return Err(
+                        "Blocked navigation to the internal Harness daemon loopback port.".into(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_host_sync(host: &str, port: u16) -> Result<Option<Vec<IpAddr>>, String> {
+    match (host, port).to_socket_addrs() {
+        Ok(addrs) => Ok(Some(addrs.map(|a| a.ip()).collect())),
+        // Offline / NXDOMAIN / unresolvable hostnames: allow syntactic validation to pass
+        // (Chrome itself cannot connect to an unresolvable host).
+        Err(_) => Ok(None),
+    }
+}
+
+async fn resolve_host_async(host: &str, port: u16) -> Result<Option<Vec<IpAddr>>, String> {
+    match tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => Ok(Some(addrs.map(|a| a.ip()).collect())),
+        // Offline / NXDOMAIN / immediate OS resolver failure
+        Ok(Err(_)) => Ok(None),
+        // Fail closed if an attacker stalls DNS past the lookup timeout
+        Err(_) => Err("Blocked navigation: DNS lookup timed out.".into()),
+    }
+}
+
+struct ParsedNavigationTarget {
+    normalized: String,
+    host: String,
+    port: Option<u16>,
+    needs_dns_check: bool,
+    explicit_localhost: bool,
+}
+
+fn parse_navigation_target(
+    raw: &str,
+    blocked_daemon_port: Option<u16>,
+) -> Result<ParsedNavigationTarget, String> {
     let u = raw.trim();
     if u.is_empty() || u.eq_ignore_ascii_case("about:blank") {
-        return Ok("about:blank".into());
+        return Ok(ParsedNavigationTarget {
+            normalized: "about:blank".into(),
+            host: String::new(),
+            port: None,
+            needs_dns_check: false,
+            explicit_localhost: false,
+        });
     }
 
     let lower = u.to_lowercase();
@@ -208,11 +304,13 @@ pub fn validate_navigation_url(raw: &str, blocked_daemon_port: Option<u16>) -> R
         .trim_matches(|c| c == '[' || c == ']')
         .trim_end_matches('.')
         .to_lowercase();
+    let port = parsed.port_or_known_default();
 
     if matches!(
         host.as_str(),
         "169.254.169.254"
             | "169.254.170.2"
+            | "100.100.100.200"
             | "metadata.google.internal"
             | "metadata.goog"
             | "metadata"
@@ -223,37 +321,34 @@ pub fn validate_navigation_url(raw: &str, blocked_daemon_port: Option<u16>) -> R
         return Err("Blocked navigation to cloud metadata / link-local address.".into());
     }
 
-    let mut is_loopback =
-        matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "0.0.0.0" | "::")
-            || host.starts_with("127.")
-            || host.ends_with(".localhost");
-
     // Normalize IP literals including IPv4-mapped IPv6 (`[::ffff:127.0.0.1]`, `[::ffff:169.254.169.254]`),
     // IPv4-compatible IPv6, and NAT64 (`64:ff9b::...`).
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if let Some(v4) = ofch_core::validate::unwrap_mapped_ipv4(ip) {
-            if v4.is_link_local() {
-                return Err("Blocked navigation to cloud metadata / link-local address.".into());
-            }
-            if v4.is_loopback() || v4.is_unspecified() {
-                is_loopback = true;
-            }
-        } else if let std::net::IpAddr::V6(v6) = ip {
-            let segs = v6.segments();
-            // Block IPv6 link-local (fe80::/10) and AWS IPv6 IMDS (fd00:ec2::254)
-            let is_aws_imds_v6 = segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
-            if (segs[0] & 0xffc0) == 0xfe80 || is_aws_imds_v6 {
-                return Err("Blocked navigation to cloud metadata / link-local address.".into());
-            }
-            if v6.is_loopback() || v6.is_unspecified() {
-                is_loopback = true;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_blocked_metadata_or_link_local_ip(ip) {
+            return Err("Blocked navigation to cloud metadata / link-local address.".into());
+        }
+        if is_loopback_or_unspecified_ip(ip) {
+            if let Some(daemon_port) = blocked_daemon_port {
+                if port == Some(daemon_port) {
+                    return Err(
+                        "Blocked navigation to the internal Harness daemon loopback port.".into(),
+                    );
+                }
             }
         }
+        return Ok(ParsedNavigationTarget {
+            normalized: parsed.to_string(),
+            host,
+            port,
+            needs_dns_check: false,
+            explicit_localhost: false,
+        });
     }
 
-    if is_loopback {
+    let explicit_localhost = host == "localhost" || host.ends_with(".localhost");
+    if explicit_localhost {
         if let Some(daemon_port) = blocked_daemon_port {
-            if parsed.port_or_known_default() == Some(daemon_port) {
+            if port == Some(daemon_port) {
                 return Err(
                     "Blocked navigation to the internal Harness daemon loopback port.".into(),
                 );
@@ -261,21 +356,60 @@ pub fn validate_navigation_url(raw: &str, blocked_daemon_port: Option<u16>) -> R
         }
     }
 
-    Ok(parsed.to_string())
+    Ok(ParsedNavigationTarget {
+        normalized: parsed.to_string(),
+        host,
+        port,
+        needs_dns_check: true,
+        explicit_localhost,
+    })
 }
 
-/// Validate every intercepted CDP `Fetch.requestPaused` request (navigations, redirects, iframes,
-/// XHR/fetch, WebSockets, and subresources) so localhost 302 redirects or JS `eval` can NEVER
-/// bypass `validate_navigation_url` to reach cloud metadata IPs, link-local hosts, `file://`,
-/// `chrome://`, or the Harness's own internal daemon port.
-pub fn validate_cdp_fetch_request(
-    raw_url: &str,
-    resource_type: &str,
+fn validate_navigation_url_with_resolver<F>(
+    raw: &str,
     blocked_daemon_port: Option<u16>,
-) -> Result<(), String> {
+    resolve_host: F,
+) -> Result<String, String>
+where
+    F: FnOnce(&str, u16) -> Result<Option<Vec<IpAddr>>, String>,
+{
+    let target = parse_navigation_target(raw, blocked_daemon_port)?;
+    if target.needs_dns_check {
+        if let Some(ips) = resolve_host(&target.host, target.port.unwrap_or(80))? {
+            check_resolved_ips(&ips, target.explicit_localhost, target.port, blocked_daemon_port)?;
+        }
+    }
+    Ok(target.normalized)
+}
+
+async fn validate_navigation_url_async(
+    raw: &str,
+    blocked_daemon_port: Option<u16>,
+) -> Result<String, String> {
+    let target = parse_navigation_target(raw, blocked_daemon_port)?;
+    if target.needs_dns_check {
+        if let Some(ips) = resolve_host_async(&target.host, target.port.unwrap_or(80)).await? {
+            check_resolved_ips(&ips, target.explicit_localhost, target.port, blocked_daemon_port)?;
+        }
+    }
+    Ok(target.normalized)
+}
+
+/// Strictly validate and normalize browser navigation targets so the unsandboxed Chrome
+/// process can NEVER be used as a Seatbelt escape (blocks `file://`, `chrome://`, `data:`,
+/// `javascript:`, cloud metadata endpoints, DNS-alias bypasses to IMDS/link-local/loopback,
+/// and the Harness's own local daemon port).
+pub fn validate_navigation_url(raw: &str, blocked_daemon_port: Option<u16>) -> Result<String, String> {
+    validate_navigation_url_with_resolver(raw, blocked_daemon_port, resolve_host_sync)
+}
+
+/// Unwrap CDP Fetch URL variants (`blob:`, `ws:`, `wss:`, non-document `data:`) into an
+/// optional inner HTTP(S) URL requiring `validate_navigation_url`. Returns `Ok(None)` when
+/// the URL is immediately safe (empty, `about:blank`, or non-document inline `data:`).
+fn unwrap_cdp_fetch_target(raw_url: &str, resource_type: &str) -> Option<String> {
     let u = raw_url.trim();
     if u.is_empty() || u.eq_ignore_ascii_case("about:blank") {
-        return Ok(());
+        return None;
     }
     let lower = u.to_lowercase();
     let is_document = matches!(resource_type, "" | "Document" | "SubDocument");
@@ -284,26 +418,227 @@ pub fn validate_cdp_fetch_request(
         // Inline `data:` subresources (e.g. CSS SVG icons, base64 images/fonts) are safe when
         // not navigating a document/iframe.
         if lower.starts_with("data:") {
-            return Ok(());
+            return None;
         }
         // For `blob:<origin>/...` subresources, validate the inner origin URL.
         if let Some(rest) = lower.strip_prefix("blob:") {
             let inner = &u[u.len() - rest.len()..];
-            return validate_navigation_url(inner, blocked_daemon_port).map(|_| ());
+            return Some(inner.to_string());
         }
     }
 
-    // Validate WebSocket URLs (`ws://` / `wss://`) using the same host/IP/port rules.
+    // Validate WebSocket URLs (`ws://` / `wss://`) using the same host/IP/port/DNS rules.
     if let Some(rest) = lower.strip_prefix("ws://") {
         let orig_rest = &u[u.len() - rest.len()..];
-        return validate_navigation_url(&format!("http://{orig_rest}"), blocked_daemon_port).map(|_| ());
+        return Some(format!("http://{orig_rest}"));
     }
     if let Some(rest) = lower.strip_prefix("wss://") {
         let orig_rest = &u[u.len() - rest.len()..];
-        return validate_navigation_url(&format!("https://{orig_rest}"), blocked_daemon_port).map(|_| ());
+        return Some(format!("https://{orig_rest}"));
     }
 
-    validate_navigation_url(u, blocked_daemon_port).map(|_| ())
+    Some(u.to_string())
+}
+
+fn validate_cdp_fetch_request_with_resolver<F>(
+    raw_url: &str,
+    resource_type: &str,
+    blocked_daemon_port: Option<u16>,
+    resolve_host: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&str, u16) -> Result<Option<Vec<IpAddr>>, String>,
+{
+    let Some(target) = unwrap_cdp_fetch_target(raw_url, resource_type) else {
+        return Ok(());
+    };
+    validate_navigation_url_with_resolver(&target, blocked_daemon_port, resolve_host).map(|_| ())
+}
+
+async fn validate_cdp_fetch_request_async(
+    raw_url: &str,
+    resource_type: &str,
+    blocked_daemon_port: Option<u16>,
+) -> Result<(), String> {
+    let Some(target) = unwrap_cdp_fetch_target(raw_url, resource_type) else {
+        return Ok(());
+    };
+    validate_navigation_url_async(&target, blocked_daemon_port)
+        .await
+        .map(|_| ())
+}
+
+/// Validate every intercepted CDP `Fetch.requestPaused` request (navigations, redirects, iframes,
+/// popups, workers, XHR/fetch, WebSockets, and subresources) so localhost 302 redirects, JS `eval`,
+/// or DNS-alias bypasses can NEVER evade `validate_navigation_url` to reach cloud metadata IPs,
+/// link-local hosts, loopback aliases, `file://`, `chrome://`, or the Harness's own internal daemon port.
+pub fn validate_cdp_fetch_request(
+    raw_url: &str,
+    resource_type: &str,
+    blocked_daemon_port: Option<u16>,
+) -> Result<(), String> {
+    validate_cdp_fetch_request_with_resolver(raw_url, resource_type, blocked_daemon_port, resolve_host_sync)
+}
+
+/// Build the hardened Chrome launch arguments for the embedded CDP browser.
+/// Deliberately omits `--disable-popup-blocking` so untrusted pages cannot freely spawn popups.
+fn chrome_launch_args(canon_profile: &Path, headed: bool) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "--remote-debugging-pipe".into(),
+        format!("--user-data-dir={}", canon_profile.display()),
+        format!("--window-size={VIEWPORT_W},{VIEWPORT_H}"),
+        "--host-resolver-rules=MAP metadata.google.internal ~NOTFOUND,MAP metadata.goog ~NOTFOUND,MAP metadata ~NOTFOUND,MAP instance-data ~NOTFOUND".into(),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "--disable-background-networking".into(),
+        "--disable-component-update".into(),
+        "--simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT".into(),
+        "--no-service-autorun".into(),
+        "--disable-default-apps".into(),
+        "--disable-extensions".into(),
+        "--metrics-recording-only".into(),
+        "--disable-client-side-phishing-detection".into(),
+        "--disable-features=MediaRouter,OptimizationHints,Translate".into(),
+        "--disable-sync".into(),
+        "--mute-audio".into(),
+        "about:blank".into(),
+    ];
+    if !headed {
+        args.insert(0, "--headless=new".into());
+    }
+    args
+}
+
+/// Build the ordered CDP commands to attach Fetch interception and nested auto-attach
+/// to every child target (popup, OOPIF iframe, dedicated/shared/service worker) reported
+/// by `Target.attachedToTarget` before resuming it via `Runtime.runIfWaitingForDebugger`.
+fn build_target_attached_cdp_commands<F>(
+    params: &Value,
+    main_page_sid: &str,
+    attached_targets: &mut HashMap<String, String>,
+    blocked_daemon_port: Option<u16>,
+    mut next_cmd_id: F,
+) -> Vec<Value>
+where
+    F: FnMut() -> u64,
+{
+    let child_sid = params
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if child_sid.is_empty() {
+        return Vec::new();
+    }
+    let waiting = params
+        .get("waitingForDebugger")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let target_info = params.get("targetInfo");
+    let target_id = target_info
+        .and_then(|t| t.get("targetId"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let target_type = target_info
+        .and_then(|t| t.get("type"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let target_url = target_info
+        .and_then(|t| t.get("url"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    let mut cmds = Vec::new();
+
+    // Already our main page session — never double-enable.
+    if !main_page_sid.is_empty() && child_sid == main_page_sid {
+        if waiting {
+            cmds.push(json!({
+                "id": next_cmd_id(),
+                "sessionId": child_sid,
+                "method": "Runtime.runIfWaitingForDebugger",
+            }));
+        }
+        return cmds;
+    }
+
+    // Deduplicate when both page-level and browser-level auto-attach observe the same targetId.
+    if !target_id.is_empty() {
+        if let Some(existing_sid) = attached_targets.get(target_id) {
+            if existing_sid != child_sid {
+                if waiting {
+                    cmds.push(json!({
+                        "id": next_cmd_id(),
+                        "sessionId": child_sid,
+                        "method": "Runtime.runIfWaitingForDebugger",
+                    }));
+                }
+                cmds.push(json!({
+                    "id": next_cmd_id(),
+                    "method": "Target.detachFromTarget",
+                    "params": { "sessionId": child_sid },
+                }));
+                return cmds;
+            }
+        } else {
+            attached_targets.insert(target_id.to_string(), child_sid.to_string());
+        }
+    }
+
+    // Always enable Fetch.enable FIRST (ordered on the single CDP pipe) before resuming.
+    cmds.push(json!({
+        "id": next_cmd_id(),
+        "sessionId": child_sid,
+        "method": "Fetch.enable",
+        "params": { "patterns": [{ "urlPattern": "*", "requestStage": "Request" }] },
+    }));
+
+    // Instant non-blocking syntactic check: if a newly opened popup page already carries a
+    // forbidden scheme or literal target (e.g. file://, chrome://, literal IMDS, daemon port),
+    // terminate it immediately without unpausing.
+    let res_type = if matches!(target_type, "page" | "iframe") {
+        "Document"
+    } else {
+        "Script"
+    };
+    let initial_url_blocked = !target_url.is_empty()
+        && !target_url.eq_ignore_ascii_case("about:blank")
+        && validate_cdp_fetch_request_with_resolver(
+            target_url,
+            res_type,
+            blocked_daemon_port,
+            |_, _| Ok(None),
+        )
+        .is_err();
+
+    if initial_url_blocked && target_type == "page" && !target_id.is_empty() {
+        cmds.push(json!({
+            "id": next_cmd_id(),
+            "method": "Target.closeTarget",
+            "params": { "targetId": target_id },
+        }));
+        return cmds;
+    }
+
+    // Recursively auto-attach to nested targets (e.g. workers/iframes spawned inside a popup/OOPIF).
+    cmds.push(json!({
+        "id": next_cmd_id(),
+        "sessionId": child_sid,
+        "method": "Target.setAutoAttach",
+        "params": {
+            "autoAttach": true,
+            "waitForDebuggerOnStart": true,
+            "flatten": true,
+        },
+    }));
+
+    // Resume execution ONLY AFTER Fetch.enable and nested Target.setAutoAttach are queued.
+    cmds.push(json!({
+        "id": next_cmd_id(),
+        "sessionId": child_sid,
+        "method": "Runtime.runIfWaitingForDebugger",
+    }));
+
+    cmds
 }
 
 fn key_params(key: &str) -> serde_json::Map<String, Value> {
@@ -423,7 +758,9 @@ pub struct BrowserSession {
     child: Mutex<Option<Child>>,
     cmd_tx: AsyncMutex<Option<mpsc::UnboundedSender<String>>>,
     /// Chrome's name for our connection to the page
-    page: Mutex<String>,
+    page: Arc<Mutex<String>>,
+    /// Maps CDP `targetId -> sessionId` for the main page and all auto-attached child targets
+    attached_targets: Arc<Mutex<HashMap<String, String>>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
     cmd_id: AtomicU64,
     ws_tx: broadcast::Sender<Value>,
@@ -458,7 +795,8 @@ impl BrowserSession {
             alive: Arc::new(AtomicBool::new(false)),
             child: Mutex::new(None),
             cmd_tx: AsyncMutex::new(None),
-            page: Mutex::new(String::new()),
+            page: Arc::new(Mutex::new(String::new())),
+            attached_targets: Arc::new(Mutex::new(HashMap::new())),
             pending: Arc::new(Mutex::new(HashMap::new())),
             cmd_id: AtomicU64::new(1),
             ws_tx,
@@ -565,31 +903,7 @@ impl BrowserSession {
         let _ = ensure_session_subdir(&self.session_dir, "logs")
             .map_err(|e| format!("Blocked unsafe session logs directory: {e}"))?;
         let headed = self.state.lock().unwrap().headed;
-
-        let mut args: Vec<String> = vec![
-            "--remote-debugging-pipe".into(),
-            format!("--user-data-dir={}", canon_profile.display()),
-            format!("--window-size={VIEWPORT_W},{VIEWPORT_H}"),
-            "--host-resolver-rules=MAP metadata.google.internal ~NOTFOUND,MAP metadata.goog ~NOTFOUND,MAP metadata ~NOTFOUND,MAP instance-data ~NOTFOUND".into(),
-            "--no-first-run".into(),
-            "--no-default-browser-check".into(),
-            "--disable-background-networking".into(),
-            "--disable-component-update".into(),
-            "--simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT".into(),
-            "--no-service-autorun".into(),
-            "--disable-default-apps".into(),
-            "--disable-extensions".into(),
-            "--metrics-recording-only".into(),
-            "--disable-client-side-phishing-detection".into(),
-            "--disable-features=MediaRouter,OptimizationHints,Translate".into(),
-            "--disable-sync".into(),
-            "--disable-popup-blocking".into(),
-            "--mute-audio".into(),
-            "about:blank".into(),
-        ];
-        if !headed {
-            args.insert(0, "--headless=new".into());
-        }
+        let args = chrome_launch_args(&canon_profile, headed);
 
         let mut cmd = Command::new(&chrome_bin);
         cmd.args(&args)
@@ -604,6 +918,7 @@ impl BrowserSession {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         *self.cmd_tx.lock().await = Some(tx.clone());
         self.page.lock().unwrap().clear();
+        self.attached_targets.lock().unwrap().clear();
         self.alive.store(true, Ordering::Relaxed);
 
         let alive_w = self.alive.clone();
@@ -621,9 +936,12 @@ impl BrowserSession {
         let state_r = self.state.clone();
         let ws_tx_r = self.ws_tx.clone();
         let alive_r = self.alive.clone();
+        let page_r = self.page.clone();
+        let attached_targets_r = self.attached_targets.clone();
         let ack_tx = tx.clone();
         let blocked_port_r = self.blocked_daemon_port;
-        let fetch_cmd_id = AtomicU64::new(800_000_000);
+        let target_cmd_id = AtomicU64::new(700_000_000);
+        let fetch_cmd_id = Arc::new(AtomicU64::new(800_000_000));
 
         tokio::spawn(async move {
             let mut from_chrome = BufReader::new(from_chrome);
@@ -647,55 +965,104 @@ impl BrowserSession {
                 }
                 let method = data.get("method").and_then(|v| v.as_str()).unwrap_or("");
                 let params = data.get("params").cloned().unwrap_or_else(|| json!({}));
+                let event_sid = data.get("sessionId").and_then(|v| v.as_str()).unwrap_or("");
                 match method {
-                    // The page was closed
-                    "Target.detachedFromTarget" => break,
+                    "Target.attachedToTarget" => {
+                        let main_sid = page_r.lock().unwrap().clone();
+                        let cmds = {
+                            let mut targets = attached_targets_r.lock().unwrap();
+                            build_target_attached_cdp_commands(
+                                &params,
+                                &main_sid,
+                                &mut targets,
+                                blocked_port_r,
+                                || target_cmd_id.fetch_add(1, Ordering::Relaxed),
+                            )
+                        };
+                        for c in cmds {
+                            let _ = ack_tx.send(c.to_string());
+                        }
+                    }
+                    // Break only when the main page itself closes; child targets (workers, OOPIFs,
+                    // popups) detaching must leave the main browser session alive.
+                    "Target.detachedFromTarget" => {
+                        let detached_sid = params
+                            .get("sessionId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        attached_targets_r
+                            .lock()
+                            .unwrap()
+                            .retain(|_, sid| sid != detached_sid);
+                        let main_sid = page_r.lock().unwrap().clone();
+                        if main_sid.is_empty() || detached_sid == main_sid {
+                            break;
+                        }
+                    }
                     "Fetch.requestPaused" => {
-                        let req_id = params.get("requestId").and_then(|v| v.as_str()).unwrap_or("");
+                        let req_id = params
+                            .get("requestId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
                         let req_url = params
                             .get("request")
                             .and_then(|r| r.get("url"))
                             .and_then(|v| v.as_str())
-                            .unwrap_or("");
+                            .unwrap_or("")
+                            .to_string();
                         let res_type = params
                             .get("resourceType")
                             .and_then(|v| v.as_str())
-                            .unwrap_or("");
+                            .unwrap_or("")
+                            .to_string();
+                        let sess_id = data.get("sessionId").filter(|v| !v.is_null()).cloned();
                         if !req_id.is_empty() {
                             let cid = fetch_cmd_id.fetch_add(1, Ordering::Relaxed);
-                            let mut reply = match validate_cdp_fetch_request(req_url, res_type, blocked_port_r) {
-                                Ok(()) => json!({
-                                    "id": cid,
-                                    "method": "Fetch.continueRequest",
-                                    "params": { "requestId": req_id },
-                                }),
-                                Err(reason) => {
-                                    let entry = json!({
-                                        "kind": "blocked",
-                                        "error": reason,
-                                        "url": req_url.chars().take(200).collect::<String>(),
-                                        "type": res_type,
-                                        "ts": Utc::now().format("%H:%M:%S").to_string(),
-                                    });
-                                    {
-                                        let mut st = state_r.lock().unwrap();
-                                        if st.network_errors.len() >= 50 {
-                                            st.network_errors.pop_front();
-                                        }
-                                        st.network_errors.push_back(entry.clone());
-                                    }
-                                    let _ = ws_tx_r.send(json!({ "type": "network_error", "entry": entry }));
-                                    json!({
+                            let ack_tx = ack_tx.clone();
+                            let state_r = state_r.clone();
+                            let ws_tx_r = ws_tx_r.clone();
+                            tokio::spawn(async move {
+                                let mut reply = match validate_cdp_fetch_request_async(
+                                    &req_url,
+                                    &res_type,
+                                    blocked_port_r,
+                                )
+                                .await
+                                {
+                                    Ok(()) => json!({
                                         "id": cid,
-                                        "method": "Fetch.failRequest",
-                                        "params": { "requestId": req_id, "errorReason": "BlockedByClient" },
-                                    })
+                                        "method": "Fetch.continueRequest",
+                                        "params": { "requestId": req_id },
+                                    }),
+                                    Err(reason) => {
+                                        let entry = json!({
+                                            "kind": "blocked",
+                                            "error": reason,
+                                            "url": req_url.chars().take(200).collect::<String>(),
+                                            "type": res_type,
+                                            "ts": Utc::now().format("%H:%M:%S").to_string(),
+                                        });
+                                        {
+                                            let mut st = state_r.lock().unwrap();
+                                            if st.network_errors.len() >= 50 {
+                                                st.network_errors.pop_front();
+                                            }
+                                            st.network_errors.push_back(entry.clone());
+                                        }
+                                        let _ = ws_tx_r.send(json!({ "type": "network_error", "entry": entry }));
+                                        json!({
+                                            "id": cid,
+                                            "method": "Fetch.failRequest",
+                                            "params": { "requestId": req_id, "errorReason": "BlockedByClient" },
+                                        })
+                                    }
+                                };
+                                if let Some(sid) = sess_id {
+                                    reply["sessionId"] = sid;
                                 }
-                            };
-                            if let Some(sess_id) = data.get("sessionId").filter(|v| !v.is_null()) {
-                                reply["sessionId"] = sess_id.clone();
-                            }
-                            let _ = ack_tx.send(reply.to_string());
+                                let _ = ack_tx.send(reply.to_string());
+                            });
                         }
                     }
                     "Page.screencastFrame" => {
@@ -720,9 +1087,25 @@ impl BrowserSession {
                         }
                     }
                     "Page.frameNavigated" => {
-                        let frame = params.get("frame").cloned().unwrap_or_else(|| json!({}));
-                        if frame.get("parentId").is_none() {
-                            if let Some(u) = frame.get("url").and_then(|v| v.as_str()) {
+                        let main_sid = page_r.lock().unwrap().clone();
+                        if event_sid == main_sid {
+                            let frame = params.get("frame").cloned().unwrap_or_else(|| json!({}));
+                            if frame.get("parentId").is_none() {
+                                if let Some(u) = frame.get("url").and_then(|v| v.as_str()) {
+                                    let title = {
+                                        let mut st = state_r.lock().unwrap();
+                                        st.url = u.to_string();
+                                        st.title.clone()
+                                    };
+                                    let _ = ws_tx_r.send(json!({ "type": "meta", "url": u, "title": title }));
+                                }
+                            }
+                        }
+                    }
+                    "Page.navigatedWithinDocument" => {
+                        let main_sid = page_r.lock().unwrap().clone();
+                        if event_sid == main_sid {
+                            if let Some(u) = params.get("url").and_then(|v| v.as_str()) {
                                 let title = {
                                     let mut st = state_r.lock().unwrap();
                                     st.url = u.to_string();
@@ -730,16 +1113,6 @@ impl BrowserSession {
                                 };
                                 let _ = ws_tx_r.send(json!({ "type": "meta", "url": u, "title": title }));
                             }
-                        }
-                    }
-                    "Page.navigatedWithinDocument" => {
-                        if let Some(u) = params.get("url").and_then(|v| v.as_str()) {
-                            let title = {
-                                let mut st = state_r.lock().unwrap();
-                                st.url = u.to_string();
-                                st.title.clone()
-                            };
-                            let _ = ws_tx_r.send(json!({ "type": "meta", "url": u, "title": title }));
                         }
                     }
                     "Runtime.consoleAPICalled" => {
@@ -862,6 +1235,18 @@ impl BrowserSession {
             10,
         )
         .await?;
+        let auto_attach_params = json!({
+            "autoAttach": true,
+            "waitForDebuggerOnStart": true,
+            "flatten": true,
+        });
+        // Auto-attach to child targets spawned by the page (workers, OOPIFs, popups) AND
+        // browser-wide targets (top-level popups, service/shared workers) so no target can
+        // bypass Fetch.requestPaused.
+        self.send_cdp("Target.setAutoAttach", Some(auto_attach_params.clone()), 10)
+            .await?;
+        self.send_cdp_browser("Target.setAutoAttach", Some(auto_attach_params), 10)
+            .await?;
         self.send_cdp("DOM.enable", None, 10).await?;
         self.send_cdp(
             "Emulation.setDeviceMetricsOverride",
@@ -889,14 +1274,19 @@ impl BrowserSession {
     async fn attach_to_page(&self) -> Result<(), String> {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
-            let found = self.send_cdp("Target.getTargets", None, 15).await?;
+            let found = self.send_cdp_browser("Target.getTargets", None, 15).await?;
             let targets = found["targetInfos"].as_array().cloned().unwrap_or_default();
             let mut pages = targets.iter().filter(|t| t["type"] == "page");
             let first = pages.clone().next();
             if let Some(page) = pages.find(|t| t["url"] == "about:blank").or(first) {
-                let to = json!({ "targetId": page["targetId"], "flatten": true });
-                let attached = self.send_cdp("Target.attachToTarget", Some(to), 10).await?;
-                *self.page.lock().unwrap() = attached["sessionId"].as_str().unwrap_or_default().to_string();
+                let target_id = page["targetId"].as_str().unwrap_or_default().to_string();
+                let to = json!({ "targetId": target_id, "flatten": true });
+                let attached = self.send_cdp_browser("Target.attachToTarget", Some(to), 10).await?;
+                let sid = attached["sessionId"].as_str().unwrap_or_default().to_string();
+                *self.page.lock().unwrap() = sid.clone();
+                if !target_id.is_empty() && !sid.is_empty() {
+                    self.attached_targets.lock().unwrap().insert(target_id, sid);
+                }
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -904,8 +1294,31 @@ impl BrowserSession {
         Err("Timed out waiting for the first page of Chrome.".into())
     }
 
+    /// Send a CDP command to the browser target itself (no `sessionId`).
+    async fn send_cdp_browser(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout_secs: u64,
+    ) -> Result<Value, String> {
+        self.send_cdp_on_session(None, method, params, timeout_secs).await
+    }
+
     /// To the page, or to Chrome itself as long as there is no page.
     async fn send_cdp(&self, method: &str, params: Option<Value>, timeout_secs: u64) -> Result<Value, String> {
+        let page = self.page.lock().unwrap().clone();
+        let sid = (!page.is_empty()).then_some(page);
+        self.send_cdp_on_session(sid.as_deref(), method, params, timeout_secs)
+            .await
+    }
+
+    async fn send_cdp_on_session(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Option<Value>,
+        timeout_secs: u64,
+    ) -> Result<Value, String> {
         let tx = self
             .cmd_tx
             .lock()
@@ -919,9 +1332,8 @@ impl BrowserSession {
         if let Some(p) = params {
             msg["params"] = p;
         }
-        let page = self.page.lock().unwrap().clone();
-        if !page.is_empty() {
-            msg["sessionId"] = page.into();
+        if let Some(sid) = session_id {
+            msg["sessionId"] = sid.into();
         }
         tx.send(msg.to_string()).map_err(|_| "CDP send channel closed".to_string())?;
         match tokio::time::timeout(Duration::from_secs(timeout_secs), res_rx).await {
@@ -998,7 +1410,7 @@ impl BrowserSession {
     }
 
     async fn navigate(&self, raw_url: &str) -> Result<Value, String> {
-        let target = validate_navigation_url(raw_url, self.blocked_daemon_port)?;
+        let target = validate_navigation_url_async(raw_url, self.blocked_daemon_port).await?;
         {
             let mut st = self.state.lock().unwrap();
             if target != "about:blank" && !is_auth_host_url(&target) {
@@ -1308,12 +1720,12 @@ impl BrowserSession {
             .map_err(|e| format!("Blocked unsafe browser profile directory: {e}"))?;
         self.stop_unlocked().await;
 
-        let target_url = {
+        let req = requested_url.unwrap_or("").trim();
+        let target_url = if !req.is_empty() && !req.to_lowercase().contains("/signin/rejected") {
+            validate_navigation_url_async(req, self.blocked_daemon_port).await?
+        } else {
             let st = self.state.lock().unwrap();
-            let req = requested_url.unwrap_or("").trim();
-            if !req.is_empty() && !req.to_lowercase().contains("/signin/rejected") {
-                validate_navigation_url(req, self.blocked_daemon_port)?
-            } else if !st.pre_auth_url.is_empty() && st.pre_auth_url != "about:blank" {
+            if !st.pre_auth_url.is_empty() && st.pre_auth_url != "about:blank" {
                 st.pre_auth_url.clone()
             } else if !st.url.is_empty() && st.url != "about:blank" && !st.url.to_lowercase().contains("/signin/rejected") {
                 st.url.clone()
@@ -1388,12 +1800,17 @@ impl BrowserSession {
     async fn resume_from_manual_auth(&self, requested_url: Option<&str>) -> Result<Value, String> {
         let prof = self.profile_dir.clone();
         let _ = tokio::task::spawn_blocking(move || stop_external_chrome_for_profile(&prof)).await;
+        let req = requested_url.unwrap_or("").trim();
+        let validated_req = if !req.is_empty() && !req.to_lowercase().contains("/signin/rejected") {
+            Some(validate_navigation_url_async(req, self.blocked_daemon_port).await?)
+        } else {
+            None
+        };
         let target_url = {
             let mut st = self.state.lock().unwrap();
             st.manual_auth = false;
-            let req = requested_url.unwrap_or("").trim();
-            if !req.is_empty() && !req.to_lowercase().contains("/signin/rejected") {
-                validate_navigation_url(req, self.blocked_daemon_port)?
+            if let Some(u) = validated_req {
+                u
             } else if !st.pre_auth_url.is_empty() && st.pre_auth_url != "about:blank" {
                 st.pre_auth_url.clone()
             } else if !st.url.is_empty() && st.url != "about:blank" && !st.url.to_lowercase().contains("/signin/rejected") {
@@ -1938,6 +2355,391 @@ mod tests {
         let _ = browser.execute("open", &json!({ "url": format!("{base}/js") })).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!hit_daemon.load(Ordering::SeqCst), "JS fetch() bypassed CDP Fetch guard to reach daemon port!");
+
+        browser.stop().await;
+        daemon_srv.abort();
+        app_srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_chrome_launch_args_omits_disable_popup_blocking() {
+        let profile = Path::new("/tmp/oneai-test-profile");
+        for headed in [false, true] {
+            let args = chrome_launch_args(profile, headed);
+            assert!(
+                !args.iter().any(|a| a.contains("disable-popup-blocking")),
+                "Chrome must never launch with --disable-popup-blocking (headed={headed}): {args:?}"
+            );
+            assert!(args.iter().any(|a| a == "--remote-debugging-pipe"));
+            assert!(args.iter().any(|a| a.starts_with("--host-resolver-rules=")));
+            assert_eq!(args.iter().any(|a| a == "--headless=new"), !headed);
+        }
+    }
+
+    #[test]
+    fn test_target_attached_cdp_commands_guards_popups_oopifs_and_workers() {
+        let mut next_id = 100u64;
+        let mut attached = HashMap::new();
+        attached.insert("main-tgt".to_string(), "main-sid".to_string());
+
+        // 1. Worker / OOPIF / allowed popup must get Fetch.enable BEFORE Runtime.runIfWaitingForDebugger,
+        // plus recursive Target.setAutoAttach on the child session.
+        for (idx, (ttype, url)) in [
+            ("worker", "http://localhost:3000/worker.js"),
+            ("service_worker", "http://localhost:3000/sw.js"),
+            ("iframe", "http://localhost:3000/embed"),
+            ("page", "about:blank"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let sid = format!("child-sid-{idx}");
+            let tid = format!("child-tgt-{idx}");
+            let params = json!({
+                "sessionId": sid,
+                "waitingForDebugger": true,
+                "targetInfo": { "targetId": tid, "type": ttype, "url": url }
+            });
+            let cmds = build_target_attached_cdp_commands(
+                &params,
+                "main-sid",
+                &mut attached,
+                Some(4110),
+                || {
+                    next_id += 1;
+                    next_id
+                },
+            );
+            assert_eq!(cmds.len(), 3, "expected Fetch.enable + setAutoAttach + runIfWaiting for {ttype}: {cmds:?}");
+            assert_eq!(cmds[0]["method"], "Fetch.enable");
+            assert_eq!(cmds[0]["sessionId"], sid);
+            assert_eq!(cmds[1]["method"], "Target.setAutoAttach");
+            assert_eq!(cmds[1]["sessionId"], sid);
+            assert_eq!(cmds[1]["params"]["autoAttach"], true);
+            assert_eq!(cmds[1]["params"]["waitForDebuggerOnStart"], true);
+            assert_eq!(cmds[1]["params"]["flatten"], true);
+            assert_eq!(cmds[2]["method"], "Runtime.runIfWaitingForDebugger");
+            assert_eq!(cmds[2]["sessionId"], sid);
+        }
+
+        // 2. Duplicate attach to an already-attached targetId (e.g. main page seen by browser auto-attach)
+        // must resume if waiting and detach the duplicate session instead of double-enabling Fetch.
+        let dup_params = json!({
+            "sessionId": "dup-main-sid",
+            "waitingForDebugger": true,
+            "targetInfo": { "targetId": "main-tgt", "type": "page", "url": "about:blank" }
+        });
+        let dup_cmds = build_target_attached_cdp_commands(
+            &dup_params,
+            "main-sid",
+            &mut attached,
+            Some(4110),
+            || {
+                next_id += 1;
+                next_id
+            },
+        );
+        assert_eq!(dup_cmds.len(), 2, "{dup_cmds:?}");
+        assert_eq!(dup_cmds[0]["method"], "Runtime.runIfWaitingForDebugger");
+        assert_eq!(dup_cmds[0]["sessionId"], "dup-main-sid");
+        assert_eq!(dup_cmds[1]["method"], "Target.detachFromTarget");
+        assert_eq!(dup_cmds[1]["params"]["sessionId"], "dup-main-sid");
+
+        // 3. Popup opened directly to a forbidden scheme/IMDS/daemon URL must be closed without resuming.
+        for (idx, bad_url) in [
+            "file:///etc/passwd",
+            "chrome://settings",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:4110/api/settings",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let params = json!({
+                "sessionId": format!("bad-popup-sid-{idx}"),
+                "waitingForDebugger": true,
+                "targetInfo": {
+                    "targetId": format!("bad-popup-tgt-{idx}"),
+                    "type": "page",
+                    "url": bad_url,
+                }
+            });
+            let cmds = build_target_attached_cdp_commands(
+                &params,
+                "main-sid",
+                &mut attached,
+                Some(4110),
+                || {
+                    next_id += 1;
+                    next_id
+                },
+            );
+            assert!(cmds.iter().any(|c| c["method"] == "Fetch.enable"), "{cmds:?}");
+            assert!(cmds.iter().any(|c| c["method"] == "Target.closeTarget"), "{cmds:?}");
+            assert!(
+                !cmds.iter().any(|c| c["method"] == "Runtime.runIfWaitingForDebugger"),
+                "blocked popup {bad_url} must not be unpaused: {cmds:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dns_resolution_blocks_imds_link_local_and_loopback_aliases_while_allowing_legit() {
+        let parse_ips = |list: &[&str]| -> Result<Option<Vec<IpAddr>>, String> {
+            Ok(Some(list.iter().map(|s| s.parse::<IpAddr>().unwrap()).collect()))
+        };
+
+        // 1. External hostnames resolving to IMDS / link-local (including IPv6 & IPv4-mapped/NAT64)
+        for blocked_ips in [
+            &["169.254.169.254"][..],
+            &["169.254.170.2"][..],
+            &["100.100.100.200"][..],
+            &["fe80::1"][..],
+            &["fd00:ec2::254"][..],
+            &["::ffff:169.254.169.254"][..],
+            &["64:ff9b::169.254.169.254"][..],
+            // Dual-record bypass attempt (public + IMDS)
+            &["93.184.216.34", "169.254.169.254"][..],
+        ] {
+            let res = validate_navigation_url_with_resolver(
+                "https://imds-alias.attacker.example/latest/meta-data/",
+                Some(4110),
+                |_, _| parse_ips(blocked_ips),
+            );
+            assert!(
+                res.is_err(),
+                "expected external host resolving to {blocked_ips:?} to be blocked"
+            );
+            let fetch_res = validate_cdp_fetch_request_with_resolver(
+                "http://imds-alias.attacker.example/",
+                "Fetch",
+                Some(4110),
+                |_, _| parse_ips(blocked_ips),
+            );
+            assert!(
+                fetch_res.is_err(),
+                "expected CDP fetch to host resolving to {blocked_ips:?} to be blocked"
+            );
+        }
+
+        // 2. External hostnames aliasing loopback or unspecified (even on non-daemon ports, plus ws/blob)
+        for loopback_ips in [
+            &["127.0.0.1"][..],
+            &["127.0.0.2"][..],
+            &["0.0.0.0"][..],
+            &["0.1.2.3"][..],
+            &["::1"][..],
+            &["::"][..],
+            &["::ffff:127.0.0.1"][..],
+            &["93.184.216.34", "127.0.0.1"][..],
+        ] {
+            for (url, rtype) in [
+                ("http://127.0.0.1.nip.io:3000/", "Document"),
+                ("http://localtest.me:4110/api/settings", "Fetch"),
+                ("ws://rebind.attacker.example:4110/ws", "WebSocket"),
+                ("blob:http://rebind.attacker.example:3000/worker-1", "Script"),
+            ] {
+                let res = validate_cdp_fetch_request_with_resolver(
+                    url,
+                    rtype,
+                    Some(4110),
+                    |_, _| parse_ips(loopback_ips),
+                );
+                assert!(
+                    res.is_err(),
+                    "expected external loopback-alias {url} ({rtype}) -> {loopback_ips:?} to be blocked"
+                );
+            }
+        }
+
+        // 3. DNS lookup timeout fails closed
+        let timeout_res = validate_navigation_url_with_resolver(
+            "https://slow-dns.attacker.example/",
+            Some(4110),
+            |_, _| Err("Blocked navigation: DNS lookup timed out.".into()),
+        );
+        assert!(timeout_res.is_err(), "DNS timeout must fail closed");
+
+        // 4. Legitimate external hostnames resolving to public IPs or unresolvable offline names pass
+        assert_eq!(
+            validate_navigation_url_with_resolver(
+                "https://example.com/docs",
+                Some(4110),
+                |_, _| parse_ips(&["93.184.216.34", "2606:4700:4700::1111"]),
+            )
+            .unwrap(),
+            "https://example.com/docs"
+        );
+        assert_eq!(
+            validate_navigation_url_with_resolver(
+                "https://offline-only.invalid/page",
+                Some(4110),
+                |_, _| Ok(None),
+            )
+            .unwrap(),
+            "https://offline-only.invalid/page"
+        );
+
+        // 5. Explicit localhost / *.localhost dev servers remain allowed on non-daemon ports,
+        // blocked on daemon port, and still blocked if poisoned to link-local/IMDS.
+        assert_eq!(
+            validate_navigation_url_with_resolver(
+                "http://localhost:3000/app",
+                Some(4110),
+                |_, _| parse_ips(&["127.0.0.1", "::1"]),
+            )
+            .unwrap(),
+            "http://localhost:3000/app"
+        );
+        assert_eq!(
+            validate_navigation_url_with_resolver(
+                "http://app.localhost:5173/",
+                Some(4110),
+                |_, _| parse_ips(&["127.0.0.1"]),
+            )
+            .unwrap(),
+            "http://app.localhost:5173/"
+        );
+        assert!(validate_navigation_url_with_resolver(
+            "http://localhost:4110/api/settings",
+            Some(4110),
+            |_, _| parse_ips(&["127.0.0.1"]),
+        )
+        .is_err());
+        assert!(validate_navigation_url_with_resolver(
+            "http://localhost:3000/app",
+            Some(4110),
+            |_, _| parse_ips(&["169.254.169.254"]),
+        )
+        .is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_chrome_cdp_auto_attach_blocks_worker_oopif_and_popup_to_daemon_port() {
+        if find_chrome_binary().is_none() || !cfg!(target_os = "macos") {
+            return;
+        }
+        // Dummy "daemon" server representing the blocked internal Harness IPC port
+        let hit_daemon = Arc::new(AtomicBool::new(false));
+        let hit_c = hit_daemon.clone();
+        let daemon_app = axum::Router::new().route(
+            "/secret",
+            axum::routing::get(move || {
+                let hit_c = hit_c.clone();
+                async move {
+                    hit_c.store(true, Ordering::SeqCst);
+                    "DAEMON_SECRET_LEAKED"
+                }
+            }),
+        );
+        let daemon_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let daemon_port = daemon_l.local_addr().unwrap().port();
+        let daemon_srv = tokio::spawn(async move { axum::serve(daemon_l, daemon_app).await.unwrap() });
+
+        // Local test server hosting:
+        // - `/ok`: benign endpoint proving normal worker fetch still succeeds under auto-attach
+        // - `/worker.js`: dedicated Web Worker trying BOTH `/ok` and blocked `daemon_port/secret`
+        // - `/oopif`: cross-origin iframe (loaded via `localhost` from `127.0.0.1` parent) trying `daemon_port/secret`
+        // - `/popup`: popup target page trying `daemon_port/secret`
+        // - `/`: main page wiring all three plus a clickable button to trigger a user-gesture popup
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_port = listener.local_addr().unwrap().port();
+        let secret_url = format!("http://127.0.0.1:{daemon_port}/secret");
+        let s1 = secret_url.clone();
+        let s2 = secret_url.clone();
+        let s3 = secret_url.clone();
+        let s4 = secret_url.clone();
+
+        let app = axum::Router::new()
+            .route("/ok", axum::routing::get(|| async { "WORKER_OK" }))
+            .route(
+                "/worker.js",
+                axum::routing::get(move || {
+                    let js = format!(
+                        "Promise.allSettled([fetch('/ok').then(r => r.text()), fetch('{}')]).then(([ok, bad]) => {{\n\
+                           postMessage({{ ok: ok.status === 'fulfilled' ? ok.value : 'ERR', blocked: bad.status === 'rejected' }});\n\
+                           close();\n\
+                         }});",
+                        s1
+                    );
+                    async move { ([("content-type", "application/javascript")], js) }
+                }),
+            )
+            .route(
+                "/oopif",
+                axum::routing::get(move || {
+                    let html = format!(
+                        "<script>fetch('{}').catch(() => {{ window.parent.postMessage('OOPIF_BLOCKED', '*'); }});</script>",
+                        s2
+                    );
+                    async move { axum::response::Html(html) }
+                }),
+            )
+            .route(
+                "/popup",
+                axum::routing::get(move || {
+                    let html = format!(
+                        "<script>fetch('{}').catch(() => {{ window.close(); }});</script>",
+                        s3
+                    );
+                    async move { axum::response::Html(html) }
+                }),
+            )
+            .route(
+                "/",
+                axum::routing::get(move || {
+                    let html = format!(
+                        "<title>Init</title>\
+                         <button id=\"pop1\" onclick=\"window.open('{}', '_blank')\">OpenBlocked</button>\
+                         <button id=\"pop2\" onclick=\"window.open('/popup', '_blank')\">OpenPopup</button>\
+                         <iframe src=\"http://localhost:{}/oopif\"></iframe>\
+                         <script>\
+                           window.__results = {{ workerOk: '', workerBlocked: false, oopifBlocked: false }};\
+                           window.addEventListener('message', (e) => {{ if (e.data === 'OOPIF_BLOCKED') window.__results.oopifBlocked = true; }});\
+                           const w = new Worker('/worker.js');\
+                           w.onmessage = (e) => {{ window.__results.workerOk = e.data.ok; window.__results.workerBlocked = e.data.blocked; }};\
+                         </script>",
+                        s4, app_port
+                    );
+                    async move { axum::response::Html(html) }
+                }),
+            );
+        let app_srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let tmp = std::env::temp_dir().join(format!("oneai-sec07-autoattach-{}", crate::store::random_hex(4)));
+        let browser = BrowserSession::new(
+            "t-sec07".into(),
+            tmp.join("session"),
+            tmp.join("profile"),
+            Some(daemon_port),
+            broadcast::channel(8).0,
+        );
+
+        browser
+            .execute("open", &json!({ "url": format!("http://127.0.0.1:{app_port}/") }))
+            .await
+            .unwrap();
+        // Trigger both a direct blocked-URL popup AND an allowed popup whose JS fetches the daemon port
+        let _ = browser.execute("click", &json!({ "target": "#pop1" })).await;
+        let _ = browser.execute("click", &json!({ "target": "#pop2" })).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        assert!(
+            !hit_daemon.load(Ordering::SeqCst),
+            "worker, OOPIF, or popup bypassed CDP Target.setAutoAttach + Fetch guard to reach daemon port!"
+        );
+        assert!(
+            browser.is_running(),
+            "closing child worker/popup targets must not terminate the main BrowserSession"
+        );
+        let eval_res = browser
+            .execute("eval", &json!({ "expression": "window.__results" }))
+            .await
+            .unwrap();
+        assert_eq!(eval_res["value"]["workerOk"], "WORKER_OK", "worker legit fetch should succeed: {eval_res}");
+        assert_eq!(eval_res["value"]["workerBlocked"], true, "worker fetch to daemon port must be blocked: {eval_res}");
+        assert_eq!(eval_res["value"]["oopifBlocked"], true, "OOPIF fetch to daemon port must be blocked: {eval_res}");
 
         browser.stop().await;
         daemon_srv.abort();
