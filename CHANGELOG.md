@@ -2,6 +2,12 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.7.1
+
+- Rename macOS app bundle and installer to OFCH
+- Default Desktop and CLI branding to clean OFCH copy
+- Add optional Settings toggle for the full original name
+
 ## 0.7.0
 
 - Open VSX themes, VS Code import, custom CSS & live picker
