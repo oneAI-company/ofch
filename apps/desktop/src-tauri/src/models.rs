@@ -75,6 +75,9 @@ pub struct SkillMeta {
     pub description: String,
     pub path: String,
     pub source: String,
+    pub scope: String,
+    pub user_invocable: bool,
+    pub user_invocation_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

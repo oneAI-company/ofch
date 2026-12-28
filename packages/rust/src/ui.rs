@@ -1406,13 +1406,31 @@ where
 
         let mut below: Vec<String> = Vec::new();
         if !suggs.is_empty() {
-            for (i, it) in suggs.iter().take(7).enumerate() {
+            const MAX_VISIBLE: usize = 7;
+            let start = if *sel_idx >= MAX_VISIBLE { *sel_idx + 1 - MAX_VISIBLE } else { 0 };
+            let end = (start + MAX_VISIBLE).min(suggs.len());
+            for (offset, it) in suggs[start..end].iter().enumerate() {
+                let i = start + offset;
                 let active = i == *sel_idx;
                 let ptr = if active { accent("❯", theme, c) } else { " ".to_string() };
                 let padded = format!("{:<22}", it.label);
                 let lbl = if active { bold(&accent(&padded, theme, c), c) } else { padded };
                 let d = if it.desc.is_empty() { String::new() } else { dim(&it.desc, c) };
                 below.push(truncate_visible(&format!("  {ptr} {lbl} {d}"), cols.saturating_sub(1), c));
+            }
+            if suggs.len() > MAX_VISIBLE {
+                below.push(truncate_visible(
+                    &dim(
+                        &format!(
+                            "    {}/{} · ↑/↓ browse · Tab insert · Enter run",
+                            *sel_idx + 1,
+                            suggs.len()
+                        ),
+                        c,
+                    ),
+                    cols.saturating_sub(1),
+                    c,
+                ));
             }
         } else if !status_line.is_empty() {
             below.push(truncate_visible(status_line, cols.saturating_sub(1), c));

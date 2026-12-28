@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
   FileText,
@@ -41,7 +41,17 @@ import type {
 } from "./lib/types";
 import { CloudAgentStage } from "./components/CloudAgentStage";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
+import { ComposerSlashMenu } from "./components/ComposerSlashMenu";
 import { FlatSelect } from "./components/FlatSelect";
+import {
+  buildComposerMenuItems,
+  detectComposerTrigger,
+  normalizeSkillScope,
+  replaceTriggerRange,
+  skillReplacementText,
+  type ComposerMenuItem,
+  type DesktopSlashCommandId,
+} from "./lib/composerTriggers";
 import { Inspector, type InspectorTab } from "./components/Inspector";
 import { OnboardingScreen } from "./components/OnboardingScreen";
 import { ProjectScriptsBar } from "./components/ProjectScriptsBar";
@@ -119,6 +129,11 @@ export default function App() {
 
   const [search, setSearch] = useState("");
   const [prompt, setPrompt] = useState("");
+  const [composerCursor, setComposerCursor] = useState(0);
+  const [slashActiveIdx, setSlashActiveIdx] = useState(0);
+  const [dismissedTriggerKey, setDismissedTriggerKey] = useState<string | null>(null);
+  const composerBoxRef = useRef<HTMLDivElement>(null);
+  const lastSkillsRefreshRef = useRef<{ threadId: string; at: number }>({ threadId: "", at: 0 });
   const [attachments, setAttachments] = useState<string[]>([]);
   const [attachedFiles, setAttachedFiles] = useState<UploadedAttachment[]>([]);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
@@ -1154,8 +1169,154 @@ export default function App() {
     }
   }
 
+  const refreshThreadSkillsIfStale = useCallback((threadId: string | undefined, force = false) => {
+    if (!threadId) return;
+    const now = Date.now();
+    const prev = lastSkillsRefreshRef.current;
+    if (!force && prev.threadId === threadId && now - prev.at < 4000) return;
+    lastSkillsRefreshRef.current = { threadId, at: now };
+    api
+      .getSkills(threadId)
+      .then((list) => {
+        if (wantedThreadRef.current === threadId) setSkills(list);
+      })
+      .catch(() => {});
+  }, []);
+
+  const composerTrigger = useMemo(
+    () => detectComposerTrigger(prompt, composerCursor),
+    [prompt, composerCursor],
+  );
+  const composerTriggerKey = composerTrigger
+    ? `${composerTrigger.kind}:${composerTrigger.rangeStart}:${composerTrigger.query}`
+    : null;
+  const composerMenuOpen = Boolean(
+    activeThread && composerTrigger && dismissedTriggerKey !== composerTriggerKey,
+  );
+  const composerMenuItems = useMemo(
+    () => (composerMenuOpen ? buildComposerMenuItems(composerTrigger, skills) : []),
+    [composerMenuOpen, composerTrigger, skills],
+  );
+  const clampedSlashIdx =
+    composerMenuItems.length > 0 ? Math.min(slashActiveIdx, composerMenuItems.length - 1) : 0;
+
+  useEffect(() => {
+    setSlashActiveIdx(0);
+  }, [composerTriggerKey]);
+
+  useEffect(() => {
+    if (composerMenuOpen && activeThread?.id) {
+      setSkillsOpen(false);
+      refreshThreadSkillsIfStale(activeThread.id);
+    }
+  }, [composerMenuOpen, activeThread?.id, refreshThreadSkillsIfStale]);
+
+  useEffect(() => {
+    setDismissedTriggerKey(null);
+    setSlashActiveIdx(0);
+  }, [activeThread?.id]);
+
+  const executeDesktopSlashCommand = useCallback(
+    (command: DesktopSlashCommandId) => {
+      switch (command) {
+        case "new":
+          if (activeThread?.project_id) {
+            void handleNewThread(activeThread.project_id);
+          }
+          break;
+        case "skills":
+          setSkillsOpen(true);
+          refreshThreadSkillsIfStale(activeThread?.id, true);
+          break;
+        case "terminal":
+          setTerminalOpen((v) => !v);
+          break;
+        case "inspector":
+          setInspectorOpen((v) => !v);
+          break;
+        case "trust":
+          void toggleTrustMode();
+          break;
+        case "settings":
+          openSettings("general");
+          break;
+      }
+    },
+    [activeThread?.id, activeThread?.project_id, openSettings, refreshThreadSkillsIfStale, settings?.trust_mode],
+  );
+
+  const handleSelectComposerMenuItem = useCallback(
+    (item: ComposerMenuItem) => {
+      if (!composerTrigger) return;
+      if (item.type === "slash-command") {
+        const next = replaceTriggerRange(prompt, composerTrigger.rangeStart, composerTrigger.rangeEnd, "");
+        setPrompt(next.text.trimStart());
+        setComposerCursor(0);
+        setDismissedTriggerKey(null);
+        executeDesktopSlashCommand(item.command);
+        return;
+      }
+      const replacement = skillReplacementText(composerTrigger, item);
+      const next = replaceTriggerRange(
+        prompt,
+        composerTrigger.rangeStart,
+        composerTrigger.rangeEnd,
+        replacement,
+      );
+      setPrompt(next.text);
+      setComposerCursor(next.cursor);
+      setDismissedTriggerKey(null);
+      setSlashActiveIdx(0);
+      requestAnimationFrame(() => {
+        const ta = composerRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(next.cursor, next.cursor);
+        }
+      });
+    },
+    [composerTrigger, executeDesktopSlashCommand, prompt],
+  );
+
+  const insertSkillFromPopover = useCallback(
+    (skill: SkillItem) => {
+      if (skill.user_invocable === false) return;
+      const trimmed = prompt.trim();
+      const collides = ["new", "skills", "terminal", "inspector", "trust", "settings"].includes(
+        skill.name.toLowerCase(),
+      );
+      const nextText =
+        trimmed.length === 0
+          ? `${collides ? "/skill:" : "/"}${skill.name} `
+          : `${prompt.trimEnd()} $${skill.name} `;
+      setPrompt(nextText);
+      setComposerCursor(nextText.length);
+      setSkillsOpen(false);
+      setDismissedTriggerKey(null);
+      requestAnimationFrame(() => {
+        const ta = composerRef.current;
+        if (ta) {
+          ta.focus();
+          ta.setSelectionRange(nextText.length, nextText.length);
+        }
+      });
+    },
+    [prompt],
+  );
+
   async function handleSend(mode: "send" | "queue" | "steer") {
     if (!activeThread) return;
+    if (attachments.length === 0 && attachedFiles.length === 0) {
+      const trimmedCmd = prompt.trim().toLowerCase();
+      const desktopCmdMatch = /^\/(new|skills|terminal|inspector|trust|settings)$/.exec(trimmedCmd);
+      if (desktopCmdMatch) {
+        setPrompt("");
+        setComposerCursor(0);
+        setDismissedTriggerKey(null);
+        executeDesktopSlashCommand(desktopCmdMatch[1] as DesktopSlashCommandId);
+        return;
+      }
+    }
     if (!cloudStatus?.signed_in) {
       setOnboardingDismissed(false);
       notify("Sign in to One AI Company to run agents");
@@ -1166,6 +1327,8 @@ export default function App() {
     const attNames = attachedFiles.map((f) => f.name);
     const draft = { prompt, attachments, attachedFiles };
     setPrompt("");
+    setComposerCursor(0);
+    setDismissedTriggerKey(null);
     setAttachments([]);
     setAttachedFiles([]);
     stickToBottomRef.current = true;
@@ -2939,7 +3102,18 @@ export default function App() {
 
                 {/* ── Composer (Concept 02: Floating Paper Capsule) ───────── */}
                 <div className="composer-wrap">
-                  <div className="composer-box" data-slot="composer">
+                  <div className="composer-box" data-slot="composer" ref={composerBoxRef}>
+                    {composerMenuOpen && composerTrigger && (
+                      <ComposerSlashMenu
+                        items={composerMenuItems}
+                        triggerKind={composerTrigger.kind}
+                        activeIdx={clampedSlashIdx}
+                        containerRef={composerBoxRef}
+                        onHighlight={setSlashActiveIdx}
+                        onSelect={handleSelectComposerMenuItem}
+                        onDismiss={() => setDismissedTriggerKey(composerTriggerKey)}
+                      />
+                    )}
                     <StepChecklist
                       steps={activeThread.steps || []}
                       isRunning={isRunning}
@@ -3264,7 +3438,14 @@ export default function App() {
                       data-slot="composer-input"
                       rows={2}
                       value={prompt}
-                      onChange={(e) => setPrompt(e.target.value)}
+                      onChange={(e) => {
+                        setPrompt(e.target.value);
+                        setComposerCursor(e.target.selectionStart ?? e.target.value.length);
+                        setDismissedTriggerKey(null);
+                      }}
+                      onClick={(e) => setComposerCursor(e.currentTarget.selectionStart ?? prompt.length)}
+                      onSelect={(e) => setComposerCursor(e.currentTarget.selectionStart ?? prompt.length)}
+                      onKeyUp={(e) => setComposerCursor(e.currentTarget.selectionStart ?? prompt.length)}
                       onPaste={(e) => {
                         const items = Array.from(e.clipboardData?.items || []);
                         const pastedFiles = items
@@ -3286,14 +3467,45 @@ export default function App() {
                         isWaiting
                           ? "Queue a follow-up for when the timer fires…"
                           : isRunning
-                            ? "Queue a follow-up or steer the active run…"
+                            ? "Queue a follow-up or steer the active run… (/ or $ for skills)"
                             : settings?.send_shortcut === "mod_enter"
-                              ? "Ask anything in this workspace… (⌘↵ to send)"
-                              : "Ask anything in this workspace…"
+                              ? "Ask anything in this workspace… (/ or $ for skills · ⌘↵ to send)"
+                              : "Ask anything in this workspace… (/ for skills & commands, $ for skills)"
                       }
                       onKeyDown={(e) => {
                         if (e.nativeEvent.isComposing) return;
                         const modEnterSend = settings?.send_shortcut === "mod_enter";
+                        if (composerMenuOpen) {
+                          if (e.key === "ArrowDown" || (e.key === "n" && e.ctrlKey && !e.metaKey && !e.altKey)) {
+                            if (composerMenuItems.length > 0) {
+                              e.preventDefault();
+                              setSlashActiveIdx((idx) => (idx + 1) % composerMenuItems.length);
+                            }
+                            return;
+                          }
+                          if (e.key === "ArrowUp" || (e.key === "p" && e.ctrlKey && !e.metaKey && !e.altKey)) {
+                            if (composerMenuItems.length > 0) {
+                              e.preventDefault();
+                              setSlashActiveIdx((idx) => (idx + composerMenuItems.length - 1) % composerMenuItems.length);
+                            }
+                            return;
+                          }
+                          if (e.key === "Escape") {
+                            e.preventDefault();
+                            setDismissedTriggerKey(composerTriggerKey);
+                            return;
+                          }
+                          if (e.key === "Tab" && composerMenuItems.length > 0) {
+                            e.preventDefault();
+                            handleSelectComposerMenuItem(composerMenuItems[clampedSlashIdx]);
+                            return;
+                          }
+                          if (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey && composerMenuItems.length > 0) {
+                            e.preventDefault();
+                            handleSelectComposerMenuItem(composerMenuItems[clampedSlashIdx]);
+                            return;
+                          }
+                        }
                         if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                           e.preventDefault();
                           handleSend(isRunning ? "steer" : "send");
@@ -3354,8 +3566,12 @@ export default function App() {
                         <button
                           type="button"
                           className={`capsule-chip ${skillsOpen ? "is-open" : ""}`}
-                          onClick={() => setSkillsOpen((v) => !v)}
-                          title="Inspect discovered SKILL.md files"
+                          onClick={() => {
+                            const next = !skillsOpen;
+                            setSkillsOpen(next);
+                            if (next) refreshThreadSkillsIfStale(activeThread.id, true);
+                          }}
+                          title="Inspect or insert discovered SKILL.md files (or type / or $ in the composer)"
                         >
                           Skills {skills.filter((s) => s.loaded).length}/{skills.length}
                         </button>
@@ -3421,32 +3637,62 @@ export default function App() {
                           >
                             <div
                               style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
                                 fontFamily: "var(--font-mono)",
-                                fontSize: 12,
+                                fontSize: 11.5,
                                 color: "var(--accent-pine)",
                                 fontWeight: 600,
                                 paddingBottom: 8,
                                 borderBottom: "1px solid var(--border-secondary)",
                               }}
                             >
-                              DISCOVERED SKILL.MD (~35 TOK/SKILL)
+                              <span>DISCOVERED SKILLS ({skills.length})</span>
+                              <span style={{ color: "var(--ink-soft)", fontWeight: 400, fontSize: 10.5 }}>
+                                Click or type / / $
+                              </span>
                             </div>
                             {skills.length === 0 ? (
-                              <div style={{ padding: "10px 0", fontSize: 13.5, color: "var(--ink-muted)" }}>
-                                No SKILL.md files found in ~/.agents/skills or this workspace.
+                              <div style={{ padding: "10px 0", fontSize: 13, color: "var(--ink-muted)" }}>
+                                No SKILL.md files found in .agents/skills, .claude/skills, .skills, skills, ~/.agents/skills, or ~/.claude/skills.
                               </div>
                             ) : (
-                              skills.map((s) => (
-                                <div key={s.name} style={{ padding: "8px 0", borderBottom: "1px solid var(--border-faint)" }}>
-                                  <div style={{ display: "flex", justifyContent: "space-between", fontFamily: "var(--font-mono)", fontSize: 12.5 }}>
-                                    <strong>{s.name}</strong>
-                                    <span style={{ color: s.loaded ? "var(--accent-pine)" : "var(--ink-soft)" }}>
-                                      {s.loaded ? "LOADED" : "INDEXED"}
-                                    </span>
-                                  </div>
-                                  <div style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>{s.description}</div>
-                                </div>
-                              ))
+                              skills.map((s) => {
+                                const scope = normalizeSkillScope(s);
+                                const invocable = s.user_invocable !== false;
+                                return (
+                                  <button
+                                    key={s.name}
+                                    type="button"
+                                    className="skills-popover-row"
+                                    disabled={!invocable}
+                                    title={invocable ? `Insert /${s.name} into composer` : "Agent-only skill (user-invocable: false)"}
+                                    onClick={() => insertSkillFromPopover(s)}
+                                  >
+                                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontFamily: "var(--font-mono)", fontSize: 12.5 }}>
+                                      <strong style={{ color: "var(--ink-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                        {invocable ? `/${s.name}` : s.name}
+                                      </strong>
+                                      <span style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0, fontSize: 10.5 }}>
+                                        {s.user_invocation_only ? (
+                                          <span className="composer-slash-manual">manual</span>
+                                        ) : null}
+                                        {!invocable ? (
+                                          <span className="composer-slash-manual">agent-only</span>
+                                        ) : null}
+                                        <span className={`composer-slash-badge is-${scope}`}>{scope}</span>
+                                        {s.loaded ? (
+                                          <span style={{ color: "var(--accent-pine)", fontWeight: 600 }}>LOADED</span>
+                                        ) : null}
+                                      </span>
+                                    </div>
+                                    {s.description ? (
+                                      <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>{s.description}</div>
+                                    ) : null}
+                                  </button>
+                                );
+                              })
                             )}
                           </div>
                         )}

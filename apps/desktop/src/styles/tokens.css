@@ -1131,6 +1131,25 @@ button { background: none; border: 0; padding: 0; cursor: pointer; }
   color: var(--ink-soft);
   font-size: 10.5px;
 }
+.msg-user-skills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+.msg-user-skill-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-secondary);
+  background: var(--accent-pine-soft);
+  color: var(--accent-pine);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
 
 .thread-list { display: flex; flex-direction: column; gap: 1px; }
 
@@ -2149,6 +2168,7 @@ button { background: none; border: 0; padding: 0; cursor: pointer; }
 .jump-bottom-btn:hover { background: var(--accent-pine); }
 
 .composer-box {
+  position: relative;
   max-width: 800px;
   margin: 0 auto;
   background: var(--bg-white);
@@ -2158,6 +2178,166 @@ button { background: none; border: 0; padding: 0; cursor: pointer; }
   display: flex;
   flex-direction: column;
   transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+/* ── T3-style Composer Slash & Skill Menu ───────────────────────────────── */
+.composer-slash-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
+  background: var(--bg-white);
+  border: 1px solid var(--border-primary);
+  border-radius: 13px;
+  box-shadow: 0 18px 42px rgba(20, 25, 23, 0.16), 0 2px 6px rgba(20, 25, 23, 0.06);
+  overflow: hidden;
+  z-index: 80;
+}
+[data-theme="dark"] .composer-slash-menu {
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.3);
+}
+.composer-slash-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border-faint);
+  background: var(--bg-paper);
+}
+.composer-slash-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--accent-pine);
+}
+.composer-slash-count {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent-pine-soft);
+  color: var(--accent-pine);
+  font-size: 10.5px;
+}
+.composer-slash-hint {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-soft);
+  white-space: nowrap;
+}
+.composer-slash-list {
+  max-height: 272px;
+  overflow-y: auto;
+  padding: 4px;
+}
+.composer-slash-empty {
+  padding: 12px 10px;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+.composer-slash-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.1s ease;
+}
+.composer-slash-row.is-active {
+  background: var(--accent-pine-soft);
+}
+.composer-slash-name {
+  flex-shrink: 0;
+  max-width: 38%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+.composer-slash-row.is-active .composer-slash-name {
+  color: var(--accent-pine);
+}
+.composer-slash-prefix {
+  color: var(--ink-soft);
+  font-weight: 500;
+}
+.composer-slash-desc {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+.composer-slash-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+.composer-slash-loaded {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent-pine);
+}
+.composer-slash-manual {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  border: 1px solid var(--border-secondary);
+  color: var(--ink-muted);
+}
+.composer-slash-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  background: var(--bg-paper);
+  color: var(--ink-secondary);
+  border: 1px solid var(--border-faint);
+}
+.composer-slash-badge.is-project {
+  background: var(--accent-pine-soft);
+  color: var(--accent-pine);
+  border-color: transparent;
+}
+.composer-slash-badge.is-command {
+  color: var(--ink-muted);
+}
+.skills-popover-row {
+  width: 100%;
+  text-align: left;
+  padding: 8px 6px;
+  border-radius: 8px;
+  border-bottom: 1px solid var(--border-faint);
+  background: transparent;
+  cursor: pointer;
+  display: block;
+  transition: background 0.12s ease;
+}
+.skills-popover-row:hover {
+  background: var(--bg-paper);
+}
+.skills-popover-row:disabled {
+  cursor: default;
+  opacity: 0.72;
+}
+.skills-popover-row:disabled:hover {
+  background: transparent;
 }
 [data-theme="dark"] .composer-box {
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.34), 0 1px 2px rgba(0, 0, 0, 0.24);

@@ -1820,8 +1820,30 @@ pub fn undo_files(cwd: &Path, wrap: &[String], plan: &UndoPlan) -> Result<(), St
 }
 
 // --- `.agents/skills/` Progressive Discovery ---
+#[cfg(test)]
 pub fn discover_skills(cwd: &Path) -> Vec<Value> {
     ofch_core::skills::discover_workspace_skills(cwd)
+        .into_iter()
+        .map(|s| {
+            json!({
+                "name": s.name,
+                "description": s.description,
+                "path": s.path,
+            })
+        })
+        .collect()
+}
+
+/// Discover all workspace + personal skills for CLI autocomplete, `/skills`, and explicit invocation.
+pub fn discover_all_skills(cwd: &Path) -> Vec<ofch_core::skills::DiscoveredSkill> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    ofch_core::skills::discover_cli_skills(cwd, home.as_deref())
+}
+
+/// Format passive model-invocable skills (capped at `MAX_SKILLS`, excluding `disable-model-invocation`)
+/// for `workspace_meta.skills`.
+pub fn passive_skills_json(skills: &[ofch_core::skills::DiscoveredSkill]) -> Vec<Value> {
+    ofch_core::skills::passive_model_skills(skills)
         .into_iter()
         .map(|s| {
             json!({

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Clock, FileText } from "lucide-react";
+import { Clock, FileText, Sparkles } from "lucide-react";
 import type { HistoryItem, Thread, ThreadTimer } from "../lib/types";
 import { Markdown } from "./Markdown";
 
@@ -238,6 +238,16 @@ export function Stream({
                       <FileText size={12} />
                       <span>{f.display_name || f.name}</span>
                       {f.size_bytes ? <span className="msg-user-file-sz">{fmtSize(f.size_bytes)}</span> : null}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {item.invoked_skills && item.invoked_skills.length > 0 && (
+                <div className="msg-user-skills">
+                  {item.invoked_skills.map((skillName) => (
+                    <span key={skillName} className="msg-user-skill-chip" title={`Invoked skill: ${skillName}`}>
+                      <Sparkles size={11} />
+                      <span>/{skillName}</span>
                     </span>
                   ))}
                 </div>

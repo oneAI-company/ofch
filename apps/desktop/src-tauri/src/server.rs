@@ -3811,6 +3811,9 @@ async fn h_thread_skills(State(state): State<Arc<AppState>>, AxPath(thread_id): 
                 "description": s.description,
                 "path": s.path,
                 "source": s.source,
+                "scope": s.scope,
+                "user_invocable": s.user_invocable,
+                "user_invocation_only": s.user_invocation_only,
                 "loaded": is_loaded,
             })
         })
