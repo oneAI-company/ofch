@@ -162,8 +162,7 @@ sys.exit(os.waitstatus_to_exitcode(pty.spawn(size + sys.argv[1:])))";
     }
 
     fn saved_sessions(&self) -> Vec<Value> {
-        let files = fs::read_dir(self.dir.join("data/cli-sessions")).unwrap().flatten();
-        files.map(|f| serde_json::from_str(&fs::read_to_string(f.path()).unwrap()).unwrap()).collect()
+        ofch_core::sessions::list_unified_sessions(&self.dir.join("data"), 100)
     }
 }
 
@@ -1527,4 +1526,118 @@ os.close(master)
 "#;
     let out = run_pty_python_test(&s, script);
     assert!(out.status.success(), "SIGTERM raw-mode cleanup test failed (rc={:?}):\n{}", out.status.code(), text(&out.stderr));
+}
+
+#[test]
+fn cli_run_syncs_to_desktop_state_and_ui_history() {
+    let s = Setup::new(vec![calls(&[bash("echo synced-ok")]), answer("All synced.")]);
+    let out = s.run(&["exec", "run a check"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+
+    let data_dir = s.dir.join("data");
+    let state: Value = serde_json::from_str(&fs::read_to_string(data_dir.join("state.json")).unwrap()).unwrap();
+    let projects = state["projects"].as_array().unwrap();
+    let threads = state["threads"].as_array().unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(threads.len(), 1);
+    let thr = &threads[0];
+    let tid = thr["id"].as_str().unwrap();
+    assert_eq!(thr["source"].as_str(), Some("cli"));
+    assert_eq!(thr["status"].as_str(), Some("done"));
+    assert_eq!(thr["turns"].as_u64(), Some(2));
+
+    let sess_dir = data_dir.join("sessions").join(tid);
+    let transcript: Value = serde_json::from_str(&fs::read_to_string(sess_dir.join("transcript.json")).unwrap()).unwrap();
+    assert_eq!(transcript.as_array().unwrap().len(), 4);
+    let ui_hist: Value = serde_json::from_str(&fs::read_to_string(sess_dir.join("ui_history.json")).unwrap()).unwrap();
+    let arr = ui_hist.as_array().unwrap();
+    assert_eq!(arr.len(), 3); // user + tool turn + final answer turn
+    assert_eq!(arr[0]["kind"].as_str(), Some("user"));
+    assert_eq!(arr[0]["text"].as_str(), Some("run a check"));
+    assert_eq!(arr[1]["tools"][0]["cmd"].as_str(), Some("echo synced-ok"));
+    assert_eq!(arr[2]["text"].as_str(), Some("All synced."));
+}
+
+#[test]
+fn cli_continues_desktop_worktree_thread_and_respects_turn_lock() {
+    let s = Setup::new(vec![calls(&[bash("pwd")]), answer("Continued in worktree.")]);
+    let data_dir = s.dir.join("data");
+    let repo = fs::canonicalize(s.dir.join("project")).unwrap();
+    let wt = s.dir.join("wt-desk");
+    fs::create_dir_all(&wt).unwrap();
+    let wt_canon = fs::canonicalize(&wt).unwrap();
+
+    // Seed a Desktop-managed worktree thread
+    let sess_dir = ofch_core::sessions::verified_session_dir(&data_dir, "thr-desk-1").unwrap();
+    fs::write(
+        sess_dir.join("transcript.json"),
+        serde_json::to_string_pretty(&json!([
+            { "role": "user", "parts": [{ "text": "Start from Desktop" }] },
+            { "role": "model", "parts": [{ "text": "Ready in worktree." }] }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(sess_dir.join("turn_state.json"), r#"{"v":1,"s":"desk-state"}"#).unwrap();
+    fs::write(
+        sess_dir.join("ui_history.json"),
+        serde_json::to_string_pretty(&json!([
+            { "kind": "user", "text": "Start from Desktop", "ts": "2026-12-28T10:00:00Z" },
+            { "kind": "turn", "turn": 1, "text": "Ready in worktree.", "tools": [], "ts": "2026-12-28T10:00:05Z" }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        data_dir.join("state.json"),
+        serde_json::to_string_pretty(&json!({
+            "projects": [{ "id": "proj-1", "name": "project", "path": repo.to_string_lossy(), "readonly_folders": [] }],
+            "threads": [{
+                "id": "thr-desk-1",
+                "project_id": "proj-1",
+                "project_name": "project",
+                "repo_path": repo.to_string_lossy(),
+                "workspace_path": wt_canon.to_string_lossy(),
+                "workspace_mode": "worktree",
+                "branch": "ofch/thr-desk-1",
+                "base_sha": "abc123",
+                "title": "Start from Desktop",
+                "model": "gemini-4-neon",
+                "effort": "auto",
+                "status": "idle",
+                "turns": 1,
+                "cost_usd": 0.05,
+                "pinned": true,
+                "archived": false,
+                "updated_at": "2026-12-28T10:00:05Z"
+            }],
+            "timers": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    // 1. While Desktop holds the turn lock, CLI refuses cleanly without hitting the LLM
+    let desk_lock = ofch_core::sessions::SessionTurnLock::try_acquire(&data_dir, "thr-desk-1", "desktop").unwrap();
+    let blocked = s.run(&["exec", "-c", "add more"]);
+    assert!(!blocked.status.success());
+    assert!(text(&blocked.stderr).contains("OFCH Desktop"), "{}", text(&blocked.stderr));
+    assert!(s.requests().is_empty());
+    drop(desk_lock);
+
+    // 2. Once unlocked, `ofch exec -c` from the main repo automatically resumes inside the Desktop worktree
+    let ok = s.run(&["exec", "-c", "add more"]);
+    assert!(ok.status.success(), "{}", text(&ok.stderr));
+    let reqs = s.requests();
+    assert_eq!(reqs[0]["thread_id"].as_str(), Some("thr-desk-1"));
+    assert_eq!(
+        fs::canonicalize(reqs[0]["workspace_meta"]["workspace_dir"].as_str().unwrap()).unwrap(),
+        wt_canon
+    );
+    let state: Value = serde_json::from_str(&fs::read_to_string(data_dir.join("state.json")).unwrap()).unwrap();
+    assert_eq!(state["threads"][0]["pinned"], json!(true));
+    assert_eq!(state["threads"][0]["workspace_mode"], json!("worktree"));
+    assert_eq!(state["threads"][0]["branch"], json!("ofch/thr-desk-1"));
+    let ui_hist: Value = serde_json::from_str(&fs::read_to_string(sess_dir.join("ui_history.json")).unwrap()).unwrap();
+    assert_eq!(ui_hist.as_array().unwrap().len(), 5); // 2 desktop + user + tool turn + final turn
 }

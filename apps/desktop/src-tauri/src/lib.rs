@@ -308,6 +308,7 @@ pub fn run() {
         rt.block_on(async move {
             server::spawn_timer_scheduler(srv_state.clone());
             server::spawn_customization_watcher(srv_state.clone());
+            server::spawn_session_sync_watcher(srv_state.clone());
             remote::spawn_remote_bridge(srv_state.clone());
             let router = server::build_router(srv_state);
             let listener = tokio::net::TcpListener::from_std(std_listener).expect("tokio TcpListener");

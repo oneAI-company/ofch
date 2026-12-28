@@ -15,7 +15,7 @@ use config::{
     extract_meaningful_commands, fetch_gcloud_access_token, fmt_usd_short, format_savings_compact,
     get_git_info, index_workspace_files, last_session_in, list_cli_sessions, load_config,
     load_local_keys, load_session, local_provider_ids, make_session_id, mime_for_path,
-    model_sort_key, notify_completion, persist_cli_session, plan_undo,
+    model_sort_key, notify_completion, ofch_data_dir, persist_cli_session, plan_undo,
     print_git_diff, resolve_byok_headers, resolve_savings_policy, save_config_key,
     save_local_keys, save_piped_text, save_session, summarize_local_providers, undo_files,
     validate_api_url, GitSnapshot, Snapshots, DEFAULT_API_URL, DEFAULT_MODEL,
@@ -27,6 +27,9 @@ use ofch_core::mcp_host::{Change, McpHost};
 use ofch_core::provider::summarize_org_providers;
 use ofch_core::rules::{add_referenced_files, discover_project_rules, discover_referenced_files};
 use ofch_core::sandbox::{detect_sandbox_credential_denial, linux_sandbox_problem, redact_secrets, sandbox_available};
+use ofch_core::sessions::{
+    file_stamp, load_unified_session_by_id, resolve_resume_workspace, utc_now_iso, SessionTurnLock,
+};
 use ofch_core::validate::{
     validate_aws_region, validate_external_http_url, validate_gcp_project_id,
     validate_vertex_location,
@@ -1167,9 +1170,13 @@ struct SessionState {
     turn_state: Value,
     base_thinking: String,
     spent_usd: f64,
+    last_saved_spent_usd: f64,
     total_turns: usize,
     last_ctx_tok: u64,
     last_cache_pct: u64,
+    branch: String,
+    transcript_stamp: u64,
+    pending_ui_entries: Vec<Value>,
     checkpoints: Vec<Checkpoint>,
 }
 
@@ -1193,6 +1200,7 @@ impl SessionState {
             }
             self.turn_state = cp.turn_state;
             self.base_thinking = cp.base_thinking;
+            self.pending_ui_entries.clear();
         }
     }
 
@@ -1212,9 +1220,13 @@ impl SessionState {
             turn_state: json!({}),
             base_thinking: String::new(),
             spent_usd: 0.0,
+            last_saved_spent_usd: 0.0,
             total_turns: 0,
             last_ctx_tok: 0,
             last_cache_pct: 0,
+            branch: String::new(),
+            transcript_stamp: 0,
+            pending_ui_entries: Vec::new(),
             checkpoints: Vec::new(),
         }
     }
@@ -1228,23 +1240,88 @@ impl SessionState {
             .filter(|s| ofch_core::validate::validate_session_id(s).is_ok())
             .map(String::from)
             .unwrap_or_else(make_session_id);
+        let spent = rec.get("spent_usd").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let stamp = rec
+            .get("transcript_stamp")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| {
+                file_stamp(&ofch_data_dir().join("sessions").join(&id).join("transcript.json"))
+            });
         Self {
             id,
             title: rec.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
             contents,
             turn_state: rec.get("turn_state").cloned().unwrap_or_else(|| json!({})),
             base_thinking: rec.get("base_thinking_level").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            spent_usd: rec.get("spent_usd").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            spent_usd: spent,
+            last_saved_spent_usd: spent,
             total_turns: rec.get("turns").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-            last_ctx_tok: 0,
-            last_cache_pct: 0,
+            last_ctx_tok: rec.get("ctx_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+            last_cache_pct: rec.get("cache_pct").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as u64,
+            branch: rec.get("branch").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            transcript_stamp: stamp,
+            pending_ui_entries: Vec::new(),
             checkpoints: Vec::new(),
         }
     }
+
+    /// Reload transcript & state from disk if Desktop or Mobile added turns while this CLI stayed open.
+    fn sync_from_disk_if_newer(&mut self) -> Option<usize> {
+        let data_dir = ofch_data_dir();
+        let cur_stamp = file_stamp(&data_dir.join("sessions").join(&self.id).join("transcript.json"));
+        if cur_stamp == 0 || cur_stamp == self.transcript_stamp {
+            return None;
+        }
+        let rec = load_unified_session_by_id(&data_dir, &self.id)?;
+        let mut disk_contents = rec.get("contents").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        add_missing_answers(&mut disk_contents);
+        let prev_turns = self.total_turns;
+        let disk_turns = rec.get("turns").and_then(|v| v.as_u64()).unwrap_or(prev_turns as u64) as usize;
+        let disk_spent = rec.get("spent_usd").and_then(|v| v.as_f64()).unwrap_or(self.spent_usd);
+        self.contents = disk_contents;
+        self.turn_state = rec.get("turn_state").cloned().unwrap_or_else(|| json!({}));
+        if let Some(bt) = rec.get("base_thinking_level").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            self.base_thinking = bt.to_string();
+        }
+        if let Some(t) = rec.get("title").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            self.title = t.to_string();
+        }
+        self.spent_usd = disk_spent;
+        self.last_saved_spent_usd = disk_spent;
+        self.total_turns = disk_turns;
+        self.last_ctx_tok = rec.get("ctx_tokens").and_then(|v| v.as_u64()).unwrap_or(self.last_ctx_tok);
+        self.last_cache_pct = rec.get("cache_pct").and_then(|v| v.as_f64()).map(|n| n.round() as u64).unwrap_or(self.last_cache_pct);
+        self.transcript_stamp = cur_stamp;
+        self.pending_ui_entries.clear();
+        Some(disk_turns.saturating_sub(prev_turns))
+    }
 }
 
-fn save_state(state: &SessionState, opts: &RunOpts) {
-    persist_cli_session(&state.id, &state.title, &opts.workspace, &opts.model, &opts.effort, state.spent_usd, state.total_turns, &state.base_thinking, &state.turn_state, &state.contents);
+fn save_state_ex(state: &mut SessionState, opts: &RunOpts, status: &str, reset_ui_history: bool) {
+    let delta = (state.spent_usd - state.last_saved_spent_usd).max(0.0);
+    let append = std::mem::take(&mut state.pending_ui_entries);
+    let branch_opt = if state.branch.is_empty() { None } else { Some(state.branch.as_str()) };
+    persist_cli_session(
+        &state.id,
+        &state.title,
+        &opts.workspace,
+        branch_opt,
+        &opts.model,
+        &opts.effort,
+        status,
+        state.spent_usd,
+        delta,
+        state.total_turns,
+        state.last_ctx_tok,
+        state.last_cache_pct,
+        &state.base_thinking,
+        &state.turn_state,
+        &state.contents,
+        &append,
+        reset_ui_history,
+    );
+    state.last_saved_spent_usd = state.spent_usd;
+    state.transcript_stamp = file_stamp(&ofch_data_dir().join("sessions").join(&state.id).join("transcript.json"));
 }
 
 fn format_utc_hms() -> String {
@@ -1316,7 +1393,7 @@ fn run_turn_loop(prompt: &str, opts: &mut RunOpts, state: &mut SessionState, the
     let turns_before = state.total_turns;
     let outcome = run_turn_loop_inner(prompt, opts, state, theme);
     if outcome == Outcome::Cancelled {
-        save_state(state, opts);
+        save_state_ex(state, opts, "aborted", false);
         if opts.json_mode {
             print_event(done_event("cancelled", state, state.total_turns - turns_before), opts.events_to_stderr);
         } else {
@@ -1366,6 +1443,7 @@ fn rewind(state: &mut SessionState, idx: usize, opts: &RunOpts, theme: &Theme) {
         shown = Some(plan);
     }
     state.rewind_to(idx);
+    save_state_ex(state, opts, "idle", true);
     println!("{} Rewound context before \"{label}\".{note}\n", accent("✓", theme, c));
 }
 
@@ -1477,6 +1555,36 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
     )
     .ok();
 
+    // Single-writer session turn lock (prevents CLI + Desktop colliding on the same thread)
+    let _turn_lock = match SessionTurnLock::try_acquire(&ofch_data_dir(), &state.id, "cli") {
+        Ok(lock) => lock,
+        Err(holder) => {
+            let who = if holder.client == "desktop" { "OFCH Desktop" } else { "another OFCH session" };
+            let msg = format!("Session `{}` is currently running in {who}. Wait for that turn to finish or start a new session.", state.id);
+            if opts.json_mode {
+                emit_json(json!({ "type": "error", "message": msg }));
+            } else {
+                eprintln!("{} {msg}", amber("!", ec));
+            }
+            return Outcome::Failed;
+        }
+    };
+    if let Some(new_turns) = state.sync_from_disk_if_newer() {
+        if !opts.json_mode {
+            let note = if new_turns > 0 {
+                format!("Synced {new_turns} new turn(s) from Desktop")
+            } else {
+                "Synced latest session state from Desktop".to_string()
+            };
+            eprintln!("  {} {}", accent("↻", theme, ec), dim(&note, ec));
+        }
+    }
+    if state.branch.is_empty() {
+        if let Some((br, _)) = get_git_info(&opts.workspace, &sandbox::own_wrap(&opts.workspace, opts.trust)) {
+            state.branch = br;
+        }
+    }
+
     // Save pre-turn checkpoint for `/undo` and `/rewind` (restores BOTH chat context + git files!)
     let label_short: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(48).collect();
     state.checkpoints.push(Checkpoint {
@@ -1496,6 +1604,13 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
     let user_parts = build_user_parts(prompt, &opts.files);
     opts.files.clear();
     state.contents.push(json!({ "role": "user", "parts": user_parts }));
+    state.pending_ui_entries.push(json!({
+        "kind": "user",
+        "text": prompt,
+        "ts": utc_now_iso(),
+        "source": "cli",
+    }));
+    save_state_ex(state, opts, "running", false);
     let mut last_tool = Value::Null;
     let t0 = Instant::now();
     let client = match build_http_client(Duration::from_secs(360)) {
@@ -1581,7 +1696,10 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 }
             };
             spin.stop(None);
-            let Some(res) = res else { return Outcome::Cancelled };
+            let Some(res) = res else {
+                save_state_ex(state, opts, "aborted", false);
+                return Outcome::Cancelled;
+            };
 
             match res {
                 Ok(r) if r.status().as_u16() == 429 && !opts.json_mode => {
@@ -1592,12 +1710,14 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(15);
                     if !wait_rate_limit_countdown(retry_s, theme, &cancel) {
+                        save_state_ex(state, opts, "aborted", false);
                         return Outcome::Cancelled;
                     }
                     continue;
                 }
                 Ok(r) => break r,
                 Err(err) => {
+                    save_state_ex(state, opts, "error", false);
                     if opts.json_mode {
                         emit_json(json!({ "type": "error", "message": format!("Request failed: {err}") }));
                     } else {
@@ -1609,6 +1729,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         };
 
         if !resp.status().is_success() {
+            save_state_ex(state, opts, "error", false);
             let code = resp.status().as_u16();
             let err_raw = resp.text().unwrap_or_default();
             let err_text = extract_http_error_detail(&err_raw);
@@ -1629,6 +1750,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         let step: Value = match resp.json() {
             Ok(v) => v,
             Err(err) => {
+                save_state_ex(state, opts, "error", false);
                 if opts.json_mode {
                     emit_json(json!({ "type": "error", "message": format!("Invalid JSON from server: {err}") }));
                 } else {
@@ -1640,9 +1762,11 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         if step["turn_state"].is_object() {
             state.turn_state = step["turn_state"].clone();
         }
+        let mut turn_compacted = false;
         if let Some(comp) = step["compacted_contents"].as_array() {
             if !comp.is_empty() {
                 state.apply_compaction(comp.clone());
+                turn_compacted = true;
                 if opts.json_mode {
                     emit_json(json!({ "type": "compaction", "entries": state.contents.len() }));
                 }
@@ -1658,12 +1782,14 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         state.spent_usd += step_cost;
         let in_tok = step["input_tokens"].as_u64().unwrap_or(0);
         let cached_tok = step["cached_tokens"].as_u64().unwrap_or(0);
+        let out_tok = step["output_tokens"].as_u64().unwrap_or(0);
         let cache_pct = if in_tok > 0 { (100 * cached_tok) / in_tok } else { 0 };
         let elapsed = t0.elapsed().as_secs();
         state.last_ctx_tok = in_tok;
         state.last_cache_pct = cache_pct;
 
         let t_lvl = step["thinking_level"].as_str().unwrap_or(&opts.effort);
+        let thoughts_txt = step["thoughts"].as_str().unwrap_or("");
         let sav_tag = format_savings_compact(state.spent_usd, sess.get("org"));
         let sav_plain = if sav_tag.is_empty() { String::new() } else { format!(" ({sav_tag})") };
         let sav_pretty = if sav_tag.is_empty() { String::new() } else { format!(" {}", accent(&format!("({sav_tag})"), theme, ec)) };
@@ -1723,8 +1849,32 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
             add_missing_answers(&mut state.contents);
         }
 
+        let mut ui_turn_record = json!({
+            "kind": "turn",
+            "turn": state.total_turns,
+            "model": opts.model,
+            "thinking_level": t_lvl,
+            "thoughts": thoughts_txt,
+            "text": txt,
+            "tools": [],
+            "input_tokens": in_tok,
+            "cached_tokens": cached_tok,
+            "cache_pct": cache_pct as f64,
+            "output_tokens": out_tok,
+            "cost_usd": state.spent_usd,
+            "meter": plain_hud,
+            "ts": utc_now_iso(),
+            "source": "cli",
+        });
+        if turn_compacted {
+            ui_turn_record["transcript_reset"] = json!(true);
+        }
+
         if calls.is_empty() {
-            save_state(state, opts);
+            ui_turn_record["transcript_len"] = json!(state.contents.len());
+            state.pending_ui_entries.push(ui_turn_record);
+            let final_status = if empty { "error" } else if stop_reason.is_some() { "incomplete_reply" } else { "done" };
+            save_state_ex(state, opts, final_status, false);
             if opts.json_mode {
                 emit_json(if empty { json!({ "type": "error", "message": EMPTY_ANSWER }) } else { json!({ "type": "message", "text": txt }) });
                 emit_json(done_event(stop_reason.unwrap_or(if empty { "empty_answer" } else { "finished" }), state, turn));
@@ -1747,7 +1897,9 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         }
 
         let mut fn_responses = Vec::new();
+        let mut ui_turn_tools: Vec<Value> = Vec::new();
         for (tc, allowed) in &calls {
+            let t_tool_start = Instant::now();
             let name = call_name(tc);
             let cmd = tc.pointer("/args/command").and_then(|v| v.as_str()).unwrap_or("");
             let summary = tc.pointer("/args/summary").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1765,6 +1917,15 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                     eprintln!("  {} {} {}\n    {} {}", red("✗ (126)", ec), bold(name, ec), dim(&label, ec), dim("│", ec), red(&output, ec));
                 }
                 fn_responses.push(answer(name, 126, &output));
+                ui_turn_tools.push(json!({
+                    "kind": name,
+                    "cmd": cmd,
+                    "summary": label,
+                    "exit": 126,
+                    "duration": "0.0s",
+                    "output": output,
+                    "truncated": false,
+                }));
             } else if cancel.load(Ordering::Relaxed) {
                 fn_responses.push(answer(name, 130, "[cancelled]"));
             } else if name == "bash" {
@@ -1873,6 +2034,17 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 }
                 let tail: String = output.chars().rev().take(2000).collect::<String>().chars().rev().collect();
                 last_tool = json!({ "tool": "bash", "command": cmd, "exit_code": code, "output": tail });
+                let ui_out: String = output.chars().take(8000).collect();
+                let ui_trunc = ui_out.len() < output.len();
+                ui_turn_tools.push(json!({
+                    "kind": "bash",
+                    "cmd": cmd,
+                    "summary": label,
+                    "exit": code,
+                    "duration": format!("{:.1}s", t_tool_start.elapsed().as_secs_f64()),
+                    "output": ui_out,
+                    "truncated": ui_trunc,
+                }));
                 let mut fr_resp = json!({ "exit_code": code, "output": format!("{output}\n{plain_hud}") });
                 if let Some(lp) = log_path {
                     fr_resp["log_path"] = json!(lp);
@@ -1900,6 +2072,15 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                     let mark = if code == 0 { accent("✓", theme, ec) } else { red("✗", ec) };
                     eprintln!("  {mark} {} {}", bold("view_image", ec), dim(if code == 0 { path } else { &note }, ec));
                 }
+                ui_turn_tools.push(json!({
+                    "kind": "view_image",
+                    "cmd": path,
+                    "summary": path,
+                    "exit": code,
+                    "duration": format!("{:.1}s", t_tool_start.elapsed().as_secs_f64()),
+                    "output": note,
+                    "truncated": false,
+                }));
                 let mut response = json!({ "name": name, "response": { "exit_code": code, "output": format!("{note}\n{plain_hud}") } });
                 if let Some(parts) = image {
                     response["parts"] = parts;
@@ -1915,10 +2096,23 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
             eprintln!("{pretty_hud}");
         }
         state.contents.push(json!({ "role": "user", "parts": fn_responses }));
+        ui_turn_record["tools"] = Value::Array(ui_turn_tools);
+        ui_turn_record["transcript_len"] = json!(state.contents.len());
+        state.pending_ui_entries.push(ui_turn_record);
         if cancel.load(Ordering::Relaxed) {
+            save_state_ex(state, opts, "aborted", false);
             return Outcome::Cancelled;
         }
-        save_state(state, opts);
+        let hit_cost_cap = opts.max_cost.is_some_and(|cap| state.spent_usd >= cap);
+        let hit_turn_cap = turn == opts.max_turns;
+        let step_status = if hit_cost_cap {
+            "cost_cap"
+        } else if hit_turn_cap {
+            "step_limit"
+        } else {
+            "running"
+        };
+        save_state_ex(state, opts, step_status, false);
 
         if let Some(cap) = opts.max_cost {
             if state.spent_usd >= cap {
@@ -1931,7 +2125,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
             }
         }
     }
-    save_state(state, opts);
+    save_state_ex(state, opts, "step_limit", false);
     if opts.json_mode {
         emit_json(done_event("max_turns", state, opts.max_turns));
     } else {
@@ -2209,32 +2403,55 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
                 continue;
             }
             "/resume" => {
-                let mut saved = list_cli_sessions(20);
+                let mut saved = list_cli_sessions(25);
                 if saved.is_empty() {
                     println!("{}", dim("  No saved sessions yet.\n", c));
                     continue;
                 }
-                let cwd_s = opts.workspace.display().to_string();
-                saved.sort_by_key(|r| if r["cwd"].as_str() == Some(cwd_s.as_str()) { 0 } else { 1 });
-                saved.truncate(9);
+                let cwd_canon = std::fs::canonicalize(&opts.workspace).unwrap_or_else(|_| opts.workspace.clone());
+                let is_same_repo = |r: &Value| {
+                    ["cwd", "repo_path"].iter().any(|k| {
+                        r.get(*k)
+                            .and_then(|v| v.as_str())
+                            .map(Path::new)
+                            .filter(|p| p.is_absolute())
+                            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) == cwd_canon)
+                            .unwrap_or(false)
+                    })
+                };
+                saved.sort_by_key(|r| if is_same_repo(r) { 0 } else { 1 });
+                saved.truncate(12);
                 let items: Vec<MenuItem> = saved
                     .iter()
                     .map(|r| {
-                        let same = r["cwd"].as_str() == Some(cwd_s.as_str());
+                        let same = is_same_repo(r);
+                        let src = if r["source"].as_str() == Some("desktop") { "Desktop" } else { "CLI" };
+                        let wt = if r["workspace_mode"].as_str() == Some("worktree") { " · worktree" } else { "" };
                         let tag = if same { "● this repo · " } else { "" };
                         MenuItem {
                             value: r["id"].as_str().unwrap_or("").into(),
                             label: r["title"].as_str().unwrap_or("Untitled").chars().take(40).collect(),
-                            meta: format!("{tag}${:.4}", r["spent_usd"].as_f64().unwrap_or(0.0)),
+                            meta: format!("{tag}{src}{wt} · ${:.4}", r["spent_usd"].as_f64().unwrap_or(0.0)),
                         }
                     })
                     .collect();
-                if let Some(pid) = select_menu("Resume session", &items, Some(&state.id), &theme) {
+                if let Some(pid) = select_menu("Resume session (CLI + Desktop)", &items, Some(&state.id), &theme) {
                     if let Some(rec) = saved.iter().find(|r| r["id"].as_str() == Some(&pid)) {
                         state = SessionState::from_record(rec);
                         if let Some(m) = rec["model"].as_str() { if !m.is_empty() { opts.model = m.into(); } }
                         if let Some(e) = rec["effort"].as_str() { if !e.is_empty() { opts.effort = e.into(); } }
-                        println!("{} Resumed {} {}\n", accent("✓", &theme, c), bold(&state.title, c), dim(&format!("(${:.4})", state.spent_usd), c));
+                        let (ws, is_wt) = resolve_resume_workspace(rec, &opts.workspace);
+                        let ws_note = if ws != opts.workspace {
+                            opts.workspace = ws.clone();
+                            if is_wt {
+                                format!(" · worktree {}", ws.display())
+                            } else {
+                                format!(" · {}", ws.display())
+                            }
+                        } else {
+                            String::new()
+                        };
+                        println!("{} Resumed {} {}\n", accent("✓", &theme, c), bold(&state.title, c), dim(&format!("(${:.4}{ws_note})", state.spent_usd), c));
                     }
                 }
                 continue;
@@ -2969,19 +3186,30 @@ fn run_cli(args: Vec<String>) -> i32 {
             eprintln!("No saved session in this folder yet. This is a new one.");
         }
     } else if opts.resume_session && io::stdin().is_terminal() {
-        let saved = list_cli_sessions(9);
+        let saved = list_cli_sessions(12);
         if !saved.is_empty() {
             let items: Vec<MenuItem> = saved
                 .iter()
-                .map(|r| MenuItem {
-                    value: r["id"].as_str().unwrap_or("").into(),
-                    label: r["title"].as_str().unwrap_or("Untitled").chars().take(40).collect(),
-                    meta: format!("${:.4}", r["spent_usd"].as_f64().unwrap_or(0.0)),
+                .map(|r| {
+                    let src = if r["source"].as_str() == Some("desktop") { "Desktop" } else { "CLI" };
+                    let wt = if r["workspace_mode"].as_str() == Some("worktree") { " · worktree" } else { "" };
+                    MenuItem {
+                        value: r["id"].as_str().unwrap_or("").into(),
+                        label: r["title"].as_str().unwrap_or("Untitled").chars().take(40).collect(),
+                        meta: format!("{src}{wt} · ${:.4}", r["spent_usd"].as_f64().unwrap_or(0.0)),
+                    }
                 })
                 .collect();
-            if let Some(pid) = select_menu("Resume session", &items, None, &theme) {
+            if let Some(pid) = select_menu("Resume session (CLI + Desktop)", &items, None, &theme) {
                 resumed = saved.into_iter().find(|r| r["id"].as_str() == Some(&pid));
             }
+        }
+    }
+
+    if let Some(ref rec) = resumed {
+        let (ws, _is_wt) = resolve_resume_workspace(rec, &opts.workspace);
+        if ws.is_dir() {
+            opts.workspace = ws;
         }
     }
 

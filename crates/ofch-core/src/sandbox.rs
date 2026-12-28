@@ -104,7 +104,7 @@ const CREDENTIAL_FILES: &[&str] = &[
 ];
 
 /// Our own settings, relative to the data folder. Off limits even in the Mac app's trust mode.
-const PRIVATE_DATA_FILES: &[&str] = &["settings.json", "state.json", ".secrets.json"];
+const PRIVATE_DATA_FILES: &[&str] = &["settings.json", "state.json", ".state.lock", ".secrets.json"];
 
 fn escape_sbpl(path: &Path) -> String {
     path.to_string_lossy()

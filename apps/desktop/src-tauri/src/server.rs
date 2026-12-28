@@ -205,8 +205,12 @@ impl AppState {
             .map(|mut t| {
                 let tid = t.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let thr_timers: Vec<&ThreadTimer> = armed_all.iter().filter(|tm| tm.thread_id == tid).collect();
-                let eff = self.effective_status(&t, active_ids.contains(&tid), !thr_timers.is_empty());
+                let ext_lock = ofch_core::sessions::inspect_external_turn_lock(&self.store.data_dir, &tid);
+                let eff = self.effective_status(&t, active_ids.contains(&tid) || ext_lock.is_some(), !thr_timers.is_empty());
                 t["status"] = Value::String(eff);
+                if let Some(info) = ext_lock {
+                    t["running_client"] = Value::String(info.client);
+                }
                 t["timers"] = json!(thr_timers);
                 t["pending_approval"] = read_pending_host_approval(&self.store.data_dir, &tid).unwrap_or(Value::Null);
                 t
@@ -309,6 +313,7 @@ impl AppState {
         let pending_approval = read_pending_host_approval(&self.store.data_dir, &tid);
         let pending_shell = read_pending_shell_events(&sess);
         let running = self.active_runs.lock().unwrap().contains_key(&tid);
+        let ext_lock = ofch_core::sessions::inspect_external_turn_lock(&self.store.data_dir, &tid);
         let armed_timers = self.store.list_armed_timers(Some(&tid));
         let queued: Vec<String> = self
             .followups
@@ -317,7 +322,10 @@ impl AppState {
             .get(&tid)
             .map(|q| q.iter().cloned().collect())
             .unwrap_or_default();
-        let eff = self.effective_status(&thread, running, !armed_timers.is_empty());
+        let eff = self.effective_status(&thread, running || ext_lock.is_some(), !armed_timers.is_empty());
+        if let Some(info) = ext_lock {
+            thread["running_client"] = Value::String(info.client);
+        }
         let proj_id = thread.get("project_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
         if !thread.get("extra_folders").map(|v| v.is_array()).unwrap_or(false) {
             thread["extra_folders"] = json!([]);
@@ -2137,6 +2145,13 @@ async fn h_patch_thread(
     let Some(mut t) = state.store.get_thread(&thread_id) else {
         return err_resp(StatusCode::NOT_FOUND, "Thread not found");
     };
+    if let Some(holder) = ofch_core::sessions::inspect_external_turn_lock(&state.store.data_dir, &thread_id) {
+        let who = if holder.client == "cli" { "the OFCH CLI" } else { &holder.client };
+        return err_resp(
+            StatusCode::CONFLICT,
+            format!("This session is currently running in {who}. Wait for the turn to finish before sending a message."),
+        );
+    }
     if let Some(title) = req.title {
         if !title.trim().is_empty() {
             t["title"] = Value::String(title.trim().to_string());
@@ -2910,6 +2925,85 @@ pub fn spawn_customization_watcher(state: Arc<AppState>) {
     });
 }
 
+/// Watches `<data_dir>/state.json` and external CLI session turn locks so sessions started
+/// or updated in `ofch` CLI appear live in Desktop and paired Mobile apps without restarting.
+pub fn spawn_session_sync_watcher(state: Arc<AppState>) {
+    fn snapshot_state(store: &DeskStore) -> (Vec<String>, HashMap<String, (String, u64, String, u64)>, HashSet<String>) {
+        let proj_ids: Vec<String> = store
+            .list_projects()
+            .into_iter()
+            .filter_map(|p| p.get("id").and_then(|v| v.as_str()).map(String::from))
+            .collect();
+        let mut threads_map: HashMap<String, (String, u64, String, u64)> = HashMap::new();
+        let mut ext_locks: HashSet<String> = HashSet::new();
+        for t in store.list_threads() {
+            let Some(tid) = t.get("id").and_then(|v| v.as_str()).map(String::from) else {
+                continue;
+            };
+            let upd = t.get("updated_at").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let turns = t.get("turns").and_then(|v| v.as_u64()).unwrap_or(0);
+            let status = t.get("status").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let hist_stamp = ofch_core::sessions::file_stamp(
+                &store.sessions_dir.join(&tid).join("ui_history.json"),
+            );
+            if ofch_core::sessions::inspect_external_turn_lock(&store.data_dir, &tid).is_some() {
+                ext_locks.insert(tid.clone());
+            }
+            threads_map.insert(tid, (upd, turns, status, hist_stamp));
+        }
+        (proj_ids, threads_map, ext_locks)
+    }
+
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(1000));
+        let mut last_state_stamp = ofch_core::sessions::file_stamp(&state.store.state_path);
+        let (mut last_projects, mut last_threads, mut last_ext_locks) = snapshot_state(&state.store);
+        loop {
+            tick.tick().await;
+            let cur_stamp = ofch_core::sessions::file_stamp(&state.store.state_path);
+            let state_changed_externally = cur_stamp != last_state_stamp && cur_stamp != state.store.own_state_stamp();
+            if cur_stamp != last_state_stamp {
+                last_state_stamp = cur_stamp;
+            }
+            // Also re-check if any previously CLI-locked session released its lock (e.g. crash/finish).
+            let mut lock_released = false;
+            if !state_changed_externally && !last_ext_locks.is_empty() {
+                for tid in &last_ext_locks {
+                    if ofch_core::sessions::inspect_external_turn_lock(&state.store.data_dir, tid).is_none() {
+                        lock_released = true;
+                        break;
+                    }
+                }
+            }
+            if !state_changed_externally && !lock_released {
+                continue;
+            }
+            let (cur_projects, cur_threads, cur_ext_locks) = snapshot_state(&state.store);
+            if cur_projects != last_projects {
+                state.broadcast(json!({ "type": "projects_changed" }));
+            }
+            let mut changed_tids: Vec<String> = Vec::new();
+            for (tid, meta) in &cur_threads {
+                if last_threads.get(tid) != Some(meta)
+                    || last_ext_locks.contains(tid) != cur_ext_locks.contains(tid)
+                {
+                    changed_tids.push(tid.clone());
+                }
+            }
+            let deleted_any = last_threads.keys().any(|tid| !cur_threads.contains_key(tid));
+            if !changed_tids.is_empty() || deleted_any {
+                state.broadcast(json!({ "type": "threads_changed" }));
+                for tid in changed_tids.into_iter().take(12) {
+                    state.broadcast(json!({ "type": "thread_updated", "thread_id": tid }));
+                }
+            }
+            last_projects = cur_projects;
+            last_threads = cur_threads;
+            last_ext_locks = cur_ext_locks;
+        }
+    });
+}
+
 /// Durable UTC wall-clock background scheduler + zero-LLM Seatbelt-sandboxed gate watcher.
 /// Ticks every 2s; survives restarts and Mac sleep cleanly via `wake_at_ms` persisted in `state.json`.
 pub fn spawn_timer_scheduler(state: Arc<AppState>) {
@@ -3091,6 +3185,13 @@ async fn h_send_message(
     let Some(mut t) = state.store.get_thread(&thread_id) else {
         return err_resp(StatusCode::NOT_FOUND, "Thread not found");
     };
+    if let Some(holder) = ofch_core::sessions::inspect_external_turn_lock(&state.store.data_dir, &thread_id) {
+        let who = if holder.client == "cli" { "the OFCH CLI" } else { &holder.client };
+        return err_resp(
+            StatusCode::CONFLICT,
+            format!("This session is currently running in {who}. Wait for the turn to finish before sending a message."),
+        );
+    }
     let mut all_att = req.attachments;
     for img in req.images {
         if !all_att.iter().any(|x| x == &img) {
@@ -3446,6 +3547,13 @@ async fn h_approve_host_command(
     let Some(mut t) = state.store.get_thread(&thread_id) else {
         return err_resp(StatusCode::NOT_FOUND, "Thread not found");
     };
+    if let Some(holder) = ofch_core::sessions::inspect_external_turn_lock(&state.store.data_dir, &thread_id) {
+        let who = if holder.client == "cli" { "the OFCH CLI" } else { &holder.client };
+        return err_resp(
+            StatusCode::CONFLICT,
+            format!("This session is currently running in {who}. Wait for the turn to finish before sending a message."),
+        );
+    }
     let sess = state.store.session_dir_for(&thread_id);
     let Some(approval) = read_pending_host_approval(&state.store.data_dir, &thread_id) else {
         return err_resp(StatusCode::NOT_FOUND, "No pending host approval on this thread");
@@ -3633,6 +3741,13 @@ async fn h_thread_pr(
     let Some(mut t) = state.store.get_thread(&thread_id) else {
         return err_resp(StatusCode::NOT_FOUND, "Thread not found");
     };
+    if let Some(holder) = ofch_core::sessions::inspect_external_turn_lock(&state.store.data_dir, &thread_id) {
+        let who = if holder.client == "cli" { "the OFCH CLI" } else { &holder.client };
+        return err_resp(
+            StatusCode::CONFLICT,
+            format!("This session is currently running in {who}. Wait for the turn to finish before sending a message."),
+        );
+    }
     let ws = PathBuf::from(t.get("workspace_path").and_then(|v| v.as_str()).unwrap_or("."));
     match tokio::task::spawn_blocking(move || push_and_open_pr(&ws, &req.title, req.draft)).await.unwrap() {
         Ok(res) => {
@@ -7310,6 +7425,121 @@ mod tests {
             .unwrap();
         assert_eq!(run_tampered.status(), StatusCode::FORBIDDEN);
 
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_cli_synced_session_visible_and_external_turn_lock_blocks_conflict() {
+        let tmp = std::env::temp_dir().join(format!("oneai-cli-sync-srv-{}", random_hex(4)));
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let data_dir = tmp.join("desk");
+        let ipc_token = random_hex(32);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("http://127.0.0.1:{port}");
+        let state = AppState::new(Some(data_dir.clone()), ipc_token.clone(), base.clone());
+        let app = build_router(state.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. CLI persists a new session directly into the unified store
+        let cli_contents = vec![
+            json!({ "role": "user", "parts": [{ "text": "Hello from CLI" }] }),
+            json!({ "role": "model", "parts": [{ "text": "Hi from CLI!" }] }),
+        ];
+        ofch_core::sessions::persist_cli_session_unified(
+            &state.store.data_dir,
+            &ofch_core::sessions::CliSessionSyncUpdate {
+                id: "cli-sync-test-1",
+                title: "Hello from CLI",
+                cwd: &repo,
+                branch: Some("main"),
+                model: "gemini-4-neon",
+                effort: "auto",
+                status: "done",
+                spent_usd: 0.02,
+                cost_delta_usd: 0.02,
+                turns: 1,
+                ctx_tokens: 1500,
+                cache_pct: 50,
+                base_thinking_level: "low",
+                turn_state: &json!({ "v": 1, "s": "cli-ts" }),
+                contents: &cli_contents,
+                append_ui_entries: &[],
+                reset_ui_history: false,
+            },
+        )
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        // Desktop API immediately serves the CLI thread and its hydrated ui_history!
+        let detail: Value = client
+            .get(format!("{base}/api/threads/cli-sync-test-1"))
+            .header("X-OneAI-IPC-Token", &ipc_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["id"], json!("cli-sync-test-1"));
+        assert_eq!(detail["source"], json!("cli"));
+        assert_eq!(detail["history"].as_array().unwrap().len(), 2);
+
+        // 2. Spawn an external OS process holding flock on `.turn.lock` (simulating live CLI turn)
+        let lock_path = state.store.data_dir.join("sessions/cli-sync-test-1/.turn.lock");
+        let py_script = r#"
+import fcntl, json, os, sys, time
+p = sys.argv[1]
+f = open(p, "w+")
+fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+f.write(json.dumps({"pid": os.getpid(), "client": "cli", "acquired_at": "2026-12-28T00:00:00Z"}))
+f.flush()
+sys.stdout.write("LOCKED\n")
+sys.stdout.flush()
+time.sleep(10)
+"#;
+        let mut child = std::process::Command::new("python3")
+            .args(["-c", py_script, lock_path.to_str().unwrap()])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::{BufRead, BufReader};
+            let mut line = String::new();
+            let mut r = BufReader::new(child.stdout.take().unwrap());
+            let _ = r.read_line(&mut line);
+            assert!(line.contains("LOCKED"));
+        }
+
+        // Desktop surfaces status=running + running_client=cli and blocks concurrent message sends with 409!
+        let locked_detail: Value = client
+            .get(format!("{base}/api/threads/cli-sync-test-1"))
+            .header("X-OneAI-IPC-Token", &ipc_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(locked_detail["status"], json!("running"));
+        assert_eq!(locked_detail["running_client"], json!("cli"));
+
+        let conflict = client
+            .post(format!("{base}/api/threads/cli-sync-test-1/messages"))
+            .header("X-OneAI-IPC-Token", &ipc_token)
+            .json(&json!({ "prompt": "concurrent msg" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+        let _ = child.kill();
+        let _ = child.wait();
         srv.abort();
         let _ = fs::remove_dir_all(&tmp);
     }
