@@ -1641,3 +1641,53 @@ fn cli_continues_desktop_worktree_thread_and_respects_turn_lock() {
     let ui_hist: Value = serde_json::from_str(&fs::read_to_string(sess_dir.join("ui_history.json")).unwrap()).unwrap();
     assert_eq!(ui_hist.as_array().unwrap().len(), 5); // 2 desktop + user + tool turn + final turn
 }
+
+#[test]
+fn slash_and_dollar_skills_list_and_expand_end_to_end() {
+    let s = Setup::new(vec![answer("Released patch.")]);
+    let proj = s.dir.join("project");
+    fs::create_dir_all(proj.join(".skills/release")).unwrap();
+    fs::write(
+        proj.join(".skills/release/SKILL.md"),
+        "---\nname: release\ndescription: Release a new version\ndisable-model-invocation: true\n---\nShip version $ARGUMENTS cleanly.\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(proj.join(".agents")).unwrap();
+        std::os::unix::fs::symlink("../.skills", proj.join(".agents/skills")).unwrap();
+    }
+
+    fs::create_dir_all(s.dir.join(".agents/skills/personal-tip")).unwrap();
+    fs::write(
+        s.dir.join(".agents/skills/personal-tip/SKILL.md"),
+        "---\nname: personal-tip\ndescription: Helpful personal workflow\n---\nAlways verify tests.\n",
+    )
+    .unwrap();
+
+    // `ofch skills` lists both project and personal skills
+    let list = s.run(&["skills"]);
+    assert!(list.status.success(), "ofch skills failed: {}", text(&list.stderr));
+    let list_out = text(&list.stdout);
+    assert!(list_out.contains("/release"), "{list_out}");
+    assert!(list_out.contains("/personal-tip"), "{list_out}");
+
+    // `ofch exec --json "/release patch"` expands the disable-model-invocation skill into turn 1
+    let run = s.run(&["exec", "--json", "--trust", "/release patch"]);
+    assert!(run.status.success(), "exec failed: {}", text(&run.stderr));
+    let events = text(&run.stdout);
+    assert!(events.contains(r#""type":"skill_invoked""#) && events.contains(r#""name":"release""#), "{events}");
+
+    let reqs = s.requests();
+    assert_eq!(reqs.len(), 1);
+    let user_text = reqs[0]["contents"][0]["parts"][0]["text"].as_str().unwrap_or("");
+    assert!(user_text.contains("[Invoked skill: release]"), "{user_text}");
+    assert!(user_text.contains("Ship version patch cleanly."), "{user_text}");
+    assert!(user_text.ends_with("/release patch"), "{user_text}");
+
+    // `disable-model-invocation: true` skill stays excluded from passive workspace_meta.skills,
+    // while normal personal skill is included
+    let passive = reqs[0]["workspace_meta"]["skills"].as_array().unwrap();
+    assert!(!passive.iter().any(|x| x["name"].as_str() == Some("release")), "{passive:?}");
+    assert!(passive.iter().any(|x| x["name"].as_str() == Some("personal-tip")), "{passive:?}");
+}

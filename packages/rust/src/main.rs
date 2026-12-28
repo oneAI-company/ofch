@@ -11,11 +11,11 @@ mod update;
 use config::{
     active_provider_label, api_base_url, base64_encode, build_http_client, changed_names,
     clear_local_keys, clear_session, cli_sessions_dir, detect_gcloud_project,
-    discover_local_byok_models, discover_skills, effective_api_base_url,
+    discover_all_skills, discover_local_byok_models, effective_api_base_url,
     extract_meaningful_commands, fetch_gcloud_access_token, fmt_usd_short, format_savings_compact,
     get_git_info, index_workspace_files, last_session_in, list_cli_sessions, load_config,
     load_local_keys, load_session, local_provider_ids, make_session_id, mime_for_path,
-    model_sort_key, notify_completion, ofch_data_dir, persist_cli_session, plan_undo,
+    model_sort_key, notify_completion, ofch_data_dir, passive_skills_json, persist_cli_session, plan_undo,
     print_git_diff, resolve_byok_headers, resolve_savings_policy, save_config_key,
     save_local_keys, save_piped_text, save_session, summarize_local_providers, undo_files,
     validate_api_url, GitSnapshot, Snapshots, DEFAULT_API_URL, DEFAULT_MODEL,
@@ -29,6 +29,10 @@ use ofch_core::rules::{add_referenced_files, discover_project_rules, discover_re
 use ofch_core::sandbox::{detect_sandbox_credential_denial, linux_sandbox_problem, redact_secrets, sandbox_available};
 use ofch_core::sessions::{
     file_stamp, load_unified_session_by_id, resolve_resume_workspace, utc_now_iso, SessionTurnLock,
+};
+use ofch_core::skills::{
+    expand_invoked_skills, find_invoked_skills, is_currency_like_query, score_skill_match,
+    search_skills, DiscoveredSkill,
 };
 use ofch_core::validate::{
     validate_aws_region, validate_external_http_url, validate_gcp_project_id,
@@ -80,6 +84,7 @@ const SLASH_COMMANDS: &[SlashCmd] = &[
     SlashCmd { cmd: "/diff", desc: "Show colorized git diff in current workspace", takes_arg: false },
     SlashCmd { cmd: "/check", desc: "Run zero-config stack diagnostics (tsc, cargo, go, ruff)", takes_arg: false },
     SlashCmd { cmd: "/autocheck", desc: "Toggle auto-diagnostics after edits (0 tokens when clean)", takes_arg: false },
+    SlashCmd { cmd: "/skills", desc: "List discovered skills (invoke with /<name> or $<name>)", takes_arg: false },
     SlashCmd { cmd: "/mcp", desc: "List configured zero-bloat MCP servers", takes_arg: false },
     SlashCmd { cmd: "/resume", desc: "Resume a previous saved OFCH session", takes_arg: false },
     SlashCmd { cmd: "/theme", desc: "Switch theme (12 presets: light, dark, dracula, tokyo-night, … + custom)", takes_arg: true },
@@ -1504,9 +1509,11 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
     }
     let org_id = sess.pointer("/user/org_id").or_else(|| sess.pointer("/org/id")).and_then(|v| v.as_str()).unwrap_or("");
     let byok = resolve_byok_headers(&opts.model, sess.get("org"));
+    let all_skills = discover_all_skills(&opts.workspace);
+    let expanded_skills = expand_invoked_skills(prompt, &all_skills);
     let mut workspace_meta = json!({
         "workspace_dir": opts.workspace.display().to_string(),
-        "skills": discover_skills(&opts.workspace),
+        "skills": passive_skills_json(&all_skills),
         "mcp_servers": ofch_core::mcp::server_names(),
     });
     if let Some(meta) = workspace_meta.as_object_mut() {
@@ -1601,15 +1608,39 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
     if state.title.is_empty() {
         state.title = prompt.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(72).collect();
     }
-    let user_parts = build_user_parts(prompt, &opts.files);
+    for inv in &expanded_skills.invoked {
+        if opts.json_mode {
+            emit_json(json!({
+                "type": "skill_invoked",
+                "name": inv.name,
+                "source": inv.source,
+                "scope": inv.scope,
+                "path": inv.path,
+            }));
+        } else {
+            let src = if inv.source.is_empty() { inv.scope.as_str() } else { inv.source.as_str() };
+            eprintln!("  {} {} {}", accent("✦", theme, ec), bold(&format!("/{}", inv.name), ec), dim(&format!("({src})"), ec));
+        }
+    }
+    let model_prompt = if expanded_skills.context_block.is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{}\n\n{prompt}", expanded_skills.context_block)
+    };
+    let user_parts = build_user_parts(&model_prompt, &opts.files);
     opts.files.clear();
     state.contents.push(json!({ "role": "user", "parts": user_parts }));
-    state.pending_ui_entries.push(json!({
+    let mut ui_user_entry = json!({
         "kind": "user",
         "text": prompt,
         "ts": utc_now_iso(),
         "source": "cli",
-    }));
+    });
+    if !expanded_skills.invoked.is_empty() {
+        let invoked_names: Vec<&str> = expanded_skills.invoked.iter().map(|s| s.name.as_str()).collect();
+        ui_user_entry["invoked_skills"] = json!(invoked_names);
+    }
+    state.pending_ui_entries.push(ui_user_entry);
     save_state_ex(state, opts, "running", false);
     let mut last_tool = Value::Null;
     let t0 = Instant::now();
@@ -2159,7 +2190,7 @@ fn print_welcome_banner(sess: Option<&Value>, opts: &RunOpts, theme: &Theme, res
     let emblem = render_halftone_emblem(seed, theme, c);
     let footer = match resumed_title {
         Some((t, cost)) => format!("{} {}", accent("↻", theme, c), dim(&format!("Resumed: {} (${cost:.4})", t.chars().take(44).collect::<String>()), c)),
-        None => dim("Type / for live commands · ↑/↓ + Enter or Tab", c),
+        None => dim("Type / for commands & skills · $ for skills · @ for files", c),
     };
     let info = [
         format!("{} {}", bold("OFCH", c), dim(&format!("v{VERSION} · {}", brand_tagline()), c)),
@@ -2179,6 +2210,332 @@ fn print_welcome_banner(sess: Option<&Value>, opts: &RunOpts, theme: &Theme, res
     println!();
     println!("{}", draw_box(&combined, c));
     println!();
+}
+
+fn print_skills(workspace: &Path, theme: &Theme) {
+    let c = stdout_color();
+    let skills = discover_all_skills(workspace);
+    let mut out = io::stdout().lock();
+    if writeln!(out).is_err() {
+        return;
+    }
+    if skills.is_empty() {
+        let _ = writeln!(
+            out,
+            "  {}\n",
+            dim("No SKILL.md files found in .agents/skills, .claude/skills, .skills, skills, ~/.agents/skills, or ~/.claude/skills.", c)
+        );
+        return;
+    }
+
+    let project: Vec<&DiscoveredSkill> = skills.iter().filter(|s| s.scope == "project").collect();
+    let personal: Vec<&DiscoveredSkill> = skills.iter().filter(|s| s.scope != "project").collect();
+    let cols = term_cols();
+
+    let mut render_group = |title: &str, group: &[&DiscoveredSkill]| -> bool {
+        if group.is_empty() {
+            return true;
+        }
+        if writeln!(out, "  {} {}", bold(title, c), dim(&format!("({})", group.len()), c)).is_err() {
+            return false;
+        }
+        for s in group {
+            let prefix = if s.user_invocable { format!("/{}", s.name) } else { s.name.clone() };
+            let tag = if !s.user_invocable {
+                format!(" {}", dim("[agent-only]", c))
+            } else if s.user_invocation_only {
+                format!(" {}", amber("[manual]", c))
+            } else {
+                String::new()
+            };
+            let padded = format!("{:<22}", prefix);
+            let line = format!(
+                "    {} {}{tag}",
+                accent(&padded, theme, c),
+                dim(&s.description, c),
+            );
+            if writeln!(out, "{}", truncate_visible(&line, cols.saturating_sub(1), c)).is_err() {
+                return false;
+            }
+        }
+        writeln!(out).is_ok()
+    };
+
+    if !render_group("Project skills", &project) || !render_group("Personal skills", &personal) {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "  {}\n",
+        dim("Invoke any skill with /<name> [args], /skill:<name>, or $<name> (Tab inserts with trailing space).", c)
+    );
+}
+
+fn score_builtin_slash_cmd(sc: &SlashCmd, query: &str) -> Option<usize> {
+    let name = sc.cmd.trim_start_matches('/').to_lowercase();
+    let q = query.trim().trim_start_matches('/').to_lowercase();
+    if q.is_empty() {
+        return Some(1);
+    }
+    if name == q {
+        return Some(0);
+    }
+    if name.starts_with(&q) {
+        return Some(2);
+    }
+    if name.contains(&q) {
+        return Some(6);
+    }
+    if sc.desc.to_lowercase().contains(&q) {
+        return Some(24);
+    }
+    None
+}
+
+fn skill_suggestion_desc(s: &DiscoveredSkill) -> String {
+    let badge = if s.user_invocation_only {
+        format!("[{} · manual]", s.scope)
+    } else {
+        format!("[{}]", s.scope)
+    };
+    if s.description.is_empty() {
+        badge
+    } else {
+        format!("{badge} {}", s.description)
+    }
+}
+
+/// Build live inline autocomplete suggestions for `@file`, `$skill`, and `/` commands + skills
+/// (modeled on T3 Code's composer trigger & ranking logic).
+fn cli_suggestions(
+    input: &str,
+    models: &[ModelItem],
+    files: &[String],
+    skills: &[DiscoveredSkill],
+) -> Vec<Suggestion> {
+    // 1. Live `@file` fuzzy mention picker anywhere in the prompt (includes gitignored dirs like logs/)
+    if let Some(at_pos) = input.rfind('@') {
+        let before_ok = at_pos == 0 || input.as_bytes()[at_pos - 1].is_ascii_whitespace();
+        let query = &input[at_pos + 1..];
+        if before_ok && !query.contains(' ') {
+            let ql = query.to_lowercase();
+            let prefix = &input[..at_pos];
+            return files
+                .iter()
+                .filter(|f| ql.is_empty() || f.to_lowercase().contains(&ql))
+                .take(7)
+                .map(|f| Suggestion {
+                    label: format!("@{f}"),
+                    desc: String::new(),
+                    insert: format!("{prefix}@{f} "),
+                    submit_on_enter: false,
+                })
+                .collect();
+        }
+    }
+
+    // 2. Live `$skill` trigger anywhere at a word boundary (ignoring currency amounts like `$5`, `$10k`)
+    if let Some(dollar_pos) = input.rfind('$') {
+        let before_ok = dollar_pos == 0
+            || input[..dollar_pos]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_whitespace() || matches!(ch, '(' | '[' | '{'));
+        let query = &input[dollar_pos + 1..];
+        if before_ok
+            && !query.contains(char::is_whitespace)
+            && !query.contains('/')
+            && !is_currency_like_query(query)
+        {
+            let prefix = &input[..dollar_pos];
+            return search_skills(skills, query)
+                .into_iter()
+                .map(|s| Suggestion {
+                    label: format!("${}", s.name),
+                    desc: skill_suggestion_desc(s),
+                    insert: format!("{prefix}${} ", s.name),
+                    submit_on_enter: false,
+                })
+                .collect();
+        }
+    }
+
+    // 3. Leading `/` command argument pickers (`/model `, `/effort `, `/theme `)
+    if let Some(q) = input.strip_prefix("/model ") {
+        let ql = q.to_lowercase();
+        return models
+            .iter()
+            .filter(|m| m.id.to_lowercase().contains(&ql) || m.label.to_lowercase().contains(&ql))
+            .map(|m| {
+                let desc = if m.label != m.id && !m.provider.is_empty() {
+                    format!("{} · {}", m.label, m.provider)
+                } else if !m.provider.is_empty() {
+                    m.provider.clone()
+                } else {
+                    m.label.clone()
+                };
+                Suggestion {
+                    label: m.id.clone(),
+                    desc,
+                    insert: format!("/model {}", m.id),
+                    submit_on_enter: true,
+                }
+            })
+            .collect();
+    }
+    if let Some(q) = input.strip_prefix("/effort ") {
+        let ql = q.to_lowercase();
+        return EFFORT_OPTIONS
+            .iter()
+            .filter(|(v, _)| v.starts_with(&ql))
+            .map(|(v, d)| Suggestion {
+                label: (*v).into(),
+                desc: effort_desc(v, d).into(),
+                insert: format!("/effort {v}"),
+                submit_on_enter: true,
+            })
+            .collect();
+    }
+    if let Some(q) = input.strip_prefix("/theme ") {
+        let ql = q.to_lowercase();
+        return all_themes()
+            .into_iter()
+            .filter(|t| t.id.to_lowercase().contains(&ql) || t.name.to_lowercase().contains(&ql))
+            .map(|t| Suggestion {
+                label: t.id.clone(),
+                desc: format!("{} — {}", t.name, t.desc),
+                insert: format!("/theme {}", t.id),
+                submit_on_enter: true,
+            })
+            .collect();
+    }
+
+    // 4. Find active `/` token at the end of `input` (prompt start OR mid-prompt after whitespace)
+    let token_start = input
+        .rfind(char::is_whitespace)
+        .map(|i| i + input[i..].chars().next().map_or(1, char::len_utf8))
+        .unwrap_or(0);
+    let token = &input[token_start..];
+    let Some(query) = token.strip_prefix('/') else {
+        return Vec::new();
+    };
+    // A second slash or backslash means the user is typing a path like `/usr/bin`, not a command/skill
+    if query.contains('/') || query.contains('\\') {
+        return Vec::new();
+    }
+    let at_prompt_start = input[..token_start].trim().is_empty();
+    let prefix = &input[..token_start];
+
+    // Explicit `/skill:<query>` narrows to skills only (at start or mid-prompt)
+    if let Some(skill_q) = query
+        .strip_prefix("skill:")
+        .or_else(|| query.strip_prefix("SKILL:"))
+    {
+        return search_skills(skills, skill_q)
+            .into_iter()
+            .map(|s| Suggestion {
+                label: format!("/skill:{}", s.name),
+                desc: skill_suggestion_desc(s),
+                insert: if at_prompt_start {
+                    format!("{prefix}/skill:{} ", s.name)
+                } else {
+                    format!("{prefix}${} ", s.name)
+                },
+                submit_on_enter: false,
+            })
+            .collect();
+    }
+
+    // Mid-prompt `/` shows skills only (inserts `$<name> ` so paths & prose stay unambiguous)
+    if !at_prompt_start {
+        return search_skills(skills, query)
+            .into_iter()
+            .map(|s| Suggestion {
+                label: format!("/{}", s.name),
+                desc: skill_suggestion_desc(s),
+                insert: format!("{prefix}${} ", s.name),
+                submit_on_enter: false,
+            })
+            .collect();
+    }
+
+    // At prompt start: combine built-in slash commands and user-invocable skills
+    let builtin_names: HashSet<String> = SLASH_COMMANDS
+        .iter()
+        .map(|sc| sc.cmd.trim_start_matches('/').to_lowercase())
+        .collect();
+
+    if query.is_empty() {
+        let mut out = Vec::new();
+        // Surface repo/project skills right at the top when typing bare `/`
+        for s in search_skills(skills, "").into_iter().filter(|s| s.scope == "project") {
+            let collides = builtin_names.contains(&s.name.to_lowercase());
+            let label = if collides { format!("/skill:{}", s.name) } else { format!("/{}", s.name) };
+            out.push(Suggestion {
+                label: label.clone(),
+                desc: skill_suggestion_desc(s),
+                insert: format!("{label} "),
+                submit_on_enter: false,
+            });
+        }
+        for sc in SLASH_COMMANDS {
+            out.push(Suggestion {
+                label: sc.cmd.into(),
+                desc: sc.desc.into(),
+                insert: if sc.takes_arg { format!("{} ", sc.cmd) } else { sc.cmd.into() },
+                submit_on_enter: !sc.takes_arg,
+            });
+        }
+        for s in search_skills(skills, "").into_iter().filter(|s| s.scope != "project") {
+            let collides = builtin_names.contains(&s.name.to_lowercase());
+            let label = if collides { format!("/skill:{}", s.name) } else { format!("/{}", s.name) };
+            out.push(Suggestion {
+                label: label.clone(),
+                desc: skill_suggestion_desc(s),
+                insert: format!("{label} "),
+                submit_on_enter: false,
+            });
+        }
+        return out;
+    }
+
+    // Ranked combined search across built-in commands + skills
+    let mut ranked: Vec<(usize, u8, String, Suggestion)> = Vec::new();
+    for sc in SLASH_COMMANDS {
+        if let Some(score) = score_builtin_slash_cmd(sc, query) {
+            ranked.push((
+                score,
+                0,
+                sc.cmd.to_lowercase(),
+                Suggestion {
+                    label: sc.cmd.into(),
+                    desc: sc.desc.into(),
+                    insert: if sc.takes_arg { format!("{} ", sc.cmd) } else { sc.cmd.into() },
+                    submit_on_enter: !sc.takes_arg,
+                },
+            ));
+        }
+    }
+    for s in skills {
+        if let Some(score) = score_skill_match(s, query) {
+            let collides = builtin_names.contains(&s.name.to_lowercase());
+            let label = if collides { format!("/skill:{}", s.name) } else { format!("/{}", s.name) };
+            let scope_tier = if s.scope == "project" { 1 } else { 2 };
+            ranked.push((
+                score,
+                scope_tier,
+                s.name.to_lowercase(),
+                Suggestion {
+                    label: label.clone(),
+                    desc: skill_suggestion_desc(s),
+                    insert: format!("{label} "),
+                    submit_on_enter: false,
+                },
+            ));
+        }
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    ranked.into_iter().map(|(_, _, _, s)| s).collect()
 }
 
 fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) {
@@ -2203,6 +2560,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
     let workspace_files = index_workspace_files(&opts.workspace, 600);
 
     loop {
+        let discovered_skills = discover_all_skills(&opts.workspace);
         let git_part = match get_git_info(&opts.workspace, &sandbox::own_wrap(&opts.workspace, opts.trust)) {
             Some((br, dirty)) => format!("{br}{}", if dirty { "*" } else { "" }),
             None => opts.workspace.file_name().and_then(|n| n.to_str()).unwrap_or(".").to_string(),
@@ -2218,79 +2576,9 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
 
         let models_ref = &allowed_models;
         let files_ref = &workspace_files;
+        let skills_ref = &discovered_skills;
         let get_suggs = |input: &str| -> Vec<Suggestion> {
-            // Live `@file` fuzzy mention picker anywhere in the prompt (includes gitignored dirs like logs/)
-            if let Some(at_pos) = input.rfind('@') {
-                let before_ok = at_pos == 0 || input.as_bytes()[at_pos - 1].is_ascii_whitespace();
-                let query = &input[at_pos + 1..];
-                if before_ok && !query.contains(' ') {
-                    let ql = query.to_lowercase();
-                    let prefix = &input[..at_pos];
-                    return files_ref
-                        .iter()
-                        .filter(|f| ql.is_empty() || f.to_lowercase().contains(&ql))
-                        .take(7)
-                        .map(|f| Suggestion {
-                            label: format!("@{f}"),
-                            desc: String::new(),
-                            insert: format!("{prefix}@{f} "),
-                            submit_on_enter: false,
-                        })
-                        .collect();
-                }
-            }
-            if !input.starts_with('/') {
-                return Vec::new();
-            }
-            if let Some(q) = input.strip_prefix("/model ") {
-                let ql = q.to_lowercase();
-                return models_ref
-                    .iter()
-                    .filter(|m| m.id.to_lowercase().contains(&ql) || m.label.to_lowercase().contains(&ql))
-                    .map(|m| {
-                        let desc = if m.label != m.id && !m.provider.is_empty() {
-                            format!("{} · {}", m.label, m.provider)
-                        } else if !m.provider.is_empty() {
-                            m.provider.clone()
-                        } else {
-                            m.label.clone()
-                        };
-                        Suggestion { label: m.id.clone(), desc, insert: format!("/model {}", m.id), submit_on_enter: true }
-                    })
-                    .collect();
-            }
-            if let Some(q) = input.strip_prefix("/effort ") {
-                let ql = q.to_lowercase();
-                return EFFORT_OPTIONS
-                    .iter()
-                    .filter(|(v, _)| v.starts_with(&ql))
-                    .map(|(v, d)| Suggestion { label: (*v).into(), desc: effort_desc(v, d).into(), insert: format!("/effort {v}"), submit_on_enter: true })
-                    .collect();
-            }
-            if let Some(q) = input.strip_prefix("/theme ") {
-                let ql = q.to_lowercase();
-                return all_themes()
-                    .into_iter()
-                    .filter(|t| t.id.to_lowercase().contains(&ql) || t.name.to_lowercase().contains(&ql))
-                    .map(|t| Suggestion {
-                        label: t.id.clone(),
-                        desc: format!("{} — {}", t.name, t.desc),
-                        insert: format!("/theme {}", t.id),
-                        submit_on_enter: true,
-                    })
-                    .collect();
-            }
-            let ql = input.to_lowercase();
-            SLASH_COMMANDS
-                .iter()
-                .filter(|sc| sc.cmd.starts_with(&ql))
-                .map(|sc| Suggestion {
-                    label: sc.cmd.into(),
-                    desc: sc.desc.into(),
-                    insert: if sc.takes_arg { format!("{} ", sc.cmd) } else { sc.cmd.into() },
-                    submit_on_enter: !sc.takes_arg,
-                })
-                .collect()
+            cli_suggestions(input, models_ref, files_ref, skills_ref)
         };
 
         let Some(raw_line) = read_interactive_prompt(get_suggs, &history, &status_line, &theme) else {
@@ -2377,6 +2665,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
                 println!("{} Auto-diagnostics after edits {} {}\n", accent("✓", &theme, c), if opts.auto_check { bold("enabled", c) } else { dim("disabled", c) }, dim("(0 tokens when clean)", c));
                 continue;
             }
+            "/skills" => { print_skills(&opts.workspace, &theme); continue; }
             "/mcp" => { let _ = tier3::cmd_mcp(&[], &theme); continue; }
             "/doctor" => { let _ = cmd_doctor(&theme); continue; }
             "/update" => { update::run_update_command(&theme, state.total_turns == 0); continue; }
@@ -2540,14 +2829,34 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
             continue;
         }
         if line.starts_with('/') {
-            let ql = line.to_lowercase();
-            let matches: Vec<&str> = SLASH_COMMANDS.iter().filter(|sc| sc.cmd.starts_with(&ql)).map(|sc| sc.cmd).collect();
-            if !matches.is_empty() {
-                println!("{}\n", dim(&format!("  Did you mean: {}?", matches.join(", ")), c));
-            } else {
-                println!("{} Unknown command {}. Type {} for available commands.\n", amber("!", c), bold(&line, c), bold("/help", c));
+            // Allow `/skill-name [args]` and `/skill:<name> [args]` to pass straight to `run_turn`
+            if find_invoked_skills(&line, &discovered_skills).is_empty() {
+                let first_token = line.split_whitespace().next().unwrap_or(&line);
+                let ql = first_token.to_lowercase();
+                let mut matches: Vec<String> = SLASH_COMMANDS
+                    .iter()
+                    .filter(|sc| sc.cmd.starts_with(&ql))
+                    .map(|sc| sc.cmd.to_string())
+                    .collect();
+                for s in search_skills(&discovered_skills, first_token).into_iter().take(4) {
+                    let cand = format!("/{}", s.name);
+                    if !matches.contains(&cand) {
+                        matches.push(cand);
+                    }
+                }
+                if !matches.is_empty() {
+                    println!("{}\n", dim(&format!("  Did you mean: {}?", matches.join(", ")), c));
+                } else {
+                    println!(
+                        "{} Unknown command {}. Type {} for commands or {} for skills.\n",
+                        amber("!", c),
+                        bold(first_token, c),
+                        bold("/help", c),
+                        bold("/skills", c)
+                    );
+                }
+                continue;
             }
-            continue;
         }
 
         run_turn(&line, &mut opts, &mut state, &theme);
@@ -2571,6 +2880,7 @@ fn print_help(theme: &Theme) {
   {}                          Configure local API keys / GCP Vertex\n\
   {}                       Show account, workspace & Admin link\n\
   {}                         Run zero-config stack diagnostics\n\
+  {}                        List discovered project & personal skills\n\
   {}                           Manage zero-bloat MCP servers\n\
   {}                           Run ACP stdio JSON-RPC bridge (IDE/Zed)\n\
   {} {}          Run a one-shot task (also reads piped stdin)\n\
@@ -2614,6 +2924,7 @@ fn print_help(theme: &Theme) {
         accent("ofch keys", theme, c),
         accent("ofch account", theme, c),
         accent("ofch check", theme, c),
+        accent("ofch skills", theme, c),
         accent("ofch mcp", theme, c),
         accent("ofch acp", theme, c),
         accent("ofch", theme, c),
@@ -2663,6 +2974,7 @@ fn print_subcommand_help(sub: &str, theme: &Theme) {
         "keys" => ("ofch keys", "Interactively configure local BYOK API keys or GCP Vertex AI project/location."),
         "account" => ("ofch account", "Show signed-in email, role, workspace, providers, and Account/Gateway Portal link."),
         "check" => ("ofch check", "Run zero-config stack diagnostics (tsc, cargo, go, ruff/py_compile, etc.) in the current workspace."),
+        "skills" => ("ofch skills", "List discovered project and personal SKILL.md skills invocable via /<name> or $<name>."),
         "exec" => ("ofch exec [options] \"<prompt>\"", "Run a non-interactive one-shot task. Supports -m/--model, -e/--effort, -w/--workspace, -f/--file, -c/--continue, --json, --max-turns, --max-cost, --trust, --sandbox, --theme, --notify, --timestamps, --auto-check."),
         "acp" => ("ofch acp [options]", "Run the ACP stdio JSON-RPC 2.0 bridge for IDEs (Zed, VS Code, Neovim). Supports -m/--model, -e/--effort, -w/--workspace, --max-turns, --max-cost, --trust, --sandbox, --theme, --auto-check."),
         _ => ("ofch [options] [prompt]", "Run OFCH interactively or with a prompt."),
@@ -3031,6 +3343,16 @@ fn run_cli(args: Vec<String>) -> i32 {
                 let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 let trust = trust_setting(&args[1..], &saved_cfg);
                 return if tier3::print_diagnostics(&cwd, &sandbox::own_wrap(&cwd, trust), &theme) { 0 } else { 1 };
+            }
+            "skills" => {
+                match validate_simple_subcommand_args("skills", &args[1..], &[]) {
+                    Ok(true) => { print_subcommand_help("skills", &theme); return 0; }
+                    Err(e) => { eprintln!("{e}"); return 2; }
+                    Ok(false) => {}
+                }
+                let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                print_skills(&cwd, &theme);
+                return 0;
             }
             "exec" => {
                 if flags[1..].iter().any(|a| a == "-h" || a == "--help") {
@@ -3488,5 +3810,82 @@ mod tests {
         assert!(show_full_brand_from(Some("true"), &settings));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_suggestions_supports_slash_and_dollar_skills_like_t3_code() {
+        let skills = vec![
+            DiscoveredSkill {
+                name: "release".into(),
+                description: "Release a new version of ofch".into(),
+                path: "/ws/.skills/release/SKILL.md".into(),
+                source: "project (.skills)".into(),
+                scope: "project".into(),
+                user_invocation_only: false,
+                user_invocable: true,
+            },
+            DiscoveredSkill {
+                name: "review".into(),
+                description: "Review PR diff carefully".into(),
+                path: "/home/.agents/skills/review/SKILL.md".into(),
+                source: "personal (~/.agents)".into(),
+                scope: "personal".into(),
+                user_invocation_only: true,
+                user_invocable: true,
+            },
+            DiscoveredSkill {
+                name: "status".into(),
+                description: "Custom status workflow".into(),
+                path: "/home/.agents/skills/status/SKILL.md".into(),
+                source: "personal (~/.agents)".into(),
+                scope: "personal".into(),
+                user_invocation_only: false,
+                user_invocable: true,
+            },
+            DiscoveredSkill {
+                name: "hidden-agent".into(),
+                description: "Internal agent-only skill".into(),
+                path: "/ws/.agents/skills/hidden-agent/SKILL.md".into(),
+                source: "project (.agents)".into(),
+                scope: "project".into(),
+                user_invocation_only: false,
+                user_invocable: false,
+            },
+        ];
+
+        // Bare `/` puts project skills first, hides user-invocable: false, namespaces colliding skill names
+        let bare = cli_suggestions("/", &[], &[], &skills);
+        assert_eq!(bare[0].label, "/release");
+        assert!(bare.iter().any(|s| s.label == "/skills"));
+        assert!(bare.iter().any(|s| s.label == "/skill:status"));
+        assert!(!bare.iter().any(|s| s.label.contains("hidden-agent")));
+
+        // `/rel` matches `/release`
+        let rel = cli_suggestions("/rel", &[], &[], &skills);
+        assert_eq!(rel.first().map(|s| s.label.as_str()), Some("/release"));
+        assert_eq!(rel[0].insert, "/release ");
+
+        // `/skill:rev` narrows to skills only
+        let sk = cli_suggestions("/skill:rev", &[], &[], &skills);
+        assert_eq!(sk.len(), 1);
+        assert_eq!(sk[0].label, "/skill:review");
+        assert!(sk[0].desc.contains("manual"));
+
+        // Mid-prompt `/rel` suggests skills only and inserts `$release `
+        let mid = cli_suggestions("please run /rel", &[], &[], &skills);
+        assert_eq!(mid.len(), 1);
+        assert_eq!(mid[0].insert, "please run $release ");
+
+        // `$rev` triggers skill picker anywhere; `$5` currency does not
+        let dollar = cli_suggestions("first $rev", &[], &[], &skills);
+        assert_eq!(dollar.len(), 1);
+        assert_eq!(dollar[0].label, "$review");
+        assert_eq!(dollar[0].insert, "first $review ");
+        assert!(cli_suggestions("costs $5", &[], &[], &skills).is_empty());
+        assert!(cli_suggestions("costs $10k", &[], &[], &skills).is_empty());
+
+        // Path tokens like `/usr/bin` must not open the slash menu
+        assert!(cli_suggestions("/usr/bin", &[], &[], &skills).is_empty());
+        assert!(cli_suggestions("check /etc/hosts", &[], &[], &skills).is_empty());
     }
 }
