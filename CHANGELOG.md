@@ -2,6 +2,11 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.7.2
+
+- Fix misaligned CLI banner and menus on broken terminals
+- Always restore normal terminal mode when OFCH exits
+
 ## 0.7.1
 
 - Rename macOS app bundle and installer to OFCH
