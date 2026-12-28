@@ -1,21 +1,29 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Palette, SlidersHorizontal } from "lucide-react";
-import type { CustomTheme } from "../lib/types";
+import { Check, Monitor, Moon, Palette, RotateCcw, SlidersHorizontal, Sun } from "lucide-react";
+import type { AppearanceMode, CustomTheme } from "../lib/types";
 import { BUILTIN_THEMES, getAllThemes, resolveActiveTheme } from "../lib/themes";
 
 interface ThemePopoverProps {
   activeThemeId: string;
+  appearanceMode: AppearanceMode;
   customThemes: CustomTheme[];
+  isModified?: boolean;
   onSelectTheme: (id: string) => void;
-  onQuickFlipMode: () => void;
+  onChangeAppearance: (mode: AppearanceMode) => void;
+  onOpenQuickPicker: () => void;
+  onResetDefaults: () => void;
   onOpenThemeStudio: () => void;
 }
 
 export function ThemePopover({
   activeThemeId,
+  appearanceMode,
   customThemes,
+  isModified = false,
   onSelectTheme,
-  onQuickFlipMode,
+  onChangeAppearance,
+  onOpenQuickPicker,
+  onResetDefaults,
   onOpenThemeStudio,
 }: ThemePopoverProps) {
   const [open, setOpen] = useState(false);
@@ -86,20 +94,29 @@ export function ThemePopover({
       </button>
 
       {open && (
-        <div className="theme-popover" role="menu" aria-label="Theme Switcher">
+        <div className="theme-popover" data-slot="theme-popover" role="menu" aria-label="Theme Switcher">
           <div className="theme-popover-head">
-            <span className="theme-popover-kicker">Theme</span>
-            <button
-              type="button"
-              className="theme-popover-flip"
-              onClick={() => {
-                onQuickFlipMode();
-                setOpen(false);
-              }}
-              title="Quick flip between light & dark"
-            >
-              {active.mode === "dark" ? "◐ Light" : "◐ Dark"}
-            </button>
+            <span className="theme-popover-kicker">Appearance</span>
+            <div style={{ display: "inline-flex", gap: 3 }}>
+              {(
+                [
+                  ["system", "Auto", Monitor],
+                  ["light", "Light", Sun],
+                  ["dark", "Dark", Moon],
+                ] as const
+              ).map(([mode, label, Icon]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className={`theme-popover-flip ${appearanceMode === mode ? "is-active" : ""}`}
+                  onClick={() => onChangeAppearance(mode)}
+                  title={`Appearance: ${label}`}
+                >
+                  <Icon size={10} />
+                  <span>{label}</span>
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="theme-popover-list">
@@ -123,12 +140,37 @@ export function ThemePopover({
               className="theme-popover-manage"
               onClick={() => {
                 setOpen(false);
+                onOpenQuickPicker();
+              }}
+            >
+              <span>Quick Live Picker…</span>
+              <span className="kbd">⌘⌥A</span>
+            </button>
+            <button
+              type="button"
+              className="theme-popover-manage"
+              onClick={() => {
+                setOpen(false);
                 onOpenThemeStudio();
               }}
             >
-              <span>Customize &amp; Create Theme…</span>
+              <span>Theme Studio &amp; Open VSX…</span>
               <SlidersHorizontal size={13} />
             </button>
+            {isModified && (
+              <button
+                type="button"
+                className="theme-popover-manage"
+                onClick={() => {
+                  setOpen(false);
+                  onResetDefaults();
+                }}
+                title="Reset theme, fonts, density, width & sidebar rows to OFCH defaults"
+              >
+                <span>Back to OFCH Default</span>
+                <RotateCcw size={12} />
+              </button>
+            )}
           </div>
         </div>
       )}

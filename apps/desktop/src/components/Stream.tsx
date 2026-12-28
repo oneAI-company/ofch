@@ -152,7 +152,7 @@ export function Stream({
 
   if (history.length === 0 && thread.status !== "running") {
     return (
-      <div className="stream-inner">
+      <div className="stream-inner" data-slot="stream">
         <div className="empty-hero">
           <span
             style={{
@@ -207,7 +207,7 @@ export function Stream({
   }
 
   return (
-    <div className="stream-inner">
+    <div className="stream-inner" data-slot="stream">
       {history.map((item, idx) => {
         if (item.kind === "user") {
           const fmtSize = (n?: number) => {
@@ -217,7 +217,7 @@ export function Stream({
             return `${n} B`;
           };
           return (
-            <div key={`u-${idx}`} data-hist-idx={idx} className="msg-user">
+            <div key={`u-${idx}`} data-hist-idx={idx} data-message-role="user" className="msg-user">
               {item.images && item.images.length > 0 && (
                 <div className="msg-user-images">
                   {item.images.map((img, iIdx) => (
@@ -258,7 +258,7 @@ export function Stream({
           return null;
         }
         return (
-          <article key={`t-${idx}`} id={`turn-${turnNo}`} data-hist-idx={idx} className="turn-block">
+          <article key={`t-${idx}`} id={`turn-${turnNo}`} data-hist-idx={idx} data-message-role="assistant" className="turn-block">
             {showToolTurns && (
               <div className="turn-head">
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>

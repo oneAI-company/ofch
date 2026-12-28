@@ -6,11 +6,16 @@ import type {
   BootstrapPayload,
   BrowserStatusPayload,
   CloudStatus,
+  CustomTheme,
   DeskSettings,
   DiffPayload,
+  KeybindingRule,
   McpServer,
   ModelSpec,
+  OpenVsxExtension,
   Project,
+  ProjectConfigResponse,
+  ProjectScript,
   RemoteDevice,
   RemotePairCode,
   RemoteStatus,
@@ -98,6 +103,52 @@ export const api = {
   patchSettings: (patch: Partial<DeskSettings>) =>
     req<DeskSettings>("/api/settings", { method: "PATCH", body: JSON.stringify(patch) }),
   reloadThemes: () => req<DeskSettings>("/api/themes/reload", { method: "POST" }),
+  themeBackgroundBlobUrl: async (themeId: string): Promise<string | null> => {
+    const { url, token } = await ensureIpcConfig();
+    try {
+      const res = await fetch(`${url}/api/themes/background/${encodeURIComponent(themeId)}`, {
+        headers: token ? { "X-OneAI-IPC-Token": token } : {},
+      });
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      return URL.createObjectURL(blob);
+    } catch {
+      return null;
+    }
+  },
+  searchOpenVsx: (q: string, sort = "downloadCount") =>
+    req<{ extensions: OpenVsxExtension[] }>(
+      `/api/themes/openvsx/search?q=${encodeURIComponent(q)}&sort=${encodeURIComponent(sort)}`,
+    ),
+  installOpenVsx: (body: { namespace: string; name: string; version?: string; activate?: boolean }) =>
+    req<{ installed: CustomTheme[]; settings: DeskSettings }>("/api/themes/openvsx/install", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  importVsCodeTheme: (body: { raw: string; name?: string; activate?: boolean }) =>
+    req<{ theme: CustomTheme; settings: DeskSettings }>("/api/themes/import-vscode", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  installedFonts: () => req<{ families: string[] }>("/api/fonts/installed"),
+  getKeybindings: () => req<{ path: string; rules: KeybindingRule[] }>("/api/keybindings"),
+  putKeybindings: (rules: KeybindingRule[]) =>
+    req<{ path: string; rules: KeybindingRule[] }>("/api/keybindings", {
+      method: "PUT",
+      body: JSON.stringify({ rules }),
+    }),
+  getProjectConfig: (projectId: string) =>
+    req<ProjectConfigResponse>(`/api/projects/${encodeURIComponent(projectId)}/config`),
+  approveProjectConfig: (projectId: string, approve: boolean) =>
+    req<{ ok: boolean; approved: boolean; sha256?: string }>(
+      `/api/projects/${encodeURIComponent(projectId)}/config/approve`,
+      { method: "POST", body: JSON.stringify({ approve }) },
+    ),
+  runProjectScript: (threadId: string, scriptId: string, approve = false) =>
+    req<{ ok: boolean; exit_code: number; output: string; preview_url?: string | null; script: ProjectScript }>(
+      `/api/threads/${encodeURIComponent(threadId)}/scripts/${encodeURIComponent(scriptId)}/run`,
+      { method: "POST", body: JSON.stringify({ approve }) },
+    ),
 
   listProjects: (opts?: { cached?: boolean }) =>
     req<Project[]>(opts?.cached ? "/api/projects?cached=1" : "/api/projects"),
@@ -369,6 +420,12 @@ export async function nativeOpenThemesFolder(): Promise<string | null> {
   if (!isTauri()) return null;
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<string>("open_themes_folder");
+}
+
+export async function nativeOpenKeybindingsFile(): Promise<string | null> {
+  if (!isTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string>("open_keybindings_file");
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

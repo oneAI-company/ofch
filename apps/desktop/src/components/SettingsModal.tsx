@@ -1,15 +1,16 @@
 import { useEffect, useState } from "react";
-import { Palette, Plug, Sliders } from "lucide-react";
+import { Keyboard, Palette, Plug, Sliders } from "lucide-react";
 import { openExternalUrl } from "../lib/api";
 import { resolveOrgProviderSummary } from "../lib/onboarding";
-import type { CloudStatus, DeskSettings, ModelSpec } from "../lib/types";
+import type { CloudStatus, DeskSettings, KeybindingRule, ModelSpec } from "../lib/types";
 import { FlatSelect } from "./FlatSelect";
+import { KeybindingsSettings } from "./KeybindingsSettings";
 import { McpSettings } from "./McpSettings";
 import { ThemeStudio } from "./ThemeStudio";
 import { UpdateSettings } from "./UpdateCard";
 import type { Updater } from "../hooks/useUpdater";
 
-export type SettingsTab = "general" | "mcp" | "themes";
+export type SettingsTab = "general" | "mcp" | "themes" | "keybindings";
 
 interface SettingsModalProps {
   settings: DeskSettings;
@@ -17,8 +18,12 @@ interface SettingsModalProps {
   cloudStatus: CloudStatus | null;
   initialTab?: SettingsTab;
   updater: Updater;
+  keybindings: KeybindingRule[];
+  keybindingsPath?: string;
+  onSaveKeybindings: (rules: KeybindingRule[]) => Promise<void>;
   onSave: (patch: Partial<DeskSettings>) => Promise<void>;
   onThemePatch: (patch: Partial<DeskSettings>) => Promise<void>;
+  onResetDefaults: () => Promise<void>;
   onReloadThemes: () => Promise<void>;
   onNotify: (msg: string) => void;
   onOpenCloudLogin: () => void;
@@ -33,8 +38,12 @@ export function SettingsModal({
   cloudStatus,
   initialTab = "general",
   updater,
+  keybindings,
+  keybindingsPath,
+  onSaveKeybindings,
   onSave,
   onThemePatch,
+  onResetDefaults,
   onReloadThemes,
   onNotify,
   onOpenCloudLogin,
@@ -52,21 +61,41 @@ export function SettingsModal({
     setForm((prev) => ({
       ...prev,
       theme: settings.theme,
+      appearance_mode: settings.appearance_mode,
+      theme_light: settings.theme_light,
+      theme_dark: settings.theme_dark,
       custom_themes: settings.custom_themes,
       themes_dir: settings.themes_dir,
       font_sans: settings.font_sans,
       font_mono: settings.font_mono,
+      font_composer: settings.font_composer,
+      font_size_ui: settings.font_size_ui,
+      font_size_code: settings.font_size_code,
+      font_size_composer: settings.font_size_composer,
       ui_density: settings.ui_density,
+      chat_width: settings.chat_width,
+      send_shortcut: settings.send_shortcut,
+      sidebar_row_layout: settings.sidebar_row_layout,
       trust_mode: settings.trust_mode,
       cloud_use_managed_llm: settings.cloud_use_managed_llm,
     }));
   }, [
     settings.theme,
+    settings.appearance_mode,
+    settings.theme_light,
+    settings.theme_dark,
     settings.custom_themes,
     settings.themes_dir,
     settings.font_sans,
     settings.font_mono,
+    settings.font_composer,
+    settings.font_size_ui,
+    settings.font_size_code,
+    settings.font_size_composer,
     settings.ui_density,
+    settings.chat_width,
+    settings.send_shortcut,
+    settings.sidebar_row_layout,
     settings.trust_mode,
     settings.cloud_use_managed_llm,
   ]);
@@ -82,7 +111,7 @@ export function SettingsModal({
   }
 
   return (
-    <div className="settings-page">
+    <div className="settings-page" data-slot="settings">
       <div className="settings-page-dragbar" data-tauri-drag-region />
       <div className="settings-page-scroll">
         <div className="settings-page-col">
@@ -90,10 +119,12 @@ export function SettingsModal({
             <div>
               <div style={{ fontFamily: "var(--font-mono)", fontSize: 12.5, color: "var(--accent-pine)", fontWeight: 600, letterSpacing: "0.05em" }}>
                 {tab === "themes"
-                  ? "APPEARANCE & CUSTOM PALETTES"
-                  : tab === "mcp"
-                    ? "TOOLS FROM OTHER SERVICES"
-                    : "DIRECT API PROVIDERS & BUDGETS"}
+                  ? "APPEARANCE, FONTS & CUSTOMIZATION"
+                  : tab === "keybindings"
+                    ? "SHORTCUTS & KEYBINDINGS.JSON"
+                    : tab === "mcp"
+                      ? "TOOLS FROM OTHER SERVICES"
+                      : "DIRECT API PROVIDERS & BUDGETS"}
               </div>
               <h1 style={{ margin: "6px 0 0", fontFamily: "var(--font-serif)", fontWeight: 400, fontSize: 34, lineHeight: 1.15 }}>
                 Settings
@@ -142,18 +173,56 @@ export function SettingsModal({
               <Palette size={14} />
               Appearance &amp; Themes
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "keybindings"}
+              className={`settings-tab ${tab === "keybindings" ? "is-active" : ""}`}
+              onClick={() => setTab("keybindings")}
+            >
+              <Keyboard size={14} />
+              Keybindings
+            </button>
           </div>
 
           {tab === "themes" ? (
             <ThemeStudio
               activeThemeId={settings.theme || "light"}
+              appearanceMode={settings.appearance_mode || "light"}
+              themeLightId={settings.theme_light || "light"}
+              themeDarkId={settings.theme_dark || "dark"}
               customThemes={settings.custom_themes || []}
               themesDir={settings.themes_dir}
               fontSans={settings.font_sans || "jakarta"}
               fontMono={settings.font_mono || "ibm-plex"}
+              fontComposer={settings.font_composer || ""}
+              fontSizeUi={settings.font_size_ui ?? 15}
+              fontSizeCode={settings.font_size_code ?? 13}
+              fontSizeComposer={settings.font_size_composer ?? 15}
               uiDensity={settings.ui_density || "default"}
+              chatWidth={settings.chat_width || "comfortable"}
+              sidebarRowLayout={settings.sidebar_row_layout}
+              sidebarWidth={settings.sidebar_width ?? 0}
+              inspectorWidth={settings.inspector_width ?? 0}
+              terminalHeight={settings.terminal_height ?? 0}
+              terminalPosition={settings.terminal_position || "bottom"}
+              diffLayout={settings.diff_layout || "unified"}
+              diffColorScheme={settings.diff_color_scheme || "standard"}
+              diffIgnoreWhitespace={Boolean(settings.diff_ignore_whitespace)}
+              diffDefaultExpanded={settings.diff_default_expanded !== false}
+              autoOpenInspector={Boolean(settings.auto_open_inspector)}
               onCommit={onThemePatch}
+              onResetDefaults={onResetDefaults}
               onReloadFolder={onReloadThemes}
+              onNotify={onNotify}
+            />
+          ) : tab === "keybindings" ? (
+            <KeybindingsSettings
+              rules={keybindings}
+              filePath={keybindingsPath}
+              sendShortcut={settings.send_shortcut || "enter"}
+              onSaveRules={onSaveKeybindings}
+              onChangeSendShortcut={(next) => onThemePatch({ send_shortcut: next })}
               onNotify={onNotify}
             />
           ) : tab === "mcp" ? (
