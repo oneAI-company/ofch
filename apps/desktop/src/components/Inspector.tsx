@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { GitBranch } from "lucide-react";
 import { openExternalUrl } from "../lib/api";
 import { BENCHMARK_URL, computeSavings, fmtUsdShort, type SavingsConfig } from "../lib/savings";
 import type {
@@ -13,6 +14,7 @@ import type {
 import { ArtifactsPane } from "./ArtifactsPane";
 import { BrowserPane } from "./BrowserPane";
 import { DiffPane } from "./DiffPane";
+import { TurnPicker } from "./TurnPicker";
 
 export type InspectorTab = "diff" | "artifacts" | "browser" | "context";
 
@@ -41,6 +43,15 @@ interface InspectorProps {
   onRollback: () => void;
   onNotify: (msg: string) => void;
   savingsConfig: SavingsConfig;
+  selectedTurn: number | null;
+  targetForkTurn: number;
+  turnPickerOpenSignal?: number;
+  onTurnPickerSignalConsumed?: () => void;
+  onSelectTurn: (turn: number) => void;
+  onCopyConversation: () => void;
+  onForkThread: () => void;
+  onSwitchWorkspaceMode: (mode: "local" | "worktree") => Promise<void>;
+  onRestoreArchived: () => Promise<void>;
 }
 
 export function Inspector({
@@ -68,6 +79,15 @@ export function Inspector({
   onRollback,
   onNotify,
   savingsConfig,
+  selectedTurn,
+  targetForkTurn,
+  turnPickerOpenSignal,
+  onTurnPickerSignalConsumed,
+  onSelectTurn,
+  onCopyConversation,
+  onForkThread,
+  onSwitchWorkspaceMode,
+  onRestoreArchived,
 }: InspectorProps) {
   const [commitMsg, setCommitMsg] = useState("");
   const [showCommitInput, setShowCommitInput] = useState(false);
@@ -164,6 +184,84 @@ export function Inspector({
         />
       ) : (
         <div className="insp-scroll">
+          <div className="insp-thread-meta">
+            <div className="insp-thread-meta-top">
+              <div className="insp-thread-kicker">
+                <span className="badge-pine">{thread.status.replace(/_/g, " ")}</span>
+                <span className="insp-thread-project" title={thread.project_name}>
+                  {thread.project_name}
+                </span>
+                {thread.archived && (
+                  <button
+                    type="button"
+                    className="thread-archived-pill"
+                    title="Restore this archived thread to the sidebar"
+                    onClick={() => void onRestoreArchived()}
+                  >
+                    ARCHIVED · Restore
+                  </button>
+                )}
+              </div>
+
+              <div className="seg" title="Local checkout vs isolated Git worktree">
+                <button
+                  type="button"
+                  className={thread.workspace_mode === "local" ? "is-active" : ""}
+                  onClick={() => void onSwitchWorkspaceMode("local")}
+                >
+                  Local
+                </button>
+                <button
+                  type="button"
+                  className={thread.workspace_mode === "worktree" ? "is-active" : ""}
+                  onClick={() => void onSwitchWorkspaceMode("worktree")}
+                >
+                  Worktree
+                </button>
+              </div>
+            </div>
+
+            {thread.branch && (
+              <div className="insp-thread-branch" title={thread.branch}>
+                <GitBranch size={12} style={{ flexShrink: 0 }} />
+                <span>{thread.branch}</span>
+              </div>
+            )}
+
+            {thread.turns > 0 && (
+              <div className="insp-thread-actions">
+                <TurnPicker
+                  turns={thread.turns}
+                  history={thread.history || []}
+                  selectedTurn={selectedTurn}
+                  openSignal={turnPickerOpenSignal}
+                  onOpenSignalConsumed={onTurnPickerSignalConsumed}
+                  onSelectTurn={onSelectTurn}
+                />
+                <div className="insp-thread-action-btns">
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    style={{ height: 26, fontSize: 12 }}
+                    title="Copy full conversation (prompts + responses) as Markdown"
+                    onClick={onCopyConversation}
+                  >
+                    Copy
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    style={{ height: 26, fontSize: 12 }}
+                    title={`Fork this thread at Turn ${targetForkTurn}`}
+                    onClick={onForkThread}
+                  >
+                    ⑂ Fork
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
           <div
             style={{
               display: "grid",
