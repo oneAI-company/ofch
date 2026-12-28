@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 OUT_DIR="${1:-$ROOT_DIR/docs/screenshots/themes}"
 ONLY_SLUG="${2:-}"
-APP_BUNDLE="$ROOT_DIR/target/release/bundle/macos/One Fucking Cheap Harness.app"
+APP_BUNDLE="$ROOT_DIR/target/release/bundle/macos/OFCH.app"
 APP_BIN="$APP_BUNDLE/Contents/MacOS/oneai-harness"
 DEMO_HOME="/tmp/ofch-demo-home"
 TMP_PNG_DIR="/tmp/ofch-theme-shots"
@@ -94,7 +94,7 @@ def find_window():
         owner = w.get("kCGWindowOwnerName") or ""
         name = w.get("kCGWindowName") or ""
         b = w.get("kCGWindowBounds") or {}
-        if ("Harness" in owner or "oneai-harness" in owner.lower() or "Harness" in name) and float(b.get("Width", 0)) > 500:
+        if ("OFCH" in owner or "oneai-harness" in owner.lower() or "OFCH" in name) and float(b.get("Width", 0)) > 500:
             return w["kCGWindowNumber"], b
     return None, None
 

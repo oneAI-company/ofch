@@ -144,6 +144,7 @@ export interface DeskSettings {
   daily_cost_cap_usd: number;
   show_reasoning: boolean;
   show_tool_turns?: boolean;
+  show_full_brand_name?: boolean;
   trust_mode?: boolean;
   show_cost_savings?: boolean;
   savings_baseline?: SavingsBaseline;

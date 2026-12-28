@@ -42,7 +42,7 @@ emblem = [
     c(C1,DK,"9") + c(C3,DK,"9") + c(C4,WH,"8") + c(C5,WH,"5") + c(C6,WH,"9") + c(C2,DK,"2") + "   ",
 ]
 info = [
-    f"{B}OFCH{R} {D}v0.2.0 · One Fucking Cheap Harness{R}",
+    f"{B}OFCH{R} {D}v0.2.0 · One AI Company{R}",
     f"{D}Account:{R}   {G}●{R} alex@acme.dev {D}(Acme Engineering){R}",
     f"{D}Model:{R}     {B}gemini-4-neon{R} {D}(effort: auto · theme: pine){R}",
     f"{D}Provider:{R}  {G}Vertex AI{R} {D}(gcloud · acme-prod-ai · global){R}",

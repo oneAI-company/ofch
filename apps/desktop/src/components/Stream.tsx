@@ -168,7 +168,7 @@ export function Stream({
           </span>
           <h1>Ready when you are.</h1>
           <p>
-            Give One Fucking Cheap Harness any task in this workspace. It stays lean, keeps Turn-1 overhead
+            Give OFCH any task in this workspace. It stays lean, keeps Turn-1 overhead
             tiny, and shows live steps, token, and cost telemetry after every turn.
           </p>
 

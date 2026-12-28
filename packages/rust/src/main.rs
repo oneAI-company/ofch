@@ -1,4 +1,4 @@
-//! OFCH (One Fucking Cheap Harness) - Native Rust thin local executor CLI for One AI Company Cloud.
+//! OFCH - Native Rust thin local executor CLI for One AI Company Cloud.
 //! Zero proprietary prompts, thresholds, or compaction logic live in this binary.
 
 mod config;
@@ -95,12 +95,54 @@ const SLASH_COMMANDS: &[SlashCmd] = &[
 ];
 
 const EFFORT_OPTIONS: &[(&str, &str)] = &[
-    ("auto", "Fucking trust us (max savings · adaptive)"),
+    ("auto", "Adaptive · max savings"),
     ("low", "Fastest & cheapest"),
     ("medium", "Balanced speed & depth"),
     ("high", "Deep multi-file reasoning"),
     ("xhigh", "Maximum reasoning budget"),
 ];
+
+fn parse_brand_env_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn show_full_brand_from(env_val: Option<&str>, settings_path: &Path) -> bool {
+    if let Some(raw) = env_val {
+        if let Some(flag) = parse_brand_env_flag(raw) {
+            return flag;
+        }
+    }
+    std::fs::read_to_string(settings_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get("show_full_brand_name").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
+
+fn show_full_brand() -> bool {
+    let env_val = env::var("OFCH_FULL_BRAND").ok();
+    show_full_brand_from(env_val.as_deref(), &ofch_core::themes::shared_settings_path())
+}
+
+fn brand_tagline() -> &'static str {
+    if show_full_brand() {
+        "One Fucking Cheap Harness"
+    } else {
+        "One AI Company"
+    }
+}
+
+fn effort_desc(level: &str, default_desc: &'static str) -> &'static str {
+    if level == "auto" && show_full_brand() {
+        "Fucking trust us (max savings · adaptive)"
+    } else {
+        default_desc
+    }
+}
 
 #[derive(Clone)]
 struct ModelItem {
@@ -763,7 +805,7 @@ fn cmd_login(no_browser: bool, theme: &Theme) {
         "{}",
         draw_box(
             &[
-                format!("{}  {} {}", badge1(theme, c), bold("OFCH", c), dim("· One Fucking Cheap Harness", c)),
+                format!("{}  {} {}", badge1(theme, c), bold("OFCH", c), dim(&format!("· {}", brand_tagline()), c)),
                 String::new(),
                 format!("{}  {}", dim("Verify code:", c), bold(&accent(&user_code, theme, c), c)),
                 format!("{}  {}", dim("Sign-in URL:", c), hyperlink(&verify_url, &verify_url, theme, c)),
@@ -1925,7 +1967,7 @@ fn print_welcome_banner(sess: Option<&Value>, opts: &RunOpts, theme: &Theme, res
         None => dim("Type / for live commands · ↑/↓ + Enter or Tab", c),
     };
     let info = [
-        format!("{} {}", bold("OFCH", c), dim(&format!("v{VERSION} · One Fucking Cheap Harness"), c)),
+        format!("{} {}", bold("OFCH", c), dim(&format!("v{VERSION} · {}", brand_tagline()), c)),
         format!("{}   {account}", dim("Account:", c)),
         format!("{}     {} {}", dim("Model:", c), bold(&opts.model, c), dim(&format!("(effort: {} · theme: {})", opts.effort, theme.name), c)),
         format!("{}  {}", dim("Provider:", c), active_provider_label(&opts.model, sess.and_then(|s| s.get("org")), theme, c)),
@@ -2027,7 +2069,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
                 return EFFORT_OPTIONS
                     .iter()
                     .filter(|(v, _)| v.starts_with(&ql))
-                    .map(|(v, d)| Suggestion { label: (*v).into(), desc: (*d).into(), insert: format!("/effort {v}"), submit_on_enter: true })
+                    .map(|(v, d)| Suggestion { label: (*v).into(), desc: effort_desc(v, d).into(), insert: format!("/effort {v}"), submit_on_enter: true })
                     .collect();
             }
             if let Some(q) = input.strip_prefix("/theme ") {
@@ -2231,7 +2273,7 @@ fn cmd_interactive(mut opts: RunOpts, resumed: Option<Value>, mut theme: Theme) 
                 continue;
             }
             "/effort" => {
-                let items: Vec<MenuItem> = EFFORT_OPTIONS.iter().map(|(v, d)| MenuItem { value: (*v).into(), label: (*v).into(), meta: (*d).into() }).collect();
+                let items: Vec<MenuItem> = EFFORT_OPTIONS.iter().map(|(v, d)| MenuItem { value: (*v).into(), label: (*v).into(), meta: effort_desc(v, d).into() }).collect();
                 if let Some(picked) = select_menu("Select reasoning effort", &items, Some(&opts.effort), &theme) {
                     opts.effort = picked.clone();
                     println!("{} Effort set to {}\n", accent("✓", &theme, c), bold(&picked, c));
@@ -2340,7 +2382,7 @@ fn print_help(theme: &Theme) {
   {}  Optional transient BYOK keys\n",
         badge1(theme, c),
         bold("OFCH", c),
-        dim(&format!("v{VERSION} · One Fucking Cheap Harness"), c),
+        dim(&format!("v{VERSION} · {}", brand_tagline()), c),
         hyperlink("https://oneai.company/harness.html", "https://oneai.company/harness.html", theme, c),
         bold("Usage", c),
         accent("ofch", theme, c),
@@ -3167,5 +3209,30 @@ mod tests {
         }
         let valid = SessionState::from_record(&json!({ "id": "cli-abc123_def", "title": "t", "contents": [] }));
         assert_eq!(valid.id, "cli-abc123_def");
+    }
+
+    #[test]
+    fn show_full_brand_defaults_off_and_honors_settings_and_env() {
+        let tmp = env::temp_dir().join(format!("ofch-brand-flag-{:x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let settings = tmp.join("settings.json");
+
+        // Missing file + no env -> clean OFCH default
+        assert!(!show_full_brand_from(None, &settings));
+
+        // Desktop toggle enabled in settings.json -> opt-in full brand
+        std::fs::write(&settings, r#"{"show_full_brand_name": true}"#).unwrap();
+        assert!(show_full_brand_from(None, &settings));
+
+        // Explicit env var overrides settings.json in either direction
+        assert!(!show_full_brand_from(Some("0"), &settings));
+        assert!(!show_full_brand_from(Some("false"), &settings));
+
+        std::fs::write(&settings, r#"{"show_full_brand_name": false}"#).unwrap();
+        assert!(!show_full_brand_from(None, &settings));
+        assert!(show_full_brand_from(Some("1"), &settings));
+        assert!(show_full_brand_from(Some("true"), &settings));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

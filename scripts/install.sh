@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# One Fucking Cheap Harness (ofch) — Native Rust CLI Installer
+# OFCH (ofch) - Native Rust CLI Installer
 # Usage: curl -fsSL https://raw.githubusercontent.com/oneAI-company/ofch/main/scripts/install.sh | sh
 set -eu
 

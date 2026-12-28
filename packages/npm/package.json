@@ -1,7 +1,7 @@
 {
   "name": "@oneai-company/ofch",
   "version": "0.7.0",
-  "description": "OFCH: One Fucking Cheap Harness - thin CLI for One AI Company's lean server-side agent harness",
+  "description": "OFCH - thin CLI for One AI Company's lean server-side agent harness",
   "keywords": [
     "ai",
     "agent",

@@ -230,6 +230,8 @@ export default function App() {
   const voiceRequestRef = useRef<VoiceRequest | null>(null);
   const trustModeRef = useRef(false);
   trustModeRef.current = Boolean(settings?.trust_mode);
+  const showFullBrand = Boolean(settings?.show_full_brand_name);
+  const brandName = showFullBrand ? "One Fucking Cheap Harness" : "OFCH";
   const projectsRef = useRef<Project[]>([]);
   const threadsRef = useRef<Thread[]>([]);
   const activeThreadRef = useRef<Thread | null>(null);
@@ -468,6 +470,10 @@ export default function App() {
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  useEffect(() => {
+    document.title = brandName;
+  }, [brandName]);
 
   useEffect(() => {
     if (!daemonError) return;
@@ -1750,6 +1756,20 @@ export default function App() {
       },
     },
     {
+      id: "full_brand_name",
+      category: "settings",
+      title: `Brand name: ${settings?.show_full_brand_name ? "Full uncensored → OFCH" : "OFCH → Full uncensored"}`,
+      subtitle: "Toggle between short OFCH branding and the full original product name",
+      keywords: "brand name ofch title header sfw enterprise full",
+      hint: settings?.show_full_brand_name ? "Full" : "OFCH",
+      run: async () => {
+        if (!settings) return;
+        const updated = await api.patchSettings({ show_full_brand_name: !settings.show_full_brand_name });
+        setSettings(updated);
+        notify(`Brand name set to ${updated.show_full_brand_name ? "One Fucking Cheap Harness" : "OFCH"}`);
+      },
+    },
+    {
       id: "theme",
       category: "settings",
       title: "Toggle Light / Dark Mode",
@@ -2432,7 +2452,7 @@ export default function App() {
             style={{ cursor: "pointer" }}
           >
             <span className="brand-badge">1</span>
-            <span className="brand-name">One Fucking Cheap Harness</span>
+            <span className="brand-name">{brandName}</span>
           </button>
         </div>
 
@@ -2746,7 +2766,7 @@ export default function App() {
                   letterSpacing: "0.05em",
                 }}
               >
-                ONE FUCKING CHEAP HARNESS · DIRECT API · ZERO TELEMETRY
+                {showFullBrand ? "ONE FUCKING CHEAP HARNESS" : "OFCH"} · DIRECT API · ZERO TELEMETRY
               </span>
               <h1>A calm local workbench for any task.</h1>
               <p>
@@ -3401,7 +3421,7 @@ export default function App() {
                             direction="up"
                             minMenuWidth={230}
                             options={[
-                              { value: "auto", label: "Auto", meta: "fucking trust us" },
+                              { value: "auto", label: "Auto", meta: showFullBrand ? "fucking trust us" : "adaptive · max savings" },
                               { value: "low", label: "Low", meta: "fastest" },
                               { value: "medium", label: "Medium", meta: "balanced" },
                               { value: "high", label: "High", meta: "deep" },
