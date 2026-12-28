@@ -1,4 +1,4 @@
-# OFCH: One Fucking Cheap Harness
+# OFCH
 
 Thin Rust CLI for [One AI Company](https://oneai.company)'s lean server-side agent harness ([oneai.company/harness](https://oneai.company/harness)).
 

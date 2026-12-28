@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * OFCH (One Fucking Cheap Harness) - Thin local executor CLI for One AI Company Cloud.
+ * OFCH - Thin local executor CLI for One AI Company Cloud.
  * Zero proprietary prompts, thresholds, or compaction algorithms live in this client;
  * every turn orchestrates via POST /api/v1/agent/step with per-session HMAC-SHA256 signing.
  */
@@ -1610,7 +1610,7 @@ async function cmdLogin({ noBrowser = false } = {}) {
   console.log("");
   console.log(
     drawBox([
-      `${badge1()}  ${bold("OFCH")} ${dim("· One Fucking Cheap Harness")}`,
+      `${badge1()}  ${bold("OFCH")} ${dim(`· ${brandTagline()}`)}`,
       "",
       `${dim("Verify code:")}  ${bold(accent(userCode))}`,
       `${dim("Sign-in URL:")}  ${hyperlink(verifyUrl)}`,
@@ -2354,13 +2354,37 @@ const SLASH_COMMANDS = [
   { cmd: "/exit", desc: "Quit interactive session" },
 ];
 
+function showFullBrand() {
+  const envRaw = String(process.env.OFCH_FULL_BRAND || "").trim().toLowerCase();
+  if (["1", "true", "yes", "on"].includes(envRaw)) return true;
+  if (["0", "false", "no", "off"].includes(envRaw)) return false;
+  try {
+    const home = process.env.ONEAI_OFCH_HOME || path.join(os.homedir(), ".one-ai-company-ofch");
+    const raw = fs.readFileSync(path.join(home, "settings.json"), "utf8");
+    return JSON.parse(raw)?.show_full_brand_name === true;
+  } catch {
+    return false;
+  }
+}
+
+function brandTagline() {
+  return showFullBrand() ? "One Fucking Cheap Harness" : "One AI Company";
+}
+
 const EFFORT_OPTIONS = [
-  { value: "auto", label: "auto", meta: "Fucking trust us (max savings · adaptive)" },
+  { value: "auto", label: "auto", meta: "Adaptive · max savings" },
   { value: "low", label: "low", meta: "Fastest & cheapest" },
   { value: "medium", label: "medium", meta: "Balanced speed & depth" },
   { value: "high", label: "high", meta: "Deep multi-file reasoning" },
   { value: "xhigh", label: "xhigh", meta: "Maximum reasoning budget" },
 ];
+
+function effortOptions() {
+  const autoMeta = showFullBrand()
+    ? "Fucking trust us (max savings · adaptive)"
+    : "Adaptive · max savings";
+  return EFFORT_OPTIONS.map((e) => (e.value === "auto" ? { ...e, meta: autoMeta } : e));
+}
 
 const FALLBACK_MODELS = [
   { id: "gemini-4-neon", label: "Gemini 4 Neon", provider: "vertex" },
@@ -2813,7 +2837,7 @@ function printWelcomeBanner(sess, opts, cwd, resumedRec = null) {
     : `${amber("○")} Not signed in ${dim("— run /login")}`;
   const emblem = renderHalftoneEmblem(Math.floor(Date.now() / 1000) % 10);
   const infoLines = [
-    `${bold("OFCH")} ${dim(`v${VERSION} · One Fucking Cheap Harness`)}`,
+    `${bold("OFCH")} ${dim(`v${VERSION} · ${brandTagline()}`)}`,
     `${dim("Account:")}   ${account}`,
     `${dim("Model:")}     ${bold(opts.model)} ${dim(`(effort: ${opts.effort} · theme: ${activeThemeName})`)}`,
     `${dim("Provider:")}  ${activeProviderLabel(opts.model, sess?.org)}`,
@@ -2858,7 +2882,7 @@ async function cmdInteractive(opts, initialRecord = null) {
     }
     if (input.startsWith("/effort ")) {
       const q = input.slice(8).toLowerCase();
-      return EFFORT_OPTIONS
+      return effortOptions()
         .filter((e) => e.value.startsWith(q))
         .map((e) => ({
           label: e.value,
@@ -3037,7 +3061,7 @@ async function cmdInteractive(opts, initialRecord = null) {
       continue;
     }
     if (line === "/effort") {
-      const picked = await selectMenu("Select reasoning effort", EFFORT_OPTIONS, opts.effort);
+      const picked = await selectMenu("Select reasoning effort", effortOptions(), opts.effort);
       if (picked) {
         opts.effort = picked;
         console.log(`${accent("✓")} Effort set to ${bold(picked)}\n`);
@@ -3095,7 +3119,7 @@ function printStatus() {
 
 function printHelp() {
   console.log(`
-${badge1()}  ${bold("OFCH")} ${dim(`v${VERSION} · One Fucking Cheap Harness`)}  ${hyperlink("https://oneai.company/harness")}
+${badge1()}  ${bold("OFCH")} ${dim(`v${VERSION} · ${brandTagline()}`)}  ${hyperlink("https://oneai.company/harness")}
 
 ${bold("Usage")}
   ${accent("ofch")}                               Start interactive session

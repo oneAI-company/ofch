@@ -2,7 +2,7 @@
 name = "ofch"
 version = "0.7.0"
 edition = "2021"
-description = "OFCH: One Fucking Cheap Harness - thin CLI for One AI Company's lean server-side agent harness"
+description = "OFCH - thin CLI for One AI Company's lean server-side agent harness"
 license = "MIT"
 homepage = "https://oneai.company/harness.html"
 repository = "https://github.com/oneAI-company/ofch"

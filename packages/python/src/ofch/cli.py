@@ -669,6 +669,20 @@ def main(argv: list[str] | None = None) -> int:
         update_check.show()
 
 
+def _show_full_brand() -> bool:
+    env_raw = (os.environ.get("OFCH_FULL_BRAND") or "").strip().lower()
+    if env_raw in ("1", "true", "yes", "on"):
+        return True
+    if env_raw in ("0", "false", "no", "off"):
+        return False
+    try:
+        home = Path(os.environ.get("ONEAI_OFCH_HOME") or (Path.home() / ".one-ai-company-ofch"))
+        data = json.loads((home / "settings.json").read_text(encoding="utf-8"))
+        return data.get("show_full_brand_name") is True
+    except Exception:
+        return False
+
+
 def _dispatch(args_in: list[str]) -> int:
     if args_in and args_in[0] in ("login", "logout", "status", "update"):
         cmd = args_in[0]
@@ -691,9 +705,10 @@ def _dispatch(args_in: list[str]) -> int:
             print(f"Signed in: {(s.get('user') or {}).get('email', 'unknown')} | Org: {(s.get('org') or {}).get('name', '-')} | API: {s.get('api_url') or api_base_url()}")
         return 0
 
+    brand_label = "OFCH (One Fucking Cheap Harness)" if _show_full_brand() else "OFCH"
     p = argparse.ArgumentParser(
         prog="ofch",
-        description=f"OFCH (One Fucking Cheap Harness) v{__version__} - by One AI Company (https://oneai.company/harness)",
+        description=f"{brand_label} v{__version__} - by One AI Company (https://oneai.company/harness)",
     )
     p.add_argument("-v", "--version", action="version", version=f"ofch {__version__}")
     p.add_argument("-m", "--model", default=DEFAULT_MODEL, help=f"Model ID (default: {DEFAULT_MODEL})")
