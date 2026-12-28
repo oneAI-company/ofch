@@ -1812,6 +1812,28 @@ pub async fn run_thin_turn_loop(
         bash_extra_env.extend(host.vars().map(|(k, v)| (k.to_string(), v)));
     }
 
+    let _turn_lock = if !thread_id.is_empty() {
+        match ofch_core::sessions::SessionTurnLock::try_acquire(data_dir, thread_id, "desktop") {
+            Ok(l) => Some(l),
+            Err(holder) => {
+                let msg = format!(
+                    "This session is currently running in {} (pid {}). Wait for that turn to finish.",
+                    if holder.client == "cli" { "the OFCH CLI" } else { &holder.client },
+                    holder.pid
+                );
+                on_event(json!({ "type": "error", "turn": 0, "error": msg, "ts": utc_now_iso() }));
+                return json!({
+                    "status": "locked",
+                    "turns": 0,
+                    "cost_usd": 0.0,
+                    "error": msg,
+                });
+            }
+        }
+    } else {
+        None
+    };
+
     let transcript_path = sess.join("transcript.json");
     let last_good_path = sess.join("transcript.last_good.json");
     let events_path = sess.join("events.jsonl");
@@ -1969,7 +1991,11 @@ pub async fn run_thin_turn_loop(
     let mut final_text = String::new();
     let mut turn1_tokens: u64 = 0;
     let mut skills_loaded: BTreeSet<String> = BTreeSet::new();
-    let mut base_thinking_level = String::new();
+    let mut base_thinking_level = ofch_core::sessions::read_session_meta(&sess)
+        .get("base_thinking_level")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let mut last_tool_info: Option<Value> = None;
     let mut turn_state = read_turn_state(&sess);
     let mut steps_updated_this_run = false;
@@ -2167,6 +2193,7 @@ pub async fn run_thin_turn_loop(
                 base_thinking_level = bl.to_string();
             }
         }
+        ofch_core::sessions::write_session_meta(&sess, &base_thinking_level, "desktop", Some(&ws));
         let in_tok = step_res.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
         let cached_tok = step_res.get("cached_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
         let out_tok = step_res.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);

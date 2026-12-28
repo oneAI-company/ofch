@@ -18,6 +18,7 @@ pub mod mcp_host;
 pub mod provider;
 pub mod rules;
 pub mod sandbox;
+pub mod sessions;
 pub mod signing;
 pub mod skills;
 pub mod themes;

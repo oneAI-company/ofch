@@ -6,7 +6,7 @@ use base64::Engine as _;
 use ofch_core::diag::git_command;
 use ofch_core::validate::{
     validate_aws_region, validate_external_http_url, validate_gcp_project_id,
-    validate_google_token_uri, validate_session_id, validate_vertex_location,
+    validate_google_token_uri, validate_vertex_location,
 };
 use rand::RngCore;
 use serde_json::{json, Map, Value};
@@ -66,15 +66,10 @@ pub fn build_http_client(timeout: Duration) -> Result<reqwest::blocking::Client,
 
 pub use ofch_core::images::base64_encode;
 pub use ofch_core::mcp::config_dir;
+pub use ofch_core::sessions::ofch_data_dir;
 
 pub fn cli_sessions_dir() -> PathBuf {
-    let home = env::var("ONEAI_OFCH_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            let h = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            PathBuf::from(h).join(".one-ai-company-ofch")
-        });
-    home.join("cli-sessions")
+    ofch_data_dir().join("sessions")
 }
 
 fn write_private_json(path: &Path, val: &Value) -> Result<(), String> {
@@ -1457,6 +1452,7 @@ pub fn make_session_id() -> String {
     format!("cli-{ts:x}-{}", hex::encode(rnd))
 }
 
+#[cfg(test)]
 fn persist_cli_session_in(
     dir: &Path,
     id: &str,
@@ -1470,7 +1466,7 @@ fn persist_cli_session_in(
     turn_state: &Value,
     contents: &[Value],
 ) -> Result<(), String> {
-    let id = validate_session_id(id)?;
+    let id = ofch_core::validate::validate_session_id(id)?;
     let now_s = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let rec = json!({
         "id": id,
@@ -1492,59 +1488,50 @@ pub fn persist_cli_session(
     id: &str,
     title: &str,
     cwd: &Path,
+    branch: Option<&str>,
     model: &str,
     effort: &str,
+    status: &str,
     spent_usd: f64,
+    cost_delta_usd: f64,
     turns: usize,
+    ctx_tokens: u64,
+    cache_pct: u64,
     base_thinking: &str,
     turn_state: &Value,
     contents: &[Value],
+    append_ui_entries: &[Value],
+    reset_ui_history: bool,
 ) {
-    let _ = persist_cli_session_in(
-        &cli_sessions_dir(),
+    let upd = ofch_core::sessions::CliSessionSyncUpdate {
         id,
         title,
         cwd,
+        branch,
         model,
         effort,
+        status,
         spent_usd,
+        cost_delta_usd,
         turns,
-        base_thinking,
+        ctx_tokens,
+        cache_pct,
+        base_thinking_level: base_thinking,
         turn_state,
         contents,
-    );
-}
-
-/// All saved sessions, newest first. A file is only read when the caller gets that far.
-fn saved_sessions() -> impl Iterator<Item = Value> {
-    let mut files: Vec<(SystemTime, PathBuf)> = fs::read_dir(cli_sessions_dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .map(|e| (e.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH), e.path()))
-        .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
-    files
-        .into_iter()
-        .filter_map(|(_, path)| serde_json::from_str::<Value>(&fs::read_to_string(path).ok()?).ok())
-        .filter(|s| {
-            s.get("id")
-                .and_then(|v| v.as_str())
-                .is_some_and(|id| validate_session_id(id).is_ok())
-        })
+        append_ui_entries,
+        reset_ui_history,
+    };
+    let _ = ofch_core::sessions::persist_cli_session_unified(&ofch_data_dir(), &upd);
 }
 
 pub fn list_cli_sessions(limit: usize) -> Vec<Value> {
-    saved_sessions().take(limit).collect()
+    ofch_core::sessions::list_unified_sessions(&ofch_data_dir(), limit)
 }
 
-/// The newest session that ran in this folder.
+/// The newest session (CLI or Desktop) that ran in this folder (matching workspace_path or repo_path).
 pub fn last_session_in(folder: &Path) -> Option<Value> {
-    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let folder = real(folder);
-    // Older versions saved a relative `-w` as it was typed. That can be any folder.
-    saved_sessions().find(|s| s["cwd"].as_str().map(Path::new).is_some_and(|cwd| cwd.is_absolute() && real(cwd) == folder))
+    ofch_core::sessions::find_latest_session_for_workspace(&ofch_data_dir(), folder)
 }
 
 // --- Git helpers. `wrap` starts the sandbox, see `git_command` ---
