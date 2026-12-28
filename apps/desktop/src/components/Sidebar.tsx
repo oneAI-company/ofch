@@ -294,7 +294,7 @@ export function Sidebar({
         ) : projects.length === 0 ? (
           <div style={{ padding: "12px 10px", display: "flex", flexDirection: "column", gap: 10 }}>
             <div style={{ fontSize: 13.5, color: "var(--ink-muted)", lineHeight: 1.5 }}>
-              Add any local folder or Git repository to start running tasks with One Fucking Cheap Harness.
+              Add any local folder or Git repository to start running tasks with OFCH.
             </div>
             <button type="button" className="ghost-btn" onClick={onAddProject}>
               <FolderPlus size={15} />

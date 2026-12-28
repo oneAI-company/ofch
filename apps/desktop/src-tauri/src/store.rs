@@ -637,6 +637,7 @@ pub fn default_settings() -> Map<String, Value> {
     m.insert("daily_cost_cap_usd".into(), json!(15.0));
     m.insert("show_reasoning".into(), json!(false));
     m.insert("show_tool_turns".into(), json!(false));
+    m.insert("show_full_brand_name".into(), json!(false));
     m.insert("trust_mode".into(), json!(false));
     m.insert("show_cost_savings".into(), json!(true));
     m.insert("savings_baseline".into(), Value::String("both".into()));
@@ -1241,6 +1242,10 @@ impl DeskStore {
                 continue;
             }
             if k == "cost_caps_enabled" {
+                cur.insert(k.clone(), json!(v.as_bool().unwrap_or(false)));
+                continue;
+            }
+            if k == "show_full_brand_name" {
                 cur.insert(k.clone(), json!(v.as_bool().unwrap_or(false)));
                 continue;
             }
@@ -2072,6 +2077,39 @@ mod tests {
         assert!(ensure_private_dir_no_symlink(&link_dir).is_err());
         let target_mode = fs::metadata(&outside).unwrap().permissions().mode() & 0o777;
         assert_eq!(target_mode, 0o755, "symlink target permissions must never be modified");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_show_full_brand_name_defaults_false_and_persists() {
+        let tmp = std::env::temp_dir().join(format!("oneai-brand-toggle-{}", random_hex(4)));
+        let store = DeskStore::new(Some(tmp.clone()));
+        assert_eq!(
+            store.get_settings(true).get("show_full_brand_name").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+
+        let mut enable = Map::new();
+        enable.insert("show_full_brand_name".into(), json!(true));
+        let updated = store.update_settings(&enable);
+        assert_eq!(
+            updated.get("show_full_brand_name").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        let reloaded = DeskStore::new(Some(tmp.clone())).get_settings(true);
+        assert_eq!(
+            reloaded.get("show_full_brand_name").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        let mut non_bool = Map::new();
+        non_bool.insert("show_full_brand_name".into(), json!("yes"));
+        let coerced = store.update_settings(&non_bool);
+        assert_eq!(
+            coerced.get("show_full_brand_name").and_then(|v| v.as_bool()),
+            Some(false)
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

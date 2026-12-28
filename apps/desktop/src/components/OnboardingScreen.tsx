@@ -289,7 +289,7 @@ export function OnboardingScreen({
           <div className="onboarding-top">
             <div className="onboarding-brand">
               <span className="brand-mark">1</span>
-              <span className="brand-name">One Fucking Cheap Harness</span>
+              <span className="brand-name">OFCH</span>
             </div>
             <div className="onboarding-steps" aria-label="Setup progress">
               <span className={`onboarding-step ${onboarding.step === "signin" ? "is-active" : "is-done"}`}>
@@ -440,7 +440,7 @@ export function OnboardingScreen({
                 <h1 className="onboarding-title">Activate your seat to start.</h1>
                 <p className="onboarding-sub">
                   <strong>{cloudStatus?.org?.name || "This workspace"}</strong> does not have an
-                  active subscription yet. One Fucking Cheap Harness runs our server-side
+                  active subscription yet. OFCH runs our server-side
                   tokenomics optimization kernel (56–79% lower bills) starting at{" "}
                   <strong>$69.99/seat/mo</strong> and dropping to{" "}
                   <strong>$49.99/seat/mo</strong> as your team grows, with zero token markup.

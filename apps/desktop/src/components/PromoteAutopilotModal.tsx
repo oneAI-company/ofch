@@ -82,7 +82,7 @@ export function PromoteAutopilotModal({ project, models, onPromoted, onClose }: 
         </div>
 
         <p style={{ margin: 0, fontSize: 14, color: "var(--ink-muted)", lineHeight: 1.52 }}>
-          Run the exact same minimal One Fucking Cheap Harness unattended in the cloud while your laptop is closed: watching CI
+          Run the exact same minimal OFCH harness unattended in the cloud while your laptop is closed: watching CI
           every 15 minutes, compounding memory, gating every diff with Pre-PR guardrails, and opening Draft PRs you
           review right here.
         </p>

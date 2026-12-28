@@ -76,6 +76,7 @@ export function SettingsModal({
       chat_width: settings.chat_width,
       send_shortcut: settings.send_shortcut,
       sidebar_row_layout: settings.sidebar_row_layout,
+      show_full_brand_name: settings.show_full_brand_name,
       trust_mode: settings.trust_mode,
       cloud_use_managed_llm: settings.cloud_use_managed_llm,
     }));
@@ -96,6 +97,7 @@ export function SettingsModal({
     settings.chat_width,
     settings.send_shortcut,
     settings.sidebar_row_layout,
+    settings.show_full_brand_name,
     settings.trust_mode,
     settings.cloud_use_managed_llm,
   ]);
@@ -474,6 +476,30 @@ export function SettingsModal({
             type="checkbox"
             checked={Boolean(form.show_tool_turns)}
             onChange={(e) => setForm({ ...form, show_tool_turns: e.target.checked })}
+          />
+        </label>
+
+        <label
+          style={{
+            display: "flex",
+            alignItems: "flex-start",
+            justifyContent: "space-between",
+            gap: 14,
+            padding: "8px 0",
+            cursor: "pointer",
+          }}
+        >
+          <div>
+            <span>Show full uncensored brand name (default: off)</span>
+            <div style={{ fontSize: 12, color: "var(--ink-muted)", lineHeight: 1.4, marginTop: 2 }}>
+              Display the original full product name in the top bar instead of OFCH. Also synced with the Rust CLI.
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            style={{ marginTop: 3 }}
+            checked={Boolean(form.show_full_brand_name)}
+            onChange={(e) => setForm({ ...form, show_full_brand_name: e.target.checked })}
           />
         </label>
 
