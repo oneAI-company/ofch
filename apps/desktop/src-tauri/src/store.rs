@@ -641,10 +641,29 @@ pub fn default_settings() -> Map<String, Value> {
     m.insert("show_cost_savings".into(), json!(true));
     m.insert("savings_baseline".into(), Value::String("both".into()));
     m.insert("theme".into(), Value::String("light".into()));
+    m.insert("appearance_mode".into(), Value::String("light".into()));
+    m.insert("theme_light".into(), Value::String("light".into()));
+    m.insert("theme_dark".into(), Value::String("dark".into()));
     m.insert("custom_themes".into(), json!([]));
     m.insert("font_sans".into(), Value::String("jakarta".into()));
     m.insert("font_mono".into(), Value::String("ibm-plex".into()));
+    m.insert("font_composer".into(), Value::String(String::new()));
+    m.insert("font_size_ui".into(), json!(ofch_core::customization::DEFAULT_UI_FONT_SIZE));
+    m.insert("font_size_code".into(), json!(ofch_core::customization::DEFAULT_CODE_FONT_SIZE));
+    m.insert("font_size_composer".into(), json!(ofch_core::customization::DEFAULT_COMPOSER_FONT_SIZE));
     m.insert("ui_density".into(), Value::String("default".into()));
+    m.insert("chat_width".into(), Value::String("comfortable".into()));
+    m.insert("send_shortcut".into(), Value::String("enter".into()));
+    m.insert("sidebar_row_layout".into(), ofch_core::customization::default_sidebar_row_layout());
+    m.insert("sidebar_width".into(), json!(0));
+    m.insert("inspector_width".into(), json!(0));
+    m.insert("terminal_height".into(), json!(0));
+    m.insert("terminal_position".into(), Value::String("bottom".into()));
+    m.insert("diff_layout".into(), Value::String("unified".into()));
+    m.insert("diff_color_scheme".into(), Value::String("standard".into()));
+    m.insert("diff_ignore_whitespace".into(), json!(false));
+    m.insert("diff_default_expanded".into(), json!(true));
+    m.insert("auto_open_inspector".into(), json!(false));
     m.insert("telemetry".into(), json!(false));
     m.insert(
         "cloud_url".into(),
@@ -681,7 +700,8 @@ pub struct DeskStore {
     pub data_dir: PathBuf,
     pub sessions_dir: PathBuf,
     pub themes_dir: PathBuf,
-    settings_path: PathBuf,
+    pub keybindings_path: PathBuf,
+    pub settings_path: PathBuf,
     state_path: PathBuf,
     vault: LocalSecretVault,
     lock: Mutex<()>,
@@ -710,6 +730,7 @@ impl DeskStore {
             let _ = ensure_private_dir_no_symlink(&data_dir.join(private_dir));
         }
         let settings_path = data_dir.join("settings.json");
+        let keybindings_path = data_dir.join("keybindings.json");
         let state_path = data_dir.join("state.json");
 
         let vault_dir = if is_default_dir {
@@ -722,6 +743,7 @@ impl DeskStore {
             data_dir,
             sessions_dir,
             themes_dir,
+            keybindings_path,
             settings_path,
             state_path,
             lock: Mutex::new(()),
@@ -994,26 +1016,89 @@ impl DeskStore {
                 );
                 continue;
             }
-            if k == "theme" {
-                cur.insert(k.clone(), ofch_core::themes::sanitize_theme_id_value(v));
+            if k == "theme" || k == "theme_light" || k == "theme_dark" {
+                let fallback = if k == "theme_dark" { "dark" } else { "light" };
+                let clean = ofch_core::themes::sanitize_id(v.as_str().unwrap_or(fallback));
+                cur.insert(
+                    k.clone(),
+                    Value::String(if clean.is_empty() { fallback.into() } else { clean }),
+                );
+                continue;
+            }
+            if k == "appearance_mode" {
+                cur.insert(
+                    k.clone(),
+                    Value::String(ofch_core::customization::sanitize_appearance_mode(v.as_str().unwrap_or("light")).into()),
+                );
                 continue;
             }
             if k == "font_sans" {
-                let valid = match v.as_str() {
-                    Some("jakarta" | "inter" | "system" | "editorial") => v.as_str().unwrap(),
-                    _ => "jakarta",
-                };
-                cur.insert(k.clone(), Value::String(valid.into()));
+                cur.insert(
+                    k.clone(),
+                    Value::String(ofch_core::customization::sanitize_font_family(
+                        v.as_str().unwrap_or("jakarta"),
+                        "jakarta",
+                        false,
+                    )),
+                );
                 continue;
             }
             if k == "font_mono" {
-                let valid = match v.as_str() {
-                    Some("ibm-plex" | "jetbrains" | "fira-code" | "geist-mono" | "system-mono") => {
-                        v.as_str().unwrap()
-                    }
-                    _ => "ibm-plex",
-                };
-                cur.insert(k.clone(), Value::String(valid.into()));
+                cur.insert(
+                    k.clone(),
+                    Value::String(ofch_core::customization::sanitize_font_family(
+                        v.as_str().unwrap_or("ibm-plex"),
+                        "ibm-plex",
+                        false,
+                    )),
+                );
+                continue;
+            }
+            if k == "font_composer" {
+                cur.insert(
+                    k.clone(),
+                    Value::String(ofch_core::customization::sanitize_font_family(
+                        v.as_str().unwrap_or(""),
+                        "",
+                        true,
+                    )),
+                );
+                continue;
+            }
+            if k == "font_size_ui" {
+                cur.insert(
+                    k.clone(),
+                    json!(ofch_core::customization::clamp_font_size(
+                        v.as_i64().or_else(|| v.as_f64().map(|n| n.round() as i64)),
+                        ofch_core::customization::MIN_UI_FONT_SIZE,
+                        ofch_core::customization::MAX_UI_FONT_SIZE,
+                        ofch_core::customization::DEFAULT_UI_FONT_SIZE,
+                    )),
+                );
+                continue;
+            }
+            if k == "font_size_code" {
+                cur.insert(
+                    k.clone(),
+                    json!(ofch_core::customization::clamp_font_size(
+                        v.as_i64().or_else(|| v.as_f64().map(|n| n.round() as i64)),
+                        ofch_core::customization::MIN_CODE_FONT_SIZE,
+                        ofch_core::customization::MAX_CODE_FONT_SIZE,
+                        ofch_core::customization::DEFAULT_CODE_FONT_SIZE,
+                    )),
+                );
+                continue;
+            }
+            if k == "font_size_composer" {
+                cur.insert(
+                    k.clone(),
+                    json!(ofch_core::customization::clamp_font_size(
+                        v.as_i64().or_else(|| v.as_f64().map(|n| n.round() as i64)),
+                        ofch_core::customization::MIN_COMPOSER_FONT_SIZE,
+                        ofch_core::customization::MAX_COMPOSER_FONT_SIZE,
+                        ofch_core::customization::DEFAULT_COMPOSER_FONT_SIZE,
+                    )),
+                );
                 continue;
             }
             if k == "ui_density" {
@@ -1022,6 +1107,101 @@ impl DeskStore {
                     _ => "default",
                 };
                 cur.insert(k.clone(), Value::String(valid.into()));
+                continue;
+            }
+            if k == "chat_width" {
+                cur.insert(
+                    k.clone(),
+                    Value::String(ofch_core::customization::sanitize_chat_width(v.as_str().unwrap_or("comfortable")).into()),
+                );
+                continue;
+            }
+            if k == "send_shortcut" {
+                cur.insert(
+                    k.clone(),
+                    Value::String(ofch_core::customization::sanitize_send_shortcut(v.as_str().unwrap_or("enter")).into()),
+                );
+                continue;
+            }
+            if k == "sidebar_row_layout" {
+                cur.insert(
+                    k.clone(),
+                    ofch_core::customization::sanitize_sidebar_row_layout(v),
+                );
+                continue;
+            }
+            if k == "sidebar_width" {
+                cur.insert(
+                    k.clone(),
+                    json!(ofch_core::customization::clamp_panel_size(
+                        v.as_i64().or_else(|| v.as_f64().map(|n| n.round() as i64)),
+                        ofch_core::customization::MIN_SIDEBAR_WIDTH,
+                        ofch_core::customization::MAX_SIDEBAR_WIDTH,
+                    )),
+                );
+                continue;
+            }
+            if k == "inspector_width" {
+                cur.insert(
+                    k.clone(),
+                    json!(ofch_core::customization::clamp_panel_size(
+                        v.as_i64().or_else(|| v.as_f64().map(|n| n.round() as i64)),
+                        ofch_core::customization::MIN_INSPECTOR_WIDTH,
+                        ofch_core::customization::MAX_INSPECTOR_WIDTH,
+                    )),
+                );
+                continue;
+            }
+            if k == "terminal_height" {
+                cur.insert(
+                    k.clone(),
+                    json!(ofch_core::customization::clamp_panel_size(
+                        v.as_i64().or_else(|| v.as_f64().map(|n| n.round() as i64)),
+                        ofch_core::customization::MIN_TERMINAL_HEIGHT,
+                        ofch_core::customization::MAX_TERMINAL_HEIGHT,
+                    )),
+                );
+                continue;
+            }
+            if k == "terminal_position" {
+                cur.insert(
+                    k.clone(),
+                    Value::String(
+                        ofch_core::customization::sanitize_terminal_position(
+                            v.as_str().unwrap_or("bottom"),
+                        )
+                        .into(),
+                    ),
+                );
+                continue;
+            }
+            if k == "diff_layout" {
+                cur.insert(
+                    k.clone(),
+                    Value::String(
+                        ofch_core::customization::sanitize_diff_layout(
+                            v.as_str().unwrap_or("unified"),
+                        )
+                        .into(),
+                    ),
+                );
+                continue;
+            }
+            if k == "diff_color_scheme" {
+                cur.insert(
+                    k.clone(),
+                    Value::String(
+                        ofch_core::customization::sanitize_diff_color_scheme(
+                            v.as_str().unwrap_or("standard"),
+                        )
+                        .into(),
+                    ),
+                );
+                continue;
+            }
+            if k == "diff_ignore_whitespace" || k == "diff_default_expanded" || k == "auto_open_inspector" {
+                let fallback = k == "diff_default_expanded";
+                cur.insert(k.clone(), json!(v.as_bool().unwrap_or(fallback)));
                 continue;
             }
             if k == "vertex_project" {
@@ -1615,6 +1795,67 @@ impl DeskStore {
 
     pub fn verified_session_dir_for(&self, thread_id: &str) -> std::io::Result<PathBuf> {
         verify_session_dir(&self.data_dir, thread_id)
+    }
+
+    pub fn get_keybindings(&self) -> Value {
+        let _g = self.lock.lock().unwrap();
+        let rules = ofch_core::customization::load_keybindings(&self.keybindings_path);
+        json!({
+            "path": self.keybindings_path.to_string_lossy(),
+            "rules": rules.into_iter().map(|r| r.to_json()).collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn set_keybindings(&self, rules_val: &Value) -> Result<Value, String> {
+        let _g = self.lock.lock().unwrap();
+        let rules = ofch_core::customization::sanitize_keybindings_value(rules_val);
+        let arr = Value::Array(rules.iter().map(|r| r.to_json()).collect());
+        atomic_write_json_inside(&self.data_dir, &self.keybindings_path, &arr)
+            .map_err(|e| format!("Failed saving keybindings.json: {e}"))?;
+        Ok(json!({
+            "path": self.keybindings_path.to_string_lossy(),
+            "rules": arr,
+        }))
+    }
+
+    fn ofch_json_approvals_path(&self) -> PathBuf {
+        self.data_dir.join("approvals").join("ofch_json_approvals.json")
+    }
+
+    pub fn is_ofch_json_approved(&self, repo_path: &str, sha256: &str) -> bool {
+        let _g = self.lock.lock().unwrap();
+        let p = self.ofch_json_approvals_path();
+        let data = safe_read_json_inside(&self.data_dir, &p, json!({}));
+        data.get(repo_path)
+            .and_then(|v| v.as_str())
+            .map(|h| h == sha256)
+            .unwrap_or(false)
+    }
+
+    pub fn approve_ofch_json(&self, repo_path: &str, sha256: &str) -> Result<(), String> {
+        let _g = self.lock.lock().unwrap();
+        let p = self.ofch_json_approvals_path();
+        let mut data = safe_read_json_inside(&self.data_dir, &p, json!({}));
+        if !data.is_object() {
+            data = json!({});
+        }
+        data.as_object_mut()
+            .unwrap()
+            .insert(repo_path.to_string(), Value::String(sha256.to_string()));
+        atomic_write_json_inside(&self.data_dir, &p, &data)
+            .map_err(|e| format!("Failed saving ofch.json approval: {e}"))
+    }
+
+    pub fn revoke_ofch_json(&self, repo_path: &str) -> Result<(), String> {
+        let _g = self.lock.lock().unwrap();
+        let p = self.ofch_json_approvals_path();
+        let mut data = safe_read_json_inside(&self.data_dir, &p, json!({}));
+        if let Some(obj) = data.as_object_mut() {
+            obj.remove(repo_path);
+            atomic_write_json_inside(&self.data_dir, &p, &data)
+                .map_err(|e| format!("Failed revoking ofch.json approval: {e}"))?;
+        }
+        Ok(())
     }
 }
 

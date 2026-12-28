@@ -1,16 +1,33 @@
 import { useState } from "react";
 import { openExternalUrl } from "../lib/api";
 import { BENCHMARK_URL, computeSavings, fmtUsdShort, type SavingsConfig } from "../lib/savings";
-import type { ArtifactMeta, Thread, TranscriptEntry } from "../lib/types";
+import type {
+  ArtifactMeta,
+  DeskSettings,
+  DiffColorScheme,
+  DiffLayout,
+  DiffPayload,
+  Thread,
+  TranscriptEntry,
+} from "../lib/types";
 import { ArtifactsPane } from "./ArtifactsPane";
 import { BrowserPane } from "./BrowserPane";
+import { DiffPane } from "./DiffPane";
 
-export type InspectorTab = "artifacts" | "browser" | "context";
+export type InspectorTab = "diff" | "artifacts" | "browser" | "context";
 
 interface InspectorProps {
   thread: Thread;
   transcript: TranscriptEntry[];
   artifacts: ArtifactMeta[];
+  diff: DiffPayload | null;
+  diffLoading: boolean;
+  onRefreshDiff: () => void;
+  diffLayout: DiffLayout;
+  diffColorScheme: DiffColorScheme;
+  diffIgnoreWhitespace: boolean;
+  diffDefaultExpanded: boolean;
+  onPatchSettings: (patch: Partial<DeskSettings>) => void;
   selectedArtifact: string | null;
   onSelectArtifact: (name: string) => void;
   onRefreshArtifacts: () => void;
@@ -30,6 +47,14 @@ export function Inspector({
   thread,
   transcript,
   artifacts,
+  diff,
+  diffLoading,
+  onRefreshDiff,
+  diffLayout,
+  diffColorScheme,
+  diffIgnoreWhitespace,
+  diffDefaultExpanded,
+  onPatchSettings,
   selectedArtifact,
   onSelectArtifact,
   onRefreshArtifacts,
@@ -50,10 +75,24 @@ export function Inspector({
   const [browserErrs, setBrowserErrs] = useState(0);
 
   const totalBytes = transcript.reduce((a, b) => a + b.bytes, 0);
+  const diffFilesCount = diff?.files?.length || 0;
 
   return (
-    <aside className="inspector">
+    <aside className="inspector" data-slot="inspector">
       <div className="insp-tabs">
+        <button
+          type="button"
+          className={`insp-tab ${activeTab === "diff" ? "is-active" : ""}`}
+          onClick={() => onTabChange("diff")}
+        >
+          <span>Diff</span>
+          {diffFilesCount > 0 && (
+            <span style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: "var(--accent-pine)" }}>
+              {diffFilesCount}
+            </span>
+          )}
+        </button>
+
         <button
           type="button"
           className={`insp-tab ${activeTab === "artifacts" ? "is-active" : ""}`}
@@ -91,7 +130,20 @@ export function Inspector({
         </button>
       </div>
 
-      {activeTab === "artifacts" ? (
+      {activeTab === "diff" ? (
+        <DiffPane
+          diff={diff}
+          loading={diffLoading}
+          layout={diffLayout}
+          colorScheme={diffColorScheme}
+          ignoreWhitespace={diffIgnoreWhitespace}
+          defaultExpanded={diffDefaultExpanded}
+          onRefresh={onRefreshDiff}
+          onChangeLayout={(next) => onPatchSettings({ diff_layout: next })}
+          onChangeColorScheme={(next) => onPatchSettings({ diff_color_scheme: next })}
+          onToggleIgnoreWhitespace={(next) => onPatchSettings({ diff_ignore_whitespace: next })}
+        />
+      ) : activeTab === "artifacts" ? (
         <ArtifactsPane
           threadId={thread.id}
           artifacts={artifacts}

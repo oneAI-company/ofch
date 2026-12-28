@@ -3,7 +3,9 @@ import {
   ArrowUp,
   FileText,
   GitBranch,
+  Maximize2,
   Mic,
+  PanelBottom,
   PanelLeft,
   PanelRight,
   Paperclip,
@@ -18,13 +20,19 @@ import {
 import { api, ensureIpcToken, isTauri, nativeOpenEditor, nativePickFolder, openExternalUrl, setNativeZoom } from "./lib/api";
 import { formatSavingsCompact, formatSavingsTooltip, resolveSavingsConfig } from "./lib/savings";
 import type {
+  AppearanceMode,
   ArtifactMeta,
   AutopilotAgent,
   AutopilotPr,
   CloudStatus,
+  CustomTheme,
   DeskSettings,
+  DiffPayload,
+  KeybindingRule,
   ModelSpec,
   Project,
+  ProjectConfigResponse,
+  ProjectScript,
   RemoteStatus,
   SessionSearchMatch,
   SkillItem,
@@ -37,7 +45,9 @@ import { CommandPalette, type PaletteAction } from "./components/CommandPalette"
 import { FlatSelect } from "./components/FlatSelect";
 import { Inspector, type InspectorTab } from "./components/Inspector";
 import { OnboardingScreen } from "./components/OnboardingScreen";
+import { ProjectScriptsBar } from "./components/ProjectScriptsBar";
 import { PromoteAutopilotModal } from "./components/PromoteAutopilotModal";
+import { QuickThemePicker } from "./components/QuickThemePicker";
 import { computeOnboardingState } from "./lib/onboarding";
 import { RemoteModal } from "./components/RemoteModal";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
@@ -52,12 +62,22 @@ import { TurnPicker } from "./components/TurnPicker";
 import { VoiceCopilotPane } from "./components/VoiceCopilotPane";
 import { useVoiceCopilot, type VoiceConfig, type VoiceToolInvocation } from "./hooks/useVoiceCopilot";
 import {
+  CHAT_WIDTH_OPTIONS,
+  DEFAULT_APPEARANCE_PATCH,
   DENSITY_OPTIONS,
   applyThemeToDocument,
   applyTypographyAndDensity,
   getAllThemes,
+  hasNonDefaultAppearance,
   resolveActiveTheme,
+  resolveEffectiveTheme,
 } from "./lib/themes";
+import {
+  IS_MAC,
+  buildEffectiveKeybindings,
+  matchKeybinding,
+  type KeybindingContext,
+} from "./lib/keybindings";
 import { formatAgentCompletionReport } from "./lib/voiceTools";
 import { visibleText } from "./lib/visibleText";
 import { readStartupCache, writeStartupCache, type StartupShellCache } from "./lib/startupCache";
@@ -105,13 +125,33 @@ export default function App() {
   const [attachedFiles, setAttachedFiles] = useState<UploadedAttachment[]>([]);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("artifacts");
   const [terminalOpen, setTerminalOpen] = useState(false);
+  const [diffPayload, setDiffPayload] = useState<DiffPayload | null>(null);
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [zenMode, setZenMode] = useState(false);
+  const preZenPanelsRef = useRef<{ sidebar: boolean; inspector: boolean; terminal: boolean }>({
+    sidebar: true,
+    inspector: true,
+    terminal: false,
+  });
+  const autoOpenInspectorRef = useRef(false);
+  autoOpenInspectorRef.current = Boolean(settings?.auto_open_inspector);
   const [skillsOpen, setSkillsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
+  const [quickThemeOpen, setQuickThemeOpen] = useState(false);
+  const [keybindings, setKeybindings] = useState<KeybindingRule[]>([]);
+  const [keybindingsPath, setKeybindingsPath] = useState<string>("");
+  const [activeProjectConfig, setActiveProjectConfig] = useState<ProjectConfigResponse | null>(null);
+  const [osPrefersDark, setOsPrefersDark] = useState<boolean>(() =>
+    typeof window !== "undefined" && window.matchMedia
+      ? window.matchMedia("(prefers-color-scheme: dark)").matches
+      : false,
+  );
   const lastLightThemeRef = useRef("light");
   const lastDarkThemeRef = useRef("dark");
   const openSettings = useCallback((tab: SettingsTab = "general") => {
@@ -234,34 +274,51 @@ export default function App() {
     window.setTimeout(() => setToast((cur) => (cur === msg ? "" : cur)), 2800);
   }, []);
 
-  const hydrateThreadSidePanes = useCallback((threadId: string) => {
+  const refreshDiff = useCallback((threadId: string) => {
+    setDiffLoading(true);
     api
-      .listArtifacts(threadId)
-      .then((art) => {
-        if (wantedThreadRef.current === threadId) setArtifacts(art.artifacts);
+      .getDiff(threadId)
+      .then((d) => {
+        if (wantedThreadRef.current === threadId) setDiffPayload(d);
       })
-      .catch(() => {});
-    api
-      .getSkills(threadId)
-      .then((sk) => {
-        if (wantedThreadRef.current === threadId) setSkills(sk);
-      })
-      .catch(() => {});
-    api
-      .getTranscript(threadId)
-      .then((tr) => {
-        if (wantedThreadRef.current === threadId) setTranscript(tr.entries);
-      })
-      .catch(() => {});
-    if (terminalOpenRef.current) {
+      .catch(() => {})
+      .finally(() => {
+        if (wantedThreadRef.current === threadId) setDiffLoading(false);
+      });
+  }, []);
+
+  const hydrateThreadSidePanes = useCallback(
+    (threadId: string) => {
       api
-        .getTerminal(threadId, termTabRef.current)
-        .then((term) => {
-          if (wantedThreadRef.current === threadId) setTerminalText(term.text);
+        .listArtifacts(threadId)
+        .then((art) => {
+          if (wantedThreadRef.current === threadId) setArtifacts(art.artifacts);
         })
         .catch(() => {});
-    }
-  }, []);
+      api
+        .getSkills(threadId)
+        .then((sk) => {
+          if (wantedThreadRef.current === threadId) setSkills(sk);
+        })
+        .catch(() => {});
+      api
+        .getTranscript(threadId)
+        .then((tr) => {
+          if (wantedThreadRef.current === threadId) setTranscript(tr.entries);
+        })
+        .catch(() => {});
+      refreshDiff(threadId);
+      if (terminalOpenRef.current) {
+        api
+          .getTerminal(threadId, termTabRef.current)
+          .then((term) => {
+            if (wantedThreadRef.current === threadId) setTerminalText(term.text);
+          })
+          .catch(() => {});
+      }
+    },
+    [refreshDiff],
+  );
 
   const refreshActiveDetails = useCallback(
     async (threadId: string) => {
@@ -373,12 +430,24 @@ export default function App() {
         setActiveThread(null);
       }
       setWorkspaceLoaded(true);
-      applyThemeToDocument(resolveActiveTheme(boot.settings.theme, boot.settings.custom_themes));
+      applyThemeToDocument(resolveEffectiveTheme(boot.settings, osPrefersDark));
       applyTypographyAndDensity({
         fontSans: boot.settings.font_sans,
         fontMono: boot.settings.font_mono,
+        fontComposer: boot.settings.font_composer,
+        fontSizeUi: boot.settings.font_size_ui,
+        fontSizeCode: boot.settings.font_size_code,
+        fontSizeComposer: boot.settings.font_size_composer,
         density: boot.settings.ui_density,
+        chatWidth: boot.settings.chat_width,
+        sidebarWidth: boot.settings.sidebar_width,
+        inspectorWidth: boot.settings.inspector_width,
+        terminalHeight: boot.settings.terminal_height,
       });
+      api.getKeybindings().then((kb) => {
+        setKeybindings(kb.rules || []);
+        setKeybindingsPath(kb.path || "");
+      }).catch(() => {});
       // Non-blocking background enrichment (cloud status, remote relay, voice config)
       void refreshCloud();
       api.remoteStatus().then(setRemoteStatus).catch(() => {});
@@ -529,6 +598,11 @@ export default function App() {
           api.listProjects({ cached: true }).then(setProjects).catch(() => {});
         } else if (data.type === "settings_changed") {
           api.getSettings().then(setSettings).catch(() => {});
+        } else if (data.type === "keybindings_changed") {
+          api.getKeybindings().then((kb) => {
+            setKeybindings(kb.rules || []);
+            setKeybindingsPath(kb.path || "");
+          }).catch(() => {});
         } else if (data.type === "final" || data.type === "aborted") {
           if (data.thread_id === activeIdRef.current) {
             setLiveActivity(null);
@@ -563,6 +637,15 @@ export default function App() {
                 setArtifacts(artsRes.artifacts || []);
                 setInspectorOpen(true);
                 setInspectorTab("artifacts");
+              } else if (data.type === "final" && finishedId === activeIdRef.current) {
+                const latestDiff = await api.getDiff(finishedId).catch(() => null);
+                if (latestDiff && wantedThreadRef.current === finishedId) {
+                  setDiffPayload(latestDiff);
+                  if (autoOpenInspectorRef.current && latestDiff.files.length > 0) {
+                    setInspectorOpen(true);
+                    setInspectorTab("diff");
+                  }
+                }
               }
 
               if (!voiceAutoReportRef.current) return;
@@ -672,6 +755,28 @@ export default function App() {
     requestAnimationFrame(() => scrollToBottom(true));
   }, [activeThread?.id, scrollToBottom]);
 
+  const toggleZenMode = useCallback(() => {
+    setZenMode((wasZen) => {
+      if (!wasZen) {
+        preZenPanelsRef.current = {
+          sidebar: sidebarOpen,
+          inspector: inspectorOpen,
+          terminal: terminalOpen,
+        };
+        setSidebarOpen(false);
+        setInspectorOpen(false);
+        setTerminalOpen(false);
+        notify("Zen Mode on (⌘⇧Z to restore panels)");
+        return true;
+      }
+      setSidebarOpen(preZenPanelsRef.current.sidebar);
+      setInspectorOpen(preZenPanelsRef.current.inspector);
+      setTerminalOpen(preZenPanelsRef.current.terminal);
+      notify("Restored panels");
+      return false;
+    });
+  }, [sidebarOpen, inspectorOpen, terminalOpen, notify]);
+
   const applyZoom = useCallback(
     async (next: number, announce = true) => {
       const clamped = Math.round(Math.max(0.7, Math.min(1.8, next)) * 100) / 100;
@@ -694,47 +799,184 @@ export default function App() {
     }
   }, []);
 
-  // Keyboard shortcuts
+  // Track macOS/OS light & dark mode live for `appearance_mode: "system"`
   useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (e: MediaQueryListEvent) => setOsPrefersDark(e.matches);
+    setOsPrefersDark(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  const handleRunProjectScript = useCallback(
+    async (script: ProjectScript, approveFirst = false) => {
+      const thr = activeThreadRef.current;
+      if (!thr) return;
+      try {
+        const res = await api.runProjectScript(thr.id, script.id, approveFirst);
+        setTerminalOpen(true);
+        setTermTab("shell");
+        await refreshActiveDetails(thr.id);
+        notify(
+          res.ok
+            ? `${script.name} completed (exit 0)`
+            : `${script.name} exited ${res.exit_code}`,
+        );
+      } catch (err) {
+        notify(err instanceof Error ? err.message : `Failed running ${script.name}`);
+      }
+    },
+    [notify, refreshActiveDetails],
+  );
+
+  // Customizable keyboard shortcuts (driven by ~/.one-ai-company-ofch/keybindings.json)
+  useEffect(() => {
+    const effectiveBindings = buildEffectiveKeybindings(keybindings);
     const onKey = (e: KeyboardEvent) => {
-      const mod = e.metaKey || e.ctrlKey;
-      if (!mod) return;
-      const k = e.key.toLowerCase();
-      if (e.key === "+" || e.key === "=" || e.code === "NumpadAdd") {
-        e.preventDefault();
-        void applyZoom(zoomRef.current + 0.1);
-      } else if (e.key === "-" || e.key === "_" || e.code === "NumpadSubtract") {
-        e.preventDefault();
-        void applyZoom(zoomRef.current - 0.1);
-      } else if (e.key === "0" || e.code === "Numpad0") {
-        e.preventDefault();
-        void applyZoom(1);
-      } else if (k === "k") {
-        e.preventDefault();
-        setCmdkOpen((v) => !v);
-      } else if (k === ",") {
-        e.preventDefault();
-        setSettingsOpen((v) => !v);
-      } else if ((k === "t" || e.code === "KeyT" || k === "b" || e.code === "KeyB") && !e.shiftKey && !e.altKey) {
-        e.preventDefault();
-        setSidebarOpen((v) => !v);
-      } else if (k === "d" && !e.shiftKey) {
-        e.preventDefault();
-        setInspectorOpen((v) => !v);
-      } else if (k === "j" && !e.shiftKey) {
-        e.preventDefault();
-        setTerminalOpen((v) => !v);
-      } else if (k === "v" && e.shiftKey) {
-        e.preventDefault();
-        setVoiceOpen((v) => !v);
-      } else if (k === "o" && e.shiftKey && projects[0]) {
-        e.preventDefault();
-        handleNewThread(projects[0].id);
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName || "";
+      const isEditable =
+        tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(target?.isContentEditable);
+      const isComposer = Boolean(composerRef.current && target === composerRef.current);
+      const ctx: KeybindingContext = {
+        composerFocus: isComposer,
+        composerEmpty: prompt.trim().length === 0,
+        editableFocus: isEditable,
+        terminalOpen,
+        inspectorOpen,
+        sidebarOpen,
+        turnRunning: activeThreadRef.current?.status === "running",
+        modalOpen: settingsOpen || cmdkOpen || quickThemeOpen || addFolderOpen || remoteModalOpen,
+        isMac: IS_MAC,
+      };
+      const command = matchKeybinding(e, effectiveBindings, ctx);
+      if (!command) return;
+
+      if (command.startsWith("script.") && command.endsWith(".run")) {
+        const scriptId = command.slice("script.".length, -".run".length);
+        const script = activeProjectConfig?.approved
+          ? activeProjectConfig.config?.scripts.find((s) => s.id === scriptId)
+          : undefined;
+        if (script) {
+          e.preventDefault();
+          void handleRunProjectScript(script);
+        }
+        return;
+      }
+
+      switch (command) {
+        case "zoom_in":
+          e.preventDefault();
+          void applyZoom(zoomRef.current + 0.1);
+          break;
+        case "zoom_out":
+          e.preventDefault();
+          void applyZoom(zoomRef.current - 0.1);
+          break;
+        case "zoom_reset":
+          e.preventDefault();
+          void applyZoom(1);
+          break;
+        case "command_palette":
+          e.preventDefault();
+          setCmdkOpen((v) => !v);
+          break;
+        case "settings":
+          e.preventDefault();
+          setSettingsOpen((v) => !v);
+          break;
+        case "theme_picker":
+          e.preventDefault();
+          setQuickThemeOpen((v) => !v);
+          break;
+        case "cycle_appearance":
+          e.preventDefault();
+          void cycleAppearanceMode();
+          break;
+        case "toggle_sidebar":
+          e.preventDefault();
+          setZenMode(false);
+          setSidebarOpen((v) => !v);
+          break;
+        case "toggle_inspector":
+          e.preventDefault();
+          setZenMode(false);
+          setInspectorOpen((v) => !v);
+          break;
+        case "toggle_terminal":
+          e.preventDefault();
+          setZenMode(false);
+          setTerminalOpen((v) => !v);
+          break;
+        case "toggle_diff":
+          e.preventDefault();
+          setZenMode(false);
+          setInspectorOpen(true);
+          setInspectorTab("diff");
+          if (activeIdRef.current) refreshDiff(activeIdRef.current);
+          break;
+        case "toggle_zen_mode":
+          e.preventDefault();
+          toggleZenMode();
+          break;
+        case "toggle_voice":
+          e.preventDefault();
+          setVoiceOpen((v) => !v);
+          break;
+        case "new_thread":
+          if (projects[0]) {
+            e.preventDefault();
+            handleNewThread(activeThreadRef.current?.project_id || projects[0].id);
+          }
+          break;
+        case "focus_composer":
+          e.preventDefault();
+          composerRef.current?.focus();
+          break;
+        case "next_thread":
+        case "prev_thread": {
+          const visible = threadsRef.current.filter((t) => !t.archived);
+          if (visible.length > 1) {
+            e.preventDefault();
+            const curIdx = visible.findIndex((t) => t.id === activeIdRef.current);
+            const delta = command === "next_thread" ? 1 : -1;
+            const nextIdx = (curIdx + delta + visible.length) % visible.length;
+            setActiveAgent(null);
+            void openThread(visible[nextIdx].id);
+          }
+          break;
+        }
+        case "abort_run":
+          if (activeThreadRef.current?.status === "running") {
+            e.preventDefault();
+            void api.abortThread(activeThreadRef.current.id).catch(() => {});
+            notify("Stopping agent run…");
+          }
+          break;
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [projects, applyZoom]);
+  }, [
+    projects,
+    applyZoom,
+    keybindings,
+    prompt,
+    settings,
+    terminalOpen,
+    inspectorOpen,
+    sidebarOpen,
+    settingsOpen,
+    cmdkOpen,
+    quickThemeOpen,
+    addFolderOpen,
+    remoteModalOpen,
+    activeProjectConfig,
+    handleRunProjectScript,
+    notify,
+    openThread,
+  ]);
 
   async function handleAddProject() {
     const picked = await nativePickFolder();
@@ -1081,9 +1323,11 @@ export default function App() {
     }
   }
 
+  const effectiveActiveTheme = resolveEffectiveTheme(settings, osPrefersDark);
+
   useEffect(() => {
     if (!settings) return;
-    const resolved = resolveActiveTheme(settings.theme, settings.custom_themes);
+    const resolved = resolveEffectiveTheme(settings, osPrefersDark);
     if (resolved.mode === "dark") {
       lastDarkThemeRef.current = resolved.id;
     } else {
@@ -1093,32 +1337,201 @@ export default function App() {
     applyTypographyAndDensity({
       fontSans: settings.font_sans,
       fontMono: settings.font_mono,
+      fontComposer: settings.font_composer,
+      fontSizeUi: settings.font_size_ui,
+      fontSizeCode: settings.font_size_code,
+      fontSizeComposer: settings.font_size_composer,
       density: settings.ui_density,
+      chatWidth: settings.chat_width,
+      sidebarWidth: settings.sidebar_width,
+      inspectorWidth: settings.inspector_width,
+      terminalHeight: settings.terminal_height,
     });
   }, [
     settings?.theme,
+    settings?.appearance_mode,
+    settings?.theme_light,
+    settings?.theme_dark,
     settings?.custom_themes,
     settings?.font_sans,
     settings?.font_mono,
+    settings?.font_composer,
+    settings?.font_size_ui,
+    settings?.font_size_code,
+    settings?.font_size_composer,
     settings?.ui_density,
+    settings?.chat_width,
+    settings?.sidebar_width,
+    settings?.inspector_width,
+    settings?.terminal_height,
+    osPrefersDark,
   ]);
+
+  const startPaneResize = useCallback(
+    (panel: "sidebar" | "inspector" | "terminal", e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const root = document.documentElement;
+      const isRightTerm = panel === "terminal" && (settings?.terminal_position || "bottom") === "right";
+      const isHorizontal = panel === "terminal" && !isRightTerm;
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const targetEl =
+        panel === "sidebar"
+          ? document.querySelector<HTMLElement>('[data-slot="sidebar"]')
+          : panel === "inspector"
+            ? document.querySelector<HTMLElement>('[data-slot="inspector"]')
+            : document.querySelector<HTMLElement>('[data-slot="terminal"]');
+      const startSize = targetEl
+        ? isHorizontal
+          ? targetEl.getBoundingClientRect().height
+          : targetEl.getBoundingClientRect().width
+        : panel === "sidebar"
+          ? 256
+          : panel === "inspector"
+            ? 460
+            : isRightTerm
+              ? 420
+              : 220;
+
+      const min = panel === "sidebar" ? 180 : panel === "inspector" ? 300 : isRightTerm ? 280 : 120;
+      const max = panel === "sidebar" ? 480 : panel === "inspector" ? 860 : isRightTerm ? 760 : 560;
+      const cssVar =
+        panel === "sidebar"
+          ? "--sidebar-w"
+          : panel === "inspector"
+            ? "--inspector-w"
+            : isRightTerm
+              ? "--terminal-right-w"
+              : "--terminal-h";
+
+      let latest = Math.round(startSize);
+      document.body.classList.add(isHorizontal ? "is-resizing-row" : "is-resizing-col");
+
+      const onMove = (ev: PointerEvent) => {
+        const delta = isHorizontal
+          ? startY - ev.clientY
+          : panel === "sidebar"
+            ? ev.clientX - startX
+            : startX - ev.clientX;
+        latest = Math.max(min, Math.min(max, Math.round(startSize + delta)));
+        root.style.setProperty(cssVar, `${latest}px`);
+      };
+
+      const onUp = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onUp);
+        document.body.classList.remove("is-resizing-row", "is-resizing-col");
+        if (panel === "sidebar") {
+          void api.patchSettings({ sidebar_width: latest }).then(setSettings).catch(() => {});
+        } else if (panel === "inspector") {
+          void api.patchSettings({ inspector_width: latest }).then(setSettings).catch(() => {});
+        } else if (!isRightTerm) {
+          void api.patchSettings({ terminal_height: latest }).then(setSettings).catch(() => {});
+        }
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onUp);
+    },
+    [settings?.terminal_position],
+  );
+
+  const resetPaneSize = useCallback(
+    (panel: "sidebar" | "inspector" | "terminal") => {
+      if (panel === "sidebar") {
+        document.documentElement.style.removeProperty("--sidebar-w");
+        void api.patchSettings({ sidebar_width: 0 }).then(setSettings).catch(() => {});
+        notify("Sidebar width reset to Auto");
+      } else if (panel === "inspector") {
+        document.documentElement.style.removeProperty("--inspector-w");
+        void api.patchSettings({ inspector_width: 0 }).then(setSettings).catch(() => {});
+        notify("Inspector width reset to Auto");
+      } else {
+        document.documentElement.style.removeProperty("--terminal-h");
+        document.documentElement.style.removeProperty("--terminal-right-w");
+        void api.patchSettings({ terminal_height: 0 }).then(setSettings).catch(() => {});
+        notify("Terminal size reset to Auto");
+      }
+    },
+    [notify],
+  );
 
   async function selectTheme(themeId: string) {
     const resolved = resolveActiveTheme(themeId, settings?.custom_themes);
     applyThemeToDocument(resolved);
     if (settings) {
-      const updated = await api.patchSettings({ theme: resolved.id });
+      const patch: Partial<DeskSettings> = {
+        theme: resolved.id,
+        ...(resolved.mode === "dark" ? { theme_dark: resolved.id } : { theme_light: resolved.id }),
+      };
+      if (settings.appearance_mode !== "system") {
+        patch.appearance_mode = resolved.mode;
+      }
+      const updated = await api.patchSettings(patch);
       setSettings(updated);
     }
   }
 
+  async function setAppearanceMode(mode: AppearanceMode) {
+    if (!settings) return;
+    const patch: Partial<DeskSettings> = { appearance_mode: mode };
+    if (mode === "light") patch.theme = settings.theme_light || lastLightThemeRef.current || "light";
+    if (mode === "dark") patch.theme = settings.theme_dark || lastDarkThemeRef.current || "dark";
+    const updated = await api.patchSettings(patch);
+    setSettings(updated);
+    notify(`Appearance: ${mode === "system" ? "System (Auto)" : mode === "dark" ? "Dark" : "Light"}`);
+  }
+
+  async function cycleAppearanceMode() {
+    const cur: AppearanceMode = settings?.appearance_mode || effectiveActiveTheme.mode;
+    const order: AppearanceMode[] = ["system", "light", "dark"];
+    const next = order[(order.indexOf(cur) + 1) % order.length];
+    await setAppearanceMode(next);
+  }
+
   async function toggleTheme() {
-    const cur = resolveActiveTheme(settings?.theme, settings?.custom_themes);
+    const cur = effectiveActiveTheme;
     const nextId =
       cur.mode === "dark"
-        ? resolveActiveTheme(lastLightThemeRef.current, settings?.custom_themes).id
-        : resolveActiveTheme(lastDarkThemeRef.current, settings?.custom_themes).id;
+        ? resolveActiveTheme(settings?.theme_light || lastLightThemeRef.current, settings?.custom_themes).id
+        : resolveActiveTheme(settings?.theme_dark || lastDarkThemeRef.current, settings?.custom_themes).id;
     await selectTheme(nextId);
+  }
+
+  async function clearActiveThemeCss() {
+    if (!settings) return;
+    const target = effectiveActiveTheme;
+    if (target.builtin) return;
+    const nextCustom = (settings.custom_themes || []).map((t) =>
+      t.id === target.id ? { ...t, css: undefined } : t,
+    );
+    const updated = await api.patchSettings({ custom_themes: nextCustom });
+    setSettings(updated);
+    notify(`Cleared custom CSS from "${target.name}"`);
+  }
+
+  async function resetAppearanceToDefault() {
+    if (!settings) return;
+    const updated = await api.patchSettings(DEFAULT_APPEARANCE_PATCH);
+    setSettings(updated);
+    applyThemeToDocument(resolveEffectiveTheme(updated, osPrefersDark));
+    applyTypographyAndDensity({
+      fontSans: updated.font_sans,
+      fontMono: updated.font_mono,
+      fontComposer: updated.font_composer,
+      fontSizeUi: updated.font_size_ui,
+      fontSizeCode: updated.font_size_code,
+      fontSizeComposer: updated.font_size_composer,
+      density: updated.ui_density,
+      chatWidth: updated.chat_width,
+      sidebarWidth: updated.sidebar_width,
+      inspectorWidth: updated.inspector_width,
+      terminalHeight: updated.terminal_height,
+    });
+    document.documentElement.style.removeProperty("--terminal-right-w");
+    notify("Reset theme, fonts, panels, diff view, and sidebar rows to OFCH defaults");
   }
 
   const pendingJumpRef = useRef<{ threadId: string; historyIndex: number; turn: number | null } | null>(null);
@@ -1206,12 +1619,99 @@ export default function App() {
     {
       id: "theme-studio",
       category: "settings",
-      title: "Appearance & Custom Themes Studio",
-      subtitle: "Browse presets, craft a custom palette, or import/export theme JSON",
-      keywords: "theme custom color palette appearance dark light editor json",
+      title: "Appearance, Open VSX & Theme Studio",
+      subtitle: "System light/dark pairing, Open VSX marketplace, custom CSS, local fonts & sidebar rows",
+      keywords: "theme custom color palette appearance dark light editor json openvsx css font sidebar",
       hint: "Themes",
       run: () => openSettings("themes"),
     },
+    {
+      id: "quick-theme-picker",
+      category: "settings",
+      title: "Change Theme (Quick Live Picker)",
+      subtitle: "Preview themes with arrow keys or recover from broken custom CSS",
+      keywords: "theme picker switch preview css recover",
+      hint: "⌘⌥A",
+      run: () => setQuickThemeOpen(true),
+    },
+    {
+      id: "cycle-appearance",
+      category: "settings",
+      title: `Cycle Appearance Mode (${settings?.appearance_mode || effectiveActiveTheme.mode})`,
+      subtitle: "Switch between System auto-follow, Light, and Dark",
+      keywords: "appearance system light dark auto cycle",
+      hint: "⌘⌥⇧A",
+      run: () => void cycleAppearanceMode(),
+    },
+    {
+      id: "reset-appearance-defaults",
+      category: "settings",
+      title: "Reset Appearance, Panels & Diffs to OFCH Default",
+      subtitle: "Restore OFCH Light, default fonts, panel sizes, diff view, and sidebar rows (keeps custom theme files)",
+      keywords: "reset default restore theme appearance font layout panels diff css panic recover",
+      hint: "Reset",
+      run: () => void resetAppearanceToDefault(),
+    },
+    {
+      id: "toggle-zen-mode",
+      category: "actions",
+      title: zenMode ? "Exit Zen Mode (Restore Panels)" : "Enter Zen Mode (Focus View)",
+      subtitle: "Hide Sidebar, Inspector, and Terminal cleanly and restore them with one shortcut",
+      keywords: "zen focus distraction free hide panels fullscreen",
+      hint: "⌘⇧Z",
+      run: () => toggleZenMode(),
+    },
+    {
+      id: "open-diff-inspector",
+      category: "actions",
+      title: "Open Diff Inspector (Unified / Split)",
+      subtitle: "Inspect Git changes with Split/Unified layout, Colorblind palette, and Cmd+F search",
+      keywords: "diff git changes split unified panel inspector",
+      hint: "⌘⇧D",
+      run: () => {
+        setZenMode(false);
+        setInspectorOpen(true);
+        setInspectorTab("diff");
+        if (activeIdRef.current) refreshDiff(activeIdRef.current);
+      },
+    },
+    {
+      id: "toggle-terminal-dock",
+      category: "settings",
+      title: `Dock Terminal: ${(settings?.terminal_position || "bottom") === "bottom" ? "Bottom → Right Split" : "Right Split → Bottom"}`,
+      subtitle: "Switch terminal drawer between bottom drawer and right-hand split pane",
+      keywords: "terminal dock bottom right split panel layout",
+      hint: (settings?.terminal_position || "bottom") === "right" ? "Right" : "Bottom",
+      run: async () => {
+        const nextPos = (settings?.terminal_position || "bottom") === "bottom" ? "right" : "bottom";
+        const updated = await api.patchSettings({ terminal_position: nextPos });
+        setSettings(updated);
+        setTerminalOpen(true);
+        notify(`Terminal docked ${nextPos}`);
+      },
+    },
+    {
+      id: "keybindings-settings",
+      category: "settings",
+      title: "Keyboard Shortcuts & Keybindings",
+      subtitle: "Remap shortcuts, send key (Enter vs ⌘Enter), and edit keybindings.json",
+      keywords: "keybindings shortcuts hotkeys keyboard enter remap",
+      hint: "Keys",
+      run: () => openSettings("keybindings"),
+    },
+    ...CHAT_WIDTH_OPTIONS.map((w) => ({
+      id: `chat-width-${w.id}`,
+      category: "settings" as const,
+      title: `Conversation Width: ${w.label}`,
+      subtitle: w.meta,
+      keywords: `chat width wide full comfortable layout ${w.label}`,
+      hint: (settings?.chat_width || "comfortable") === w.id ? "Active" : "Width",
+      run: async () => {
+        const updated = await api.patchSettings({ chat_width: w.id });
+        setSettings(updated);
+        notify(`Conversation width: ${w.label}`);
+      },
+    })),
     {
       id: "trust-mode",
       category: "settings",
@@ -1298,6 +1798,17 @@ export default function App() {
     { id: "zoom-reset", category: "settings", title: "Reset UI Zoom (100%)", keywords: "default scale zoom", hint: "⌘0", run: () => void applyZoom(1) },
 
     // ── Workspace & Panels ──────────────────────────────────────────────
+    ...(activeProjectConfig?.approved && activeProjectConfig.config?.scripts?.length
+      ? activeProjectConfig.config.scripts.map((s) => ({
+          id: `script-${s.id}`,
+          category: "actions" as const,
+          title: `Run Script: ${s.name}`,
+          subtitle: s.command,
+          keywords: `script ofch.json run ${s.name} ${s.id} ${s.command}`,
+          hint: "ofch.json",
+          run: () => void handleRunProjectScript(s),
+        }))
+      : []),
     ...(projects[0]
       ? [{ id: "new-thread", category: "actions" as const, title: `New thread in ${projects[0].name}`, keywords: "create session chat", hint: "⌘⇧O", run: () => handleNewThread(projects[0].id) }]
       : []),
@@ -1897,6 +2408,7 @@ export default function App() {
       {/* ── Titlebar ──────────────────────────────────────────────────────── */}
       <header
         className={`titlebar ${isTauri() ? "" : "is-browser"}`}
+        data-slot="titlebar"
         data-tauri-drag-region
         aria-hidden={fullscreenOverlayOpen || undefined}
         inert={fullscreenOverlayOpen || undefined}
@@ -2012,8 +2524,20 @@ export default function App() {
           </button>
           <button
             type="button"
+            className={`tb-btn ${zenMode ? "is-active" : ""}`}
+            onClick={toggleZenMode}
+            title={zenMode ? "Exit Zen Mode (⌘⇧Z)" : "Zen Mode — hide all panels (⌘⇧Z)"}
+          >
+            <Maximize2 size={14} />
+            {zenMode && <span className="kbd">Zen</span>}
+          </button>
+          <button
+            type="button"
             className={`tb-btn ${terminalOpen ? "is-active" : ""}`}
-            onClick={() => setTerminalOpen((v) => !v)}
+            onClick={() => {
+              setZenMode(false);
+              setTerminalOpen((v) => !v);
+            }}
             title="Terminal Drawer (⌘J)"
           >
             <Terminal size={16} />
@@ -2022,8 +2546,11 @@ export default function App() {
           <button
             type="button"
             className={`tb-btn ${inspectorOpen ? "is-active" : ""}`}
-            onClick={() => setInspectorOpen((v) => !v)}
-            title="Inspector (⌘D)"
+            onClick={() => {
+              setZenMode(false);
+              setInspectorOpen((v) => !v);
+            }}
+            title="Inspector: Diff / Artifacts / Browser / Context (⌘D)"
           >
             <PanelRight size={16} />
             <span className="kbd">⌘D</span>
@@ -2032,10 +2559,14 @@ export default function App() {
             <Settings size={16} />
           </button>
           <ThemePopover
-            activeThemeId={settings?.theme || "light"}
+            activeThemeId={effectiveActiveTheme.id}
+            appearanceMode={settings?.appearance_mode || effectiveActiveTheme.mode}
             customThemes={settings?.custom_themes || []}
+            isModified={hasNonDefaultAppearance(settings)}
             onSelectTheme={(id) => void selectTheme(id)}
-            onQuickFlipMode={() => void toggleTheme()}
+            onChangeAppearance={(mode) => void setAppearanceMode(mode)}
+            onOpenQuickPicker={() => setQuickThemeOpen(true)}
+            onResetDefaults={() => void resetAppearanceToDefault()}
             onOpenThemeStudio={() => openSettings("themes")}
           />
         </div>
@@ -2064,6 +2595,7 @@ export default function App() {
             todaySpend={todaySpend}
             dailyCap={dailyCap}
             savingsConfig={savingsConfig}
+            rowLayout={settings?.sidebar_row_layout}
             onSearchChange={setSearch}
             onAddProject={handleAddProject}
             onDeleteProject={handleRequestDeleteProject}
@@ -2129,6 +2661,17 @@ export default function App() {
               }
             }}
             onSelectCloudAgent={selectCloudAgent}
+          />
+        )}
+        {sidebarOpen && (
+          <div
+            className="pane-resizer is-vertical"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize threads sidebar"
+            title="Drag to resize sidebar · Double-click to reset"
+            onPointerDown={(e) => startPaneResize("sidebar", e)}
+            onDoubleClick={() => resetPaneSize("sidebar")}
           />
         )}
 
@@ -2223,7 +2766,7 @@ export default function App() {
             )
           ) : (
             <>
-              <div className="thread-header">
+              <div className="thread-header" data-slot="chat-header">
                 <div className="thread-header-top">
                   <div className="thread-kicker" style={{ minWidth: 0 }}>
                     <span className="badge-pine">{activeThread.status.replace(/_/g, " ")}</span>
@@ -2352,10 +2895,23 @@ export default function App() {
                   onToggleAccess={handleToggleThreadFolderAccess}
                   onRemoveFolder={handleRemoveThreadFolder}
                 />
+                <ProjectScriptsBar
+                  thread={activeThread}
+                  onRunScript={handleRunProjectScript}
+                  onOpenPreviewUrl={(url) => {
+                    setInspectorOpen(true);
+                    setInspectorTab("browser");
+                    void api.browserAction(activeThread.id, "navigate", { url }).catch(() => {});
+                    notify(`Opening ${url} in Browser pane`);
+                  }}
+                  onConfigLoaded={setActiveProjectConfig}
+                  onNotify={notify}
+                />
               </div>
 
               <div
                 className={`thread-stage ${isFocusSplit ? "is-split" : ""} ${isDraggingFiles ? "is-drop-active" : ""}`}
+                data-workspace-area="conversation"
                 onDragOver={(e) => {
                   if (e.dataTransfer?.types?.includes("Files")) {
                     e.preventDefault();
@@ -2456,7 +3012,7 @@ export default function App() {
 
                 {/* ── Composer (Concept 02: Floating Paper Capsule) ───────── */}
                 <div className="composer-wrap">
-                  <div className="composer-box">
+                  <div className="composer-box" data-slot="composer">
                     <StepChecklist
                       steps={activeThread.steps || []}
                       isRunning={isRunning}
@@ -2770,7 +3326,9 @@ export default function App() {
                       </div>
                     )}
                     <textarea
+                      ref={composerRef}
                       className="composer-textarea"
+                      data-slot="composer-input"
                       rows={2}
                       value={prompt}
                       onChange={(e) => setPrompt(e.target.value)}
@@ -2796,13 +3354,17 @@ export default function App() {
                           ? "Queue a follow-up for when the timer fires…"
                           : isRunning
                             ? "Queue a follow-up or steer the active run…"
-                            : "Ask anything in this workspace…"
+                            : settings?.send_shortcut === "mod_enter"
+                              ? "Ask anything in this workspace… (⌘↵ to send)"
+                              : "Ask anything in this workspace…"
                       }
                       onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing) return;
+                        const modEnterSend = settings?.send_shortcut === "mod_enter";
                         if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                           e.preventDefault();
                           handleSend(isRunning ? "steer" : "send");
-                        } else if (e.key === "Enter" && !e.shiftKey) {
+                        } else if (e.key === "Enter" && !e.shiftKey && !modEnterSend) {
                           e.preventDefault();
                           handleSend(isRunning || isWaiting ? "queue" : "send");
                         }
@@ -3020,8 +3582,8 @@ export default function App() {
                 </div>
               </div>
 
-              {/* ── Collapsible Terminal Drawer ──────────────────────────── */}
-              {terminalOpen && (() => {
+              {/* ── Collapsible Terminal Drawer (Bottom Dock) ────────────── */}
+              {terminalOpen && (settings?.terminal_position || "bottom") === "bottom" && (() => {
                 const pendingEvs = activeThread.pending_shell_events || [];
                 const lastEv = pendingEvs[pendingEvs.length - 1];
                 const lastFailed = pendingEvs.some((e) => e.exit_code !== 0);
@@ -3030,7 +3592,17 @@ export default function App() {
                   (pendingEvs.length > 0 ||
                     (termTab === "shell" && terminalText.trim().length > 0 && !terminalText.startsWith("# Local shell in")));
                 return (
-                <section className="term-drawer">
+                <>
+                <div
+                  className="pane-resizer is-horizontal"
+                  role="separator"
+                  aria-orientation="horizontal"
+                  aria-label="Resize terminal drawer height"
+                  title="Drag to resize terminal · Double-click to reset"
+                  onPointerDown={(e) => startPaneResize("terminal", e)}
+                  onDoubleClick={() => resetPaneSize("terminal")}
+                />
+                <section className="term-drawer" data-slot="terminal" data-terminal-dock="bottom">
                   <div className="term-bar">
                     <div style={{ display: "flex", gap: 16, alignItems: "center" }}>
                       {(["shell", "bash", "logs", "events"] as const).map((t) => (
@@ -3092,7 +3664,19 @@ export default function App() {
                           {lastFailed ? "Fix with agent →" : "Send to agent →"}
                         </button>
                       )}
-                      <button type="button" onClick={() => setTerminalOpen(false)}>
+                      <button
+                        type="button"
+                        className="term-dock-btn"
+                        title="Dock terminal on the right side"
+                        onClick={async () => {
+                          const updated = await api.patchSettings({ terminal_position: "right" });
+                          setSettings(updated);
+                          notify("Terminal docked right");
+                        }}
+                      >
+                        <PanelRight size={13} />
+                      </button>
+                      <button type="button" onClick={() => setTerminalOpen(false)} aria-label="Close terminal">
                         ✕
                       </button>
                     </div>
@@ -3122,24 +3706,168 @@ export default function App() {
                     </form>
                   )}
                 </section>
+                </>
                 );
               })()}
             </>
           )}
         </main>
 
+        {/* ── Collapsible Terminal Drawer (Right Dock) ──────────────────── */}
+        {terminalOpen && activeThread && !activeAgent && (settings?.terminal_position || "bottom") === "right" && (() => {
+          const pendingEvs = activeThread.pending_shell_events || [];
+          const lastEv = pendingEvs[pendingEvs.length - 1];
+          const lastFailed = pendingEvs.some((e) => e.exit_code !== 0);
+          const canSendTerm =
+            !shellRunning &&
+            (pendingEvs.length > 0 ||
+              (termTab === "shell" && terminalText.trim().length > 0 && !terminalText.startsWith("# Local shell in")));
+          return (
+            <>
+              <div
+                className="pane-resizer is-vertical"
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize right terminal pane"
+                title="Drag to resize terminal · Double-click to reset"
+                onPointerDown={(e) => startPaneResize("terminal", e)}
+                onDoubleClick={() => resetPaneSize("terminal")}
+              />
+              <section className="term-drawer term-drawer--right" data-slot="terminal" data-terminal-dock="right">
+                <div className="term-bar">
+                  <div style={{ display: "flex", gap: 12, alignItems: "center", minWidth: 0, overflow: "hidden" }}>
+                    {(["shell", "bash", "logs", "events"] as const).map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => setTermTab(t)}
+                        style={{
+                          color: termTab === t ? "var(--accent-pine)" : "var(--ink-muted)",
+                          fontWeight: termTab === t ? 600 : 400,
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {t === "shell" ? "shell" : t === "bash" ? "bash" : t === "logs" ? "logs" : "events"}
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                    {canSendTerm && (
+                      <button
+                        type="button"
+                        className={`term-send-btn ${lastFailed ? "is-err" : ""}`}
+                        title="Feed this local shell output directly to the agent now"
+                        onClick={async () => {
+                          const tid = activeThread.id;
+                          const mode: "send" | "queue" | "steer" = isRunning ? "steer" : "send";
+                          let nextPrompt: string;
+                          if (pendingEvs.length > 0) {
+                            nextPrompt = lastFailed
+                              ? `Fix the error from my recent local shell run (${lastEv?.command || "command"}, exit ${lastEv?.exit_code ?? 1}).`
+                              : `Review the output from my recent local shell run (${lastEv?.command || "command"}) and continue.`;
+                          } else {
+                            const snippet = terminalText.slice(-2200);
+                            nextPrompt = `Here is the recent local shell output:\n\`\`\`\n${snippet}\n\`\`\`\nPlease inspect and fix any issue.`;
+                          }
+                          try {
+                            await api.sendMessage(tid, {
+                              prompt: nextPrompt,
+                              mode,
+                              model: activeModelRef.current || activeThread.model,
+                              effort: activeEffortRef.current || activeThread.effort,
+                            });
+                            notify(lastFailed ? "Sent terminal error to agent" : "Sent terminal output to agent");
+                            await refreshActiveDetails(tid);
+                            requestAnimationFrame(() => scrollToBottom(true));
+                          } catch (err) {
+                            notify(err instanceof Error ? err.message : "Failed sending terminal output");
+                          }
+                        }}
+                      >
+                        {lastFailed ? "Fix →" : "Send →"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="term-dock-btn"
+                      title="Dock terminal at the bottom"
+                      onClick={async () => {
+                        const updated = await api.patchSettings({ terminal_position: "bottom" });
+                        setSettings(updated);
+                        notify("Terminal docked bottom");
+                      }}
+                    >
+                      <PanelBottom size={13} />
+                    </button>
+                    <button type="button" onClick={() => setTerminalOpen(false)} aria-label="Close terminal">
+                      ✕
+                    </button>
+                  </div>
+                </div>
+                <div className="term-body" ref={termBodyRef}>
+                  {terminalText}
+                </div>
+                {termTab === "shell" && (
+                  <form
+                    className="term-input-row"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const cmd = shellInput.trim();
+                      if (!cmd || shellRunning) return;
+                      setShellInput("");
+                      handleRunInTerminal(cmd);
+                    }}
+                  >
+                    <span className="term-prompt">$</span>
+                    <input
+                      className="term-input"
+                      value={shellInput}
+                      disabled={shellRunning}
+                      onChange={(e) => setShellInput(e.target.value)}
+                      placeholder={`Run command in ${activeThread.branch || activeThread.project_name}…`}
+                    />
+                  </form>
+                )}
+              </section>
+            </>
+          );
+        })()}
+
         {inspectorOpen && activeThread && !activeAgent && (
+          <>
+          <div
+            className="pane-resizer is-vertical"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize inspector panel"
+            title="Drag to resize inspector · Double-click to reset"
+            onPointerDown={(e) => startPaneResize("inspector", e)}
+            onDoubleClick={() => resetPaneSize("inspector")}
+          />
           <Inspector
             thread={activeThread}
             transcript={transcript}
             artifacts={artifacts}
+            diff={diffPayload}
+            diffLoading={diffLoading}
+            onRefreshDiff={() => refreshDiff(activeThread.id)}
+            diffLayout={settings?.diff_layout || "unified"}
+            diffColorScheme={settings?.diff_color_scheme || "standard"}
+            diffIgnoreWhitespace={Boolean(settings?.diff_ignore_whitespace)}
+            diffDefaultExpanded={settings?.diff_default_expanded !== false}
+            onPatchSettings={(patch) => {
+              void api.patchSettings(patch).then(setSettings).catch(() => {});
+            }}
             selectedArtifact={selectedArtifact}
             onSelectArtifact={setSelectedArtifact}
             onRefreshArtifacts={() => {
               api.listArtifacts(activeThread.id).then((r) => setArtifacts(r.artifacts)).catch(() => {});
             }}
             activeTab={inspectorTab}
-            onTabChange={setInspectorTab}
+            onTabChange={(tab) => {
+              setInspectorTab(tab);
+              if (tab === "diff") refreshDiff(activeThread.id);
+            }}
             onAddNote={(note) => {
               setAttachments((p) => [...p, note]);
               notify("Added note to composer");
@@ -3176,6 +3904,7 @@ export default function App() {
             onNotify={notify}
             savingsConfig={savingsConfig}
           />
+          </>
         )}
 
         {voiceOpen && (
@@ -3301,24 +4030,40 @@ export default function App() {
           cloudStatus={cloudStatus}
           initialTab={settingsTab}
           updater={updater}
+          keybindings={keybindings}
+          keybindingsPath={keybindingsPath}
+          onSaveKeybindings={async (nextRules) => {
+            const saved = await api.putKeybindings(nextRules);
+            setKeybindings(saved.rules || []);
+            setKeybindingsPath(saved.path || "");
+          }}
           onSave={async (patch) => {
             const updated = await api.patchSettings(patch);
             setSettings(updated);
             setDailyCap(updated.cost_caps_enabled ? Math.max(0, updated.daily_cost_cap_usd || 0) : 0);
-            applyThemeToDocument(resolveActiveTheme(updated.theme, updated.custom_themes));
+            applyThemeToDocument(resolveEffectiveTheme(updated, osPrefersDark));
             await refreshCloud();
             notify("Settings saved locally");
           }}
           onThemePatch={async (patch) => {
             const updated = await api.patchSettings(patch);
             setSettings(updated);
-            applyThemeToDocument(resolveActiveTheme(updated.theme, updated.custom_themes));
+            applyThemeToDocument(resolveEffectiveTheme(updated, osPrefersDark));
             applyTypographyAndDensity({
               fontSans: updated.font_sans,
               fontMono: updated.font_mono,
+              fontComposer: updated.font_composer,
+              fontSizeUi: updated.font_size_ui,
+              fontSizeCode: updated.font_size_code,
+              fontSizeComposer: updated.font_size_composer,
               density: updated.ui_density,
+              chatWidth: updated.chat_width,
+              sidebarWidth: updated.sidebar_width,
+              inspectorWidth: updated.inspector_width,
+              terminalHeight: updated.terminal_height,
             });
           }}
+          onResetDefaults={resetAppearanceToDefault}
           onReloadThemes={async () => {
             const fresh = await api.reloadThemes();
             setSettings(fresh);
@@ -3407,6 +4152,20 @@ export default function App() {
           onOpenCloudLogin={openSignInScreen}
           onNotify={notify}
           onClose={() => setRemoteModalOpen(false)}
+        />
+      )}
+
+      {quickThemeOpen && (
+        <QuickThemePicker
+          activeTheme={effectiveActiveTheme}
+          appearanceMode={settings?.appearance_mode || effectiveActiveTheme.mode}
+          customThemes={settings?.custom_themes || []}
+          onSelectTheme={(t: CustomTheme) => void selectTheme(t.id)}
+          onChangeAppearance={(mode) => void setAppearanceMode(mode)}
+          onClearActiveCss={effectiveActiveTheme.css ? () => void clearActiveThemeCss() : undefined}
+          onResetDefaults={() => void resetAppearanceToDefault()}
+          onOpenStudio={() => openSettings("themes")}
+          onClose={() => setQuickThemeOpen(false)}
         />
       )}
 

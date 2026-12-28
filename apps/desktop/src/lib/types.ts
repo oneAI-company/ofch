@@ -24,9 +24,78 @@ export interface ModelSpec {
 export type SavingsBaseline = "both" | "claude_code" | "antigravity";
 
 export type ThemeMode = "light" | "dark";
-export type UiFontId = "jakarta" | "inter" | "system" | "editorial";
-export type MonoFontId = "ibm-plex" | "jetbrains" | "fira-code" | "geist-mono" | "system-mono";
+export type AppearanceMode = "system" | "light" | "dark";
+export type UiFontId = string;
+export type MonoFontId = string;
 export type UiDensity = "compact" | "default" | "comfortable";
+export type ChatWidth = "comfortable" | "wide" | "full";
+export type SendShortcut = "enter" | "mod_enter";
+export type TerminalPosition = "bottom" | "right";
+export type DiffLayout = "unified" | "split";
+export type DiffColorScheme = "standard" | "colorblind";
+
+export interface SyntaxTokenStyle {
+  color?: string;
+  italic?: boolean;
+  bold?: boolean;
+}
+
+export type ThemeSyntaxMap = Record<string, SyntaxTokenStyle>;
+
+export interface SidebarRowLayout {
+  top: string[];
+  middle: string[];
+  bottom: string[];
+  hidden: string[];
+  keep?: string[];
+}
+
+export interface KeybindingRule {
+  key: string;
+  command: string;
+  when?: string;
+  disabled?: boolean;
+}
+
+export interface OpenVsxExtension {
+  id: string;
+  namespace: string;
+  name: string;
+  display_name: string;
+  description: string;
+  version: string;
+  downloads: number;
+  rating?: number | null;
+  icon_url?: string | null;
+}
+
+export interface ProjectScript {
+  id: string;
+  name: string;
+  command: string;
+  icon: "play" | "test" | "lint" | "build" | "configure" | "clean";
+  run_on_worktree_create: boolean;
+  run_on_settle: boolean;
+  async: boolean;
+  preview_url?: string | null;
+}
+
+export interface ProjectConfig {
+  default_workspace_mode?: "local" | "worktree" | null;
+  default_model?: string | null;
+  default_effort?: string | null;
+  readonly_folders: string[];
+  scripts: ProjectScript[];
+  sha256: string;
+  file_path: string;
+}
+
+export interface ProjectConfigResponse {
+  exists: boolean;
+  approved: boolean;
+  config: ProjectConfig | null;
+  error?: string;
+}
 
 export interface ThemeTokens {
   bg_page: string;
@@ -48,6 +117,10 @@ export interface CustomTheme {
   builtin?: boolean;
   signature?: boolean;
   source_file?: string;
+  collection?: string;
+  css?: string;
+  syntax?: ThemeSyntaxMap;
+  background_image?: string;
   tokens: ThemeTokens;
 }
 
@@ -75,11 +148,30 @@ export interface DeskSettings {
   show_cost_savings?: boolean;
   savings_baseline?: SavingsBaseline;
   theme: string;
+  appearance_mode?: AppearanceMode;
+  theme_light?: string;
+  theme_dark?: string;
   custom_themes?: CustomTheme[];
   themes_dir?: string;
   font_sans?: UiFontId;
   font_mono?: MonoFontId;
+  font_composer?: string;
+  font_size_ui?: number;
+  font_size_code?: number;
+  font_size_composer?: number;
   ui_density?: UiDensity;
+  chat_width?: ChatWidth;
+  send_shortcut?: SendShortcut;
+  sidebar_row_layout?: SidebarRowLayout;
+  sidebar_width?: number;
+  inspector_width?: number;
+  terminal_height?: number;
+  terminal_position?: TerminalPosition;
+  diff_layout?: DiffLayout;
+  diff_color_scheme?: DiffColorScheme;
+  diff_ignore_whitespace?: boolean;
+  diff_default_expanded?: boolean;
+  auto_open_inspector?: boolean;
   telemetry: boolean;
   cloud_url?: string;
   cloud_token_set?: boolean;

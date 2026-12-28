@@ -1,8 +1,9 @@
-import { Children, isValidElement, useState, type ReactNode } from "react";
+import { Children, isValidElement, useMemo, useState, type ReactNode } from "react";
 import { Check, Copy, Play } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { openExternalUrl } from "../lib/api";
+import { TOKEN_CLASS_MAP, tokenizeCode } from "../lib/syntaxHighlight";
 
 interface MarkdownProps {
   text: string;
@@ -35,13 +36,11 @@ function isRunnableShell(lang: string, code: string): boolean {
 function CodeBlock({
   lang,
   code,
-  children,
   onRunCommand,
   onCopyCode,
 }: {
   lang: string;
   code: string;
-  children: ReactNode;
   onRunCommand?: (command: string) => void;
   onCopyCode?: (code: string) => void;
 }) {
@@ -63,8 +62,10 @@ function CodeBlock({
     onRunCommand?.(clean);
   };
 
+  const tokens = useMemo(() => tokenizeCode(code.replace(/\n$/, ""), lang), [code, lang]);
+
   return (
-    <div className="code-block">
+    <div className="code-block" data-code-block="">
       <div className="code-block-bar">
         <span className="code-block-lang">{lang || (runnable ? "shell" : "code")}</span>
         <div className="code-block-actions">
@@ -90,7 +91,20 @@ function CodeBlock({
           </button>
         </div>
       </div>
-      <pre>{children}</pre>
+      <pre>
+        <code>
+          {tokens.map((tok, i) => {
+            const cls = TOKEN_CLASS_MAP[tok.kind];
+            return cls ? (
+              <span key={i} className={cls}>
+                {tok.text}
+              </span>
+            ) : (
+              tok.text
+            );
+          })}
+        </code>
+      </pre>
     </div>
   );
 }
@@ -130,9 +144,7 @@ export function Markdown({ text, onRunCommand, onCopyCode }: MarkdownProps) {
                 code={code}
                 onRunCommand={onRunCommand}
                 onCopyCode={onCopyCode}
-              >
-                {children}
-              </CodeBlock>
+              />
             );
           },
         }}

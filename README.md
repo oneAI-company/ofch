@@ -149,7 +149,7 @@ Before a tool creates, changes or deletes something, you are asked. Tools that t
 
 ## Customize
 
-Make the harness feel like your own editor again — **12 built-in themes** (including our two signature One AI Company palettes and the top developer classics), a live **Custom Theme Studio**, **Typography & Density** controls (*Plus Jakarta Sans / Inter / SF Pro / Newsreader*, *IBM Plex Mono / JetBrains Mono / Fira Code / Geist Mono / Berkeley Mono*, *Compact / Default / Comfortable*), drop-in dotfiles JSON themes in `~/.one-ai-company-ofch/themes/*.json`, and **two-way Desktop ↔ Rust CLI theme sync** (`ofch --theme <id>` or `/theme`).
+Developers live in their tools—so OFCH lets you tune everything from quick color palettes to Open VSX VS Code themes, installed local fonts, custom CSS, sidebar rows, keyboard shortcuts, and per-repo worktree hooks, while staying one click away from **Reset to Default** ([full customization guide →](https://oneai.company/guides/customize-ofch)).
 
 <table>
   <tr>
@@ -226,16 +226,100 @@ Make the harness feel like your own editor again — **12 built-in themes** (inc
   </tr>
 </table>
 
+### Ways to Customize OFCH
+
+| Layer | What You Can Tune | Where / How |
+| :--- | :--- | :--- |
+| **Themes & System Auto-Follow** | 12 built-in themes, paired Light/Dark halves that track macOS appearance automatically, plus live arrow-key preview picker. | `⌘⌥A` (picker), `⌘⌥⇧A` (cycle System/Light/Dark), or **Settings (`⌘,`) → Appearance & Themes** |
+| **Open VSX & VS Code Import** | Search and 1-click install `.vsix` themes from Open VSX (SHA-256 & license verified) or import any VS Code JSON/JSONC theme—extracts both UI palette **and code syntax highlighting colors**. | **Appearance & Themes → Open VSX Themes** or **Import JSON / VS Code** |
+| **Any Installed Font & Layout** | Pick any font installed on your machine (Berkeley Mono, MonoLisa, JetBrains Mono, etc.) with independent sizes for **Interface (`12–20px`)**, **Code (`11–20px`)**, and **Prompt Composer (`12–22px`)**, plus **UI Density** and **Conversation Width** (*Comfortable / Wide / Full*). | **Appearance & Themes → Typography, Installed Fonts & Layout** |
+| **Sandboxed Custom CSS & Backgrounds** | Attach up to 100 KB of Custom CSS targeting guaranteed `data-*` selectors (`[data-slot="sidebar"]`, `[data-slot="composer"]`, `[data-workspace-area="conversation"]`, etc.) plus optional `<theme-id>.webp/.png/.jpg` background images via `var(--theme-background-image)`. Remote `@import`/`url()` fetches are stripped automatically. | Inside the **Theme Editor** or in `~/.one-ai-company-ofch/themes/<id>.json` |
+| **Customizable Sidebar Rows** | Arrange each thread row across **Top**, **Middle**, **Bottom**, and **Hidden** lines (`title:truncate\|wrap`, `branch:wide\|compact`, `worktree`, `model`, `cost`, `turns`, `time`, `folders`, `pin`, `timer`, `spacer`) with 1-click presets (*Minimal OFCH*, *Git Developer*, *Power Telemetry*). | **Appearance & Themes → Sidebar Thread Rows** |
+| **Resizable Panels, Diffs & Zen Mode** | Drag-to-resize **Sidebar**, **Inspector**, and **Terminal** (double-click divider to reset), dock Terminal **Bottom** or **Right Split**, toggle **Zen Mode (`⌘⇧Z`)**, and inspect Git changes in **Unified** or **Side-by-Side Split** diff with **Colorblind** palette, **Ignore Whitespace**, `⌘F` search across collapsed files, and optional **Auto-open Diff on edits**. | Drag any border, `⌘⇧Z` (Zen), `⌘⇧D` (Diff), or **Appearance & Themes → Panels, Docking & Diff Inspector** |
+| **Keybindings (`keybindings.json`)** | Record custom shortcuts in Settings or edit `~/.one-ai-company-ofch/keybindings.json` with VS Code-style `when` clauses (`composerFocus`, `turnRunning`, `modalOpen`, etc.), choose **Enter** vs **⌘Enter** to send, and bind repo scripts (`script.<id>.run`). | **Settings (`⌘,`) → Keybindings** |
+| **Repo Worktree Hooks (`ofch.json`)** | Commit `ofch.json` to share `setup`, `dev`, `test`, and `clean` scripts with `run_on_worktree_create`, `run_on_settle`, and `preview_url`. SHA-256 hash-gated so any file edit requires explicit re-approval. | `ofch.json` in repo root → thread header bar & Command Palette |
+| **Ask OFCH to Restyle Itself** | Prompt an agent directly (*"give OFCH a Kanagawa palette and put branch + model on a second sidebar line"*). Backed by a scoped per-thread `ofch theme` CLI and live file watcher syncing Desktop and Rust CLI automatically. | Prompt any thread, or run `ofch theme list\|set\|clear-css\|reset\|guide` |
+
 <details>
-  <summary><strong>Custom Theme Studio, Typography &amp; Dotfiles Sync</strong> (click to preview)</summary>
+  <summary><strong>Screenshots &amp; Examples: Panels, Split Diffs, Fonts, Sidebar Rows, Open VSX, Keybindings &amp; Reset</strong></summary>
   <br/>
-  <img src="docs/screenshots/themes/theme-studio.webp" alt="OFCH Appearance and Custom Themes Studio with Typography and Density controls" width="100%" />
-  <br/>
-  <ul>
-    <li><strong>Live Theme Builder:</strong> Open <strong>Settings (<code>⌘,</code>) → Appearance &amp; Themes</strong> or the top-right <strong>Palette</strong> switcher to edit any palette live with WCAG contrast grades and 1-click <em>Harmonize</em>.</li>
-    <li><strong>Dotfiles Drop-In Folder:</strong> Drop any <code>*.json</code> theme into <code>~/.one-ai-company-ofch/themes/</code> — both the Desktop app and the Rust CLI load it automatically.</li>
-    <li><strong>CLI Sync:</strong> Switching themes in Desktop (or via <code>/theme</code> in the CLI) automatically syncs your truecolor halftone emblem and accents across both clients.</li>
-  </ul>
+  <table>
+    <tr>
+      <td width="50%">
+        <img src="docs/screenshots/customization/custom-panels-diff.webp" alt="OFCH Light workspace with Split Diff Inspector, Bottom Terminal, and ofch.json scripts" width="100%" />
+        <br/>
+        <strong>Resizable Panels, Split Diff &amp; <code>ofch.json</code> Scripts</strong>
+      </td>
+      <td width="50%">
+        <img src="docs/screenshots/customization/custom-diff-colorblind-dock.webp" alt="OFCH Tokyo Night with Right-Docked Terminal Split and Colorblind Split Diff" width="100%" />
+        <br/>
+        <strong>Right-Docked Terminal &amp; Colorblind Split Diff</strong>
+      </td>
+    </tr>
+    <tr>
+      <td width="50%">
+        <img src="docs/screenshots/customization/custom-openvsx-studio.webp" alt="OFCH Open VSX Theme Marketplace and System Light/Dark pairing" width="100%" />
+        <br/>
+        <strong>Open VSX Marketplace &amp; System Light/Dark Pairing</strong>
+      </td>
+      <td width="50%">
+        <img src="docs/screenshots/customization/custom-fonts-panels-settings.webp" alt="OFCH Typography, Installed Fonts, Conversation Width, and Panels/Diff preferences" width="100%" />
+        <br/>
+        <strong>Installed Fonts, Independent Sizes, Width &amp; Panel Settings</strong>
+      </td>
+    </tr>
+    <tr>
+      <td width="50%">
+        <img src="docs/screenshots/customization/custom-sidebar-rows.webp" alt="OFCH Sidebar Thread Rows editor with presets and live preview" width="100%" />
+        <br/>
+        <strong>Sidebar Thread Rows Editor &amp; Live Preview</strong>
+      </td>
+      <td width="50%">
+        <img src="docs/screenshots/customization/custom-keybindings.webp" alt="OFCH Keybindings settings with Enter vs Cmd+Enter and keybindings.json" width="100%" />
+        <br/>
+        <strong>Programmable Keybindings (<code>keybindings.json</code>)</strong>
+      </td>
+    </tr>
+  </table>
+  <p>
+    <img src="docs/screenshots/customization/custom-quick-picker.webp" alt="OFCH Quick Theme Picker floating overlay with Reset to Default" width="100%" />
+    <br/>
+    <strong>Quick Theme Picker (<code>⌘⌥A</code>) with Live Preview &amp; 1-Click Reset to Default</strong>
+  </p>
+
+  **Minimal dotfile theme** (`~/.one-ai-company-ofch/themes/kanagawa-wave.json` — remaining 7 tokens auto-harmonize):
+  ```json
+  {
+    "name": "Kanagawa Wave",
+    "mode": "dark",
+    "canvas": "#1f1f28",
+    "accent": "#7e9cd8",
+    "css": "[data-slot=\"sidebar\"] { border-right-width: 1px; }"
+  }
+  ```
+
+  **Custom keybindings** (`~/.one-ai-company-ofch/keybindings.json`):
+  ```json
+  [
+    { "key": "mod+g", "command": "toggle_terminal", "when": "!modalOpen" },
+    { "key": "mod+shift+t", "command": "script.test.run", "when": "!modalOpen" }
+  ]
+  ```
+
+  **Repo worktree hooks** (`ofch.json` in repo root, SHA-256 approved once):
+  ```json
+  {
+    "default_workspace_mode": "worktree",
+    "scripts": [
+      { "name": "Setup", "command": "pnpm install", "icon": "configure", "run_on_worktree_create": true, "async": false },
+      { "name": "Dev", "command": "pnpm dev", "icon": "play", "preview_url": "http://localhost:3000" },
+      { "name": "Test", "command": "pnpm test", "icon": "test" },
+      { "name": "Clean", "command": "rm -rf .next", "icon": "clean", "run_on_settle": true }
+    ]
+  }
+  ```
+
+  **Reset to Default / CSS Recovery:** Click **Reset to Default** in **Appearance & Themes**, the top-bar Palette popover, or `⌘⌥A` Quick Picker—or run `ofch theme reset` / `ofch theme clear-css` from any terminal. Your saved custom theme files in `~/.one-ai-company-ofch/themes/` are preserved.
 </details>
 
 ---

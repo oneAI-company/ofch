@@ -2,7 +2,30 @@ import { useEffect, useRef, useState } from "react";
 import { Archive, ArchiveRestore, ChevronDown, ChevronRight, Cloud, Copy, ExternalLink, FolderPlus, FolderSymlink, Lock, Pencil, Pin, PinOff, Plus, Search, Trash2, X } from "lucide-react";
 import { api, openExternalUrl } from "../lib/api";
 import { computeSavings, fmtUsdShort, formatSavingsTooltip, type SavingsConfig } from "../lib/savings";
-import type { AutopilotAgent, CloudStatus, Project, SiblingSuggestion, Thread } from "../lib/types";
+import { normalizeSidebarRowLayout, parseSidebarItem } from "../lib/sidebarRowLayout";
+import type { AutopilotAgent, CloudStatus, Project, SiblingSuggestion, SidebarRowLayout, Thread } from "../lib/types";
+
+function fmtRelativeShort(iso?: string): string {
+  if (!iso) return "";
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 60) return "now";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h`;
+  return `${Math.floor(diffSec / 86400)}d`;
+}
+
+function shortModelName(model?: string): string {
+  const m = (model || "").trim();
+  if (!m) return "";
+  return m
+    .replace(/^anthropic\./, "")
+    .replace(/^claude-/, "")
+    .replace(/^gemini-/, "gem-")
+    .replace(/^gpt-/, "gpt")
+    .slice(0, 14);
+}
 
 interface SidebarProps {
   projects: Project[];
@@ -16,6 +39,7 @@ interface SidebarProps {
   todaySpend: number;
   dailyCap: number;
   savingsConfig: SavingsConfig;
+  rowLayout?: SidebarRowLayout;
   onSearchChange: (v: string) => void;
   onAddProject: () => void;
   onDeleteProject: (project: Project, threadCount: number) => void;
@@ -60,6 +84,7 @@ export function Sidebar({
   todaySpend,
   dailyCap,
   savingsConfig,
+  rowLayout,
   onSearchChange,
   onAddProject,
   onDeleteProject,
@@ -198,6 +223,7 @@ export function Sidebar({
   return (
     <aside
       className="sidebar"
+      data-slot="sidebar"
       onContextMenu={(e) => {
         if ((e.target as HTMLElement).tagName !== "INPUT") e.preventDefault();
       }}
@@ -455,10 +481,133 @@ export function Sidebar({
                             const costVal = t.cost_usd || 0;
                             const rowTip = `${t.title}\n${t.branch || "local"} · $${costVal.toFixed(3)}`;
 
+                            const effLayout = normalizeSidebarRowLayout(rowLayout);
+                            const keepUniform = Boolean(effLayout.keep && effLayout.keep.length > 0);
+                            const extraFoldersCount = (t.extra_folders || []).length;
+
+                            const renderItem = (raw: string, idx: number, isSingleLine: boolean) => {
+                              const parsed = parseSidebarItem(raw);
+                              if (!parsed) return null;
+                              switch (parsed.id) {
+                                case "status":
+                                  return <span key={idx} className={`status-dot ${dotCls}`} />;
+                                case "title":
+                                  return isEditing ? (
+                                    <input
+                                      key={idx}
+                                      className="thread-rename-input"
+                                      value={draftTitle}
+                                      autoFocus
+                                      onFocus={(e) => e.currentTarget.select()}
+                                      onChange={(e) => setDraftTitle(e.target.value)}
+                                      onClick={(e) => e.stopPropagation()}
+                                      onBlur={() => commitRename(t.id)}
+                                      onKeyDown={(e) => {
+                                        e.stopPropagation();
+                                        if (e.key === "Enter") commitRename(t.id);
+                                        if (e.key === "Escape") setEditingId(null);
+                                      }}
+                                    />
+                                  ) : (
+                                    <span
+                                      key={idx}
+                                      className={`thread-title ${parsed.form === "wrap" ? "is-wrap" : ""}`}
+                                      onDoubleClick={(e) => {
+                                        e.stopPropagation();
+                                        startRename(t);
+                                      }}
+                                    >
+                                      {t.title}
+                                    </span>
+                                  );
+                                case "pin":
+                                  return !isEditing && t.pinned ? (
+                                    <Pin key={idx} size={11} className="thread-pin-icon" aria-label="Pinned" />
+                                  ) : null;
+                                case "timer":
+                                  return !isEditing && t.status === "waiting" && nextTimer ? (
+                                    <span key={idx} className="thread-trailing is-timer">
+                                      {remMins <= 1 ? "<1m" : `${remMins}m`}
+                                    </span>
+                                  ) : null;
+                                case "cost":
+                                  if (isEditing || costVal <= 0) return null;
+                                  if (isSingleLine && t.status === "waiting" && nextTimer) return null;
+                                  return (
+                                    <span
+                                      key={idx}
+                                      className={isSingleLine ? "thread-trailing is-hover" : "sb-meta-pill is-mono"}
+                                    >
+                                      ${costVal < 0.01 ? costVal.toFixed(3) : costVal.toFixed(2)}
+                                    </span>
+                                  );
+                                case "branch":
+                                  if (!t.branch) return null;
+                                  return (
+                                    <span key={idx} className="sb-meta-pill is-branch" title={t.branch}>
+                                      {parsed.form === "compact" ? "⎇" : `⎇ ${t.branch}`}
+                                    </span>
+                                  );
+                                case "worktree":
+                                  return t.workspace_mode === "worktree" ? (
+                                    <span key={idx} className="sb-meta-pill is-wt" title="Isolated Git worktree">
+                                      wt
+                                    </span>
+                                  ) : null;
+                                case "model": {
+                                  const m = shortModelName(t.model);
+                                  return m ? (
+                                    <span key={idx} className="sb-meta-pill" title={t.model}>
+                                      {m}
+                                    </span>
+                                  ) : null;
+                                }
+                                case "turns":
+                                  return t.turns > 0 ? (
+                                    <span key={idx} className="sb-meta-pill is-mono">
+                                      {t.turns}t
+                                    </span>
+                                  ) : null;
+                                case "time": {
+                                  const rel = fmtRelativeShort(t.updated_at);
+                                  return rel ? (
+                                    <span key={idx} className="sb-meta-pill is-muted">
+                                      {rel}
+                                    </span>
+                                  ) : null;
+                                }
+                                case "folders":
+                                  return extraFoldersCount > 0 ? (
+                                    <span key={idx} className="sb-meta-pill is-muted">
+                                      +{extraFoldersCount} dir
+                                    </span>
+                                  ) : null;
+                                case "spacer":
+                                  return <span key={idx} className="sb-row-spacer" />;
+                                default:
+                                  return null;
+                              }
+                            };
+
+                            const hasMultiLine =
+                              effLayout.middle.length > 0 || effLayout.bottom.length > 0 || keepUniform;
+
+                            const lineKeys = (["top", "middle", "bottom"] as const).filter((lk) => {
+                              if (lk === "top") return effLayout.top.length > 0;
+                              if (effLayout[lk].length === 0) return false;
+                              if (keepUniform) return true;
+                              return effLayout[lk].some((raw, idx) => {
+                                const p = parseSidebarItem(raw);
+                                if (!p || p.id === "spacer") return false;
+                                return renderItem(raw, idx, false) !== null;
+                              });
+                            });
+
                             return (
                               <div
                                 key={t.id}
-                                className={`thread-row ${t.id === activeThreadId ? "is-active" : ""}`}
+                                data-thread-item=""
+                                className={`thread-row ${hasMultiLine ? "is-multiline" : ""} ${t.id === activeThreadId ? "is-active" : ""}`}
                                 title={rowTip}
                                 onClick={() => !isEditing && onSelectThread(t.id)}
                                 onContextMenu={(e) => {
@@ -473,45 +622,17 @@ export function Sidebar({
                                   if (!isEditing && e.key === "Enter") onSelectThread(t.id);
                                 }}
                               >
-                                <span className={`status-dot ${dotCls}`} />
-                                {isEditing ? (
-                                  <input
-                                    className="thread-rename-input"
-                                    value={draftTitle}
-                                    autoFocus
-                                    onFocus={(e) => e.currentTarget.select()}
-                                    onChange={(e) => setDraftTitle(e.target.value)}
-                                    onClick={(e) => e.stopPropagation()}
-                                    onBlur={() => commitRename(t.id)}
-                                    onKeyDown={(e) => {
-                                      e.stopPropagation();
-                                      if (e.key === "Enter") commitRename(t.id);
-                                      if (e.key === "Escape") setEditingId(null);
-                                    }}
-                                  />
+                                {hasMultiLine ? (
+                                  <div className="thread-row-lines">
+                                    {lineKeys.map((lk) => (
+                                      <div key={lk} className={`thread-row-line is-${lk}`}>
+                                        {effLayout[lk].map((raw, idx) => renderItem(raw, idx, false))}
+                                      </div>
+                                    ))}
+                                  </div>
                                 ) : (
-                                  <span
-                                    className="thread-title"
-                                    onDoubleClick={(e) => {
-                                      e.stopPropagation();
-                                      startRename(t);
-                                    }}
-                                  >
-                                    {t.title}
-                                  </span>
+                                  effLayout.top.map((raw, idx) => renderItem(raw, idx, true))
                                 )}
-                                {!isEditing && t.pinned && (
-                                  <Pin size={11} className="thread-pin-icon" aria-label="Pinned" />
-                                )}
-                                {!isEditing && t.status === "waiting" && nextTimer ? (
-                                  <span className="thread-trailing is-timer">
-                                    {remMins <= 1 ? "<1m" : `${remMins}m`}
-                                  </span>
-                                ) : !isEditing && costVal > 0 ? (
-                                  <span className="thread-trailing is-hover">
-                                    ${costVal < 0.01 ? costVal.toFixed(3) : costVal.toFixed(2)}
-                                  </span>
-                                ) : null}
                               </div>
                             );
                           })}
