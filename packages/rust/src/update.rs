@@ -321,7 +321,9 @@ fn run_command_inherited(program: &str, args: &[&str], extra_env: Option<(&str, 
         cmd.env(k, v);
     }
     cmd.stdin(Stdio::inherit()).stdout(Stdio::inherit()).stderr(Stdio::inherit());
-    let status = cmd.status().map_err(|e| format!("failed to run `{program}`: {e}"))?;
+    let status = cmd.status().map_err(|e| format!("failed to run `{program}`: {e}"));
+    crate::ui::sanitize_tty();
+    let status = status?;
     if status.success() {
         Ok(())
     } else {
@@ -666,6 +668,7 @@ fn execute_install(info: &InstallChannel, latest: &str, exe: &Path, installed_wi
 #[cfg(unix)]
 fn try_restart_updated(restart_bin: Option<&Path>) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
+    crate::ui::restore_terminal_on_exit();
     crate::sandbox::clean_up();
     let (bin, clear_installed_with) = match restart_bin.filter(|p| p.is_file()) {
         Some(p) => (p.to_path_buf(), false),

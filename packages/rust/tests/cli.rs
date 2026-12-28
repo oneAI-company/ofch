@@ -1331,3 +1331,200 @@ fn theme_subcommand_switches_syncs_and_recovers_custom_css() {
     assert_eq!(reset_shared["theme"], json!("light"));
     assert!(themes_dir.join("custom-neon.json").is_file());
 }
+
+fn run_pty_python_test(s: &Setup, script: &str) -> Output {
+    let bin_dir = s.dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let noop_gcloud = bin_dir.join("gcloud");
+    if !noop_gcloud.exists() {
+        fs::write(&noop_gcloud, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&noop_gcloud, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let program = s.ofch(&[]);
+    let path_env = format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+    Command::new("python3")
+        .args(["-c", script])
+        .arg(program.get_program())
+        .current_dir(s.dir.join("project"))
+        .env_clear()
+        .envs(program.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .env("PATH", &path_env)
+        .env("TERM", "xterm-256color")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn startup_heals_dirty_raw_or_no_opost_tty_for_banner_and_on_exit() {
+    if !Command::new("python3").args(["-c", "import fcntl, os, pty, select, struct, termios, tty"]).status().is_ok_and(|s| s.success()) {
+        return;
+    }
+    let s = Setup::new(vec![answer("Done.")]);
+    let script = r#"
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time, tty
+
+def run_case(mode):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    if mode == "full_raw":
+        tty.setraw(slave)
+    elif mode == "zsh_post_raw":
+        # Simulate macOS zsh after a raw-mode crash: ICANON|ECHO restored, OPOST/ISIG/ICRNL still off
+        tty.setraw(slave)
+        a = termios.tcgetattr(slave)
+        a[3] |= termios.ICANON | termios.ECHO
+        termios.tcsetattr(slave, termios.TCSANOW, a)
+    proc = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+    buf = b""
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            buf += os.read(master, 8192)
+            if b"\x1b[?2004h" in buf and "\u2570".encode() in buf:
+                break
+    assert b"\x1b[?2004h" in buf, f"[{mode}] prompt did not render: {buf!r}"
+    top = buf.find("\u256d".encode())
+    bot = buf.find("\u2570".encode())
+    assert top != -1 and bot > top, f"[{mode}] welcome box missing: {buf!r}"
+    box = buf[top:bot]
+    # Every newline inside the banner must be CRLF (never bare LF staircasing)
+    for i, b in enumerate(box):
+        if b == 0x0a:
+            assert i > 0 and box[i - 1] == 0x0d, f"[{mode}] bare LF in banner at {i}: {box!r}"
+    os.write(master, b"\x03")
+    rc = proc.wait(timeout=5)
+    assert rc == 0, f"[{mode}] expected exit 0, got {rc}"
+    a = termios.tcgetattr(slave)
+    assert a[1] & termios.OPOST, f"[{mode}] OPOST not restored on exit"
+    assert a[1] & termios.ONLCR, f"[{mode}] ONLCR not restored on exit"
+    assert a[3] & termios.ICANON, f"[{mode}] ICANON not restored on exit"
+    assert a[3] & termios.ECHO, f"[{mode}] ECHO not restored on exit"
+    assert a[3] & termios.ISIG, f"[{mode}] ISIG not restored on exit"
+    assert a[0] & termios.ICRNL, f"[{mode}] ICRNL not restored on exit"
+    os.close(slave)
+    os.close(master)
+
+run_case("full_raw")
+run_case("zsh_post_raw")
+"#;
+    let out = run_pty_python_test(&s, script);
+    assert!(out.status.success(), "dirty TTY healing test failed (rc={:?}):\n{}", out.status.code(), text(&out.stderr));
+}
+
+#[test]
+fn select_menu_uses_crlf_in_raw_mode_without_staircasing() {
+    if !Command::new("python3").args(["-c", "import fcntl, os, pty, select, struct, termios"]).status().is_ok_and(|s| s.success()) {
+        return;
+    }
+    let s = Setup::new(vec![answer("Done.")]);
+    let script = r#"
+import fcntl, os, pty, select, struct, subprocess, sys, termios, time
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+proc = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+buf = b""
+deadline = time.time() + 15
+while time.time() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        buf += os.read(master, 8192)
+        if b"\x1b[?2004h" in buf:
+            break
+assert b"\x1b[?2004h" in buf, f"prompt did not render: {buf!r}"
+
+for ch in b"/effort":
+    os.write(master, bytes([ch]))
+    time.sleep(0.02)
+os.write(master, b"\r")
+
+menu = b""
+deadline = time.time() + 10
+while time.time() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        menu += os.read(master, 8192)
+        if b"Select reasoning effort" in menu and b"Maximum reasoning budget" in menu:
+            break
+start = menu.find(b"Select reasoning effort")
+end = menu.find(b"Maximum reasoning budget")
+assert start != -1 and end > start, f"select_menu did not render: {menu!r}"
+section = menu[start:end]
+assert b"\r\n" in section, f"expected CRLF in select_menu: {section!r}"
+for i, b in enumerate(section):
+    if b == 0x0a:
+        assert i > 0 and section[i - 1] == 0x0d, f"bare LF in raw-mode select_menu at {i}: {section!r}"
+
+os.write(master, b"\x1b")
+after_esc = b""
+deadline = time.time() + 10
+while time.time() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        after_esc += os.read(master, 8192)
+        if b"\x1b[?2004h" in after_esc:
+            break
+assert b"\x1b[?2004h" in after_esc, f"prompt did not return after Esc: {after_esc!r}"
+os.write(master, b"\x03")
+rc = proc.wait(timeout=5)
+assert rc == 0, f"expected exit 0, got {rc}"
+a = termios.tcgetattr(slave)
+assert (a[1] & termios.OPOST) and (a[3] & termios.ICANON) and (a[3] & termios.ISIG), f"TTY not restored: {a}"
+os.close(slave)
+os.close(master)
+"#;
+    let out = run_pty_python_test(&s, script);
+    assert!(out.status.success(), "select_menu CRLF test failed (rc={:?}):\n{}", out.status.code(), text(&out.stderr));
+}
+
+#[test]
+fn sigterm_while_in_raw_mode_restores_tty_and_disables_bracketed_paste() {
+    if !Command::new("python3").args(["-c", "import fcntl, os, pty, select, signal, struct, termios"]).status().is_ok_and(|s| s.success()) {
+        return;
+    }
+    let s = Setup::new(vec![answer("Done.")]);
+    let script = r#"
+import fcntl, os, pty, select, signal, struct, subprocess, sys, termios, time
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+proc = subprocess.Popen(sys.argv[1:], stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+buf = b""
+deadline = time.time() + 15
+while time.time() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        buf += os.read(master, 8192)
+        if b"\x1b[?2004h" in buf:
+            break
+assert b"\x1b[?2004h" in buf, f"prompt did not enter bracketed paste: {buf!r}"
+raw_tio = termios.tcgetattr(slave)
+assert not (raw_tio[1] & termios.OPOST), f"expected raw mode active at prompt: {raw_tio}"
+
+proc.send_signal(signal.SIGTERM)
+rc = proc.wait(timeout=5)
+assert rc == 128 + signal.SIGTERM, f"expected exit 143 on SIGTERM, got {rc}"
+
+after_buf = b""
+end = time.time() + 0.5
+while time.time() < end:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if not r:
+        break
+    after_buf += os.read(master, 8192)
+assert b"\x1b[?2004l" in after_buf, f"bracketed paste not disabled on SIGTERM: {after_buf!r}"
+
+a = termios.tcgetattr(slave)
+assert a[1] & termios.OPOST, f"OPOST not restored on SIGTERM: {a}"
+assert a[1] & termios.ONLCR, f"ONLCR not restored on SIGTERM: {a}"
+assert a[3] & termios.ICANON, f"ICANON not restored on SIGTERM: {a}"
+assert a[3] & termios.ECHO, f"ECHO not restored on SIGTERM: {a}"
+assert a[3] & termios.ISIG, f"ISIG not restored on SIGTERM: {a}"
+assert a[0] & termios.ICRNL, f"ICRNL not restored on SIGTERM: {a}"
+os.close(slave)
+os.close(master)
+"#;
+    let out = run_pty_python_test(&s, script);
+    assert!(out.status.success(), "SIGTERM raw-mode cleanup test failed (rc={:?}):\n{}", out.status.code(), text(&out.stderr));
+}

@@ -10,7 +10,7 @@ use crate::config::UndoPlan;
 use crossterm::execute;
 use crossterm::terminal::{self, disable_raw_mode, enable_raw_mode};
 use std::io::{self, IsTerminal, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -177,6 +177,122 @@ pub fn stderr_color() -> bool {
 
 pub fn term_cols() -> usize {
     terminal::size().map(|(c, _)| c as usize).unwrap_or(96).max(40)
+}
+
+static RAW_MODE_DEPTH: AtomicUsize = AtomicUsize::new(0);
+static BRACKETED_PASTE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+fn sanitize_tty_fd(fd: libc::c_int, check_input_flags: bool) {
+    unsafe {
+        if libc::isatty(fd) != 1 {
+            return;
+        }
+        // Never touch terminal settings from a background process group (avoids SIGTTOU).
+        let fg = libc::tcgetpgrp(fd);
+        if fg > 0 && fg != libc::getpgrp() {
+            return;
+        }
+        let mut tio = std::mem::MaybeUninit::<libc::termios>::zeroed();
+        if libc::tcgetattr(fd, tio.as_mut_ptr()) != 0 {
+            return;
+        }
+        let mut tio = tio.assume_init();
+        let orig_iflag = tio.c_iflag;
+        let orig_oflag = tio.c_oflag;
+        let orig_lflag = tio.c_lflag;
+
+        let output_needed = libc::OPOST | libc::ONLCR;
+        let output_broken = (tio.c_oflag & output_needed) != output_needed;
+        tio.c_oflag |= output_needed;
+
+        if check_input_flags {
+            let input_needed = libc::ICANON | libc::ISIG;
+            let raw_leftover = output_broken || (tio.c_lflag & input_needed) != input_needed;
+            if raw_leftover {
+                tio.c_lflag |= libc::ICANON | libc::ECHO | libc::ISIG;
+                tio.c_iflag |= libc::ICRNL;
+            }
+        }
+
+        if tio.c_iflag != orig_iflag || tio.c_oflag != orig_oflag || tio.c_lflag != orig_lflag {
+            let _ = libc::tcsetattr(fd, libc::TCSANOW, &tio);
+        }
+    }
+}
+
+/// Ensure attached foreground TTYs have sane cooked-mode output (`OPOST | ONLCR`) and, when a
+/// prior process left the terminal in raw/half-raw mode, restore core cooked input flags so users
+/// never have to run `stty sane`. No-op while `ofch` itself holds raw mode.
+pub fn sanitize_tty() {
+    #[cfg(unix)]
+    {
+        if RAW_MODE_DEPTH.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        if io::stdin().is_terminal() {
+            sanitize_tty_fd(libc::STDIN_FILENO, true);
+        }
+        if io::stdout().is_terminal() {
+            sanitize_tty_fd(libc::STDOUT_FILENO, false);
+        }
+        if io::stderr().is_terminal() {
+            sanitize_tty_fd(libc::STDERR_FILENO, false);
+        }
+    }
+}
+
+/// Best-effort terminal cleanup for signal handlers, panic hooks, and `process::exit` paths.
+pub fn restore_terminal_on_exit() {
+    if BRACKETED_PASTE_ACTIVE.swap(false, Ordering::SeqCst) {
+        let mut out = io::stdout();
+        let _ = out.write_all(b"\x1b[?2004l");
+        let _ = out.flush();
+    }
+    RAW_MODE_DEPTH.store(0, Ordering::SeqCst);
+    let _ = disable_raw_mode();
+    sanitize_tty();
+}
+
+struct RawModeGuard {
+    bracketed_paste: bool,
+}
+
+impl RawModeGuard {
+    fn enter(bracketed_paste: bool) -> io::Result<Self> {
+        if RAW_MODE_DEPTH.load(Ordering::SeqCst) == 0 {
+            // Heal any dirty `-opost`/raw TTY before crossterm snapshots its restore baseline.
+            sanitize_tty();
+            enable_raw_mode()?;
+        }
+        RAW_MODE_DEPTH.fetch_add(1, Ordering::SeqCst);
+        if bracketed_paste {
+            BRACKETED_PASTE_ACTIVE.store(true, Ordering::SeqCst);
+            let _ = execute!(io::stdout(), EnableBracketedPaste);
+        }
+        Ok(Self { bracketed_paste })
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        if self.bracketed_paste && BRACKETED_PASTE_ACTIVE.swap(false, Ordering::SeqCst) {
+            let _ = execute!(io::stdout(), DisableBracketedPaste);
+        }
+        let mut cur = RAW_MODE_DEPTH.load(Ordering::SeqCst);
+        let prev = loop {
+            let Some(next) = cur.checked_sub(1) else {
+                break 0;
+            };
+            match RAW_MODE_DEPTH.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(p) => break p,
+                Err(actual) => cur = actual,
+            }
+        };
+        if prev == 1 {
+            let _ = disable_raw_mode();
+        }
+    }
 }
 
 pub fn style(code: &str, text: &str, enabled: bool) -> String {
@@ -1118,12 +1234,17 @@ pub fn select_menu(title: &str, items: &[MenuItem], current: Option<&str>, theme
     let mut rendered = 0usize;
 
     let render = |idx: usize, rendered: &mut usize| {
+        let cols = term_cols().max(20);
         let mut out = io::stdout();
         if *rendered > 0 {
-            let _ = write!(out, "\x1b[{}A\x1b[0J", *rendered);
+            let _ = write!(out, "\r\x1b[{}A\x1b[0J", *rendered);
         }
         let mut lines = Vec::with_capacity(items.len() + 1);
-        lines.push(format!("  {} {}", bold(title, c), dim("(↑/↓ to move · Enter to select · Esc to cancel)", c)));
+        lines.push(truncate_visible(
+            &format!("  {} {}", bold(title, c), dim("(↑/↓ to move · Enter to select · Esc to cancel)", c)),
+            cols.saturating_sub(1),
+            c,
+        ));
         for (i, it) in items.iter().enumerate() {
             let active = i == idx;
             let is_cur = current.map(|cur| cur == it.value).unwrap_or(false);
@@ -1132,20 +1253,23 @@ pub fn select_menu(title: &str, items: &[MenuItem], current: Option<&str>, theme
             let main = if active { bold(&accent(&it.label, theme, c), c) } else { it.label.clone() };
             let meta = if it.meta.is_empty() { String::new() } else { format!("  {}", dim(&it.meta, c)) };
             let tag = if is_cur { format!(" {}", accent("●", theme, c)) } else { String::new() };
-            lines.push(format!("  {ptr} {num} {main}{meta}{tag}"));
+            lines.push(truncate_visible(&format!("  {ptr} {num} {main}{meta}{tag}"), cols.saturating_sub(1), c));
         }
         *rendered = lines.len();
-        let _ = write!(out, "{}\n", lines.join("\n"));
+        let _ = write!(out, "\r{}\r\n", lines.join("\r\n"));
         let _ = out.flush();
     };
 
-    if enable_raw_mode().is_err() {
+    let Ok(raw_guard) = RawModeGuard::enter(false) else {
         return None;
-    }
+    };
     render(idx, &mut rendered);
 
     let result = loop {
         match read_terminal_event(None) {
+            Ok(Some(Event::Resize(_, _))) => {
+                render(idx, &mut rendered);
+            }
             Ok(Some(Event::Key(KeyEvent { code, modifiers, kind: KeyEventKind::Press, .. }))) => match code {
                 KeyCode::Up | KeyCode::Char('p') if code == KeyCode::Up || modifiers.contains(KeyModifiers::CONTROL) => {
                     idx = (idx + items.len() - 1) % items.len();
@@ -1171,10 +1295,10 @@ pub fn select_menu(title: &str, items: &[MenuItem], current: Option<&str>, theme
         }
     };
 
-    let _ = disable_raw_mode();
+    drop(raw_guard);
     if rendered > 0 {
         let mut out = io::stdout();
-        let _ = write!(out, "\x1b[{}A\x1b[0J", rendered);
+        let _ = write!(out, "\r\x1b[{}A\x1b[0J", rendered);
         let _ = out.flush();
     }
     result
@@ -1184,9 +1308,9 @@ pub fn read_line_masked(label: &str, secret: bool, default_val: &str) -> Option<
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return None;
     }
-    if enable_raw_mode().is_err() {
+    let Ok(raw_guard) = RawModeGuard::enter(false) else {
         return None;
-    }
+    };
     let mut buf = default_val.to_string();
     let render = |b: &str| {
         let shown = if secret { "•".repeat(b.chars().count().min(32)) } else { b.to_string() };
@@ -1215,7 +1339,7 @@ pub fn read_line_masked(label: &str, secret: bool, default_val: &str) -> Option<
             _ => {}
         }
     };
-    let _ = disable_raw_mode();
+    drop(raw_guard);
     println!();
     result
 }
@@ -1242,12 +1366,10 @@ where
         return None;
     }
     let c = stdout_color();
-    if enable_raw_mode().is_err() {
+    // Without bracketed paste every line break in pasted text counts as Enter and starts its own agent run
+    let Ok(raw_guard) = RawModeGuard::enter(true) else {
         return None;
-    }
-
-    // Without this every line break in pasted text counts as Enter and starts its own agent run
-    let _ = execute!(io::stdout(), EnableBracketedPaste);
+    };
 
     let mut chars: Vec<char> = Vec::new();
     let mut cursor = 0usize;
@@ -1468,8 +1590,7 @@ where
         }
     };
 
-    let _ = execute!(io::stdout(), DisableBracketedPaste);
-    let _ = disable_raw_mode();
+    drop(raw_guard);
     let mut out = io::stdout();
     if prev_cursor_row > 0 {
         let _ = write!(out, "\x1b[{prev_cursor_row}A");
@@ -1490,12 +1611,17 @@ pub fn wait_rate_limit_countdown(secs: u64, theme: &Theme, cancel: &AtomicBool) 
         eprintln!("  {} Rate limited (HTTP 429) — retrying in {wait}s…", amber("!", ec));
     }
     let deadline = Instant::now() + Duration::from_secs(wait);
-    if !io::stdin().is_terminal() || !io::stderr().is_terminal() || enable_raw_mode().is_err() {
+    let raw_guard = if io::stdin().is_terminal() && io::stderr().is_terminal() {
+        RawModeGuard::enter(false).ok()
+    } else {
+        None
+    };
+    let Some(raw_guard) = raw_guard else {
         while Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(100));
         }
         return !cancel.load(Ordering::Relaxed);
-    }
+    };
     let mut should_retry = true;
     loop {
         let now = Instant::now();
@@ -1530,7 +1656,7 @@ pub fn wait_rate_limit_countdown(secs: u64, theme: &Theme, cancel: &AtomicBool) 
             _ => {}
         }
     }
-    let _ = disable_raw_mode();
+    drop(raw_guard);
     let mut err = io::stderr();
     let _ = write!(err, "\r\x1b[2K");
     if should_retry {
@@ -1638,9 +1764,9 @@ pub fn print_kept_files(plan: &UndoPlan) {
 /// Reads the answer to a question. Everything but a clear yes means no.
 fn read_choice(cancel: &AtomicBool) -> ConfirmChoice {
     let _ = io::stderr().flush();
-    if enable_raw_mode().is_err() {
+    let Ok(raw_guard) = RawModeGuard::enter(false) else {
         return ConfirmChoice::Skip;
-    }
+    };
     // Keys typed before the question appeared are not an answer to it
     let eof_during_drain = {
         #[cfg(unix)]
@@ -1690,7 +1816,7 @@ fn read_choice(cancel: &AtomicBool) -> ConfirmChoice {
             }
         }
     };
-    let _ = disable_raw_mode();
+    drop(raw_guard);
     let _ = writeln!(io::stderr());
     choice
 }
