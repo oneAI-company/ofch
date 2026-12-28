@@ -9,6 +9,7 @@
 
 #[cfg(unix)]
 pub mod bubblewrap;
+pub mod customization;
 pub mod diag;
 pub mod images;
 pub mod mcp;
