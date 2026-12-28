@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   FileText,
-  GitBranch,
   Maximize2,
   Mic,
   PanelBottom,
@@ -57,8 +56,7 @@ import { Sidebar } from "./components/Sidebar";
 import { StepChecklist } from "./components/StepChecklist";
 import { Stream } from "./components/Stream";
 import { ThemePopover } from "./components/ThemePopover";
-import { ThreadFoldersBar } from "./components/ThreadFoldersBar";
-import { TurnPicker } from "./components/TurnPicker";
+import { ThreadFoldersChips, ThreadFoldersTrigger } from "./components/ThreadFoldersBar";
 import { VoiceCopilotPane } from "./components/VoiceCopilotPane";
 import { useVoiceCopilot, type VoiceConfig, type VoiceToolInvocation } from "./hooks/useVoiceCopilot";
 import {
@@ -164,6 +162,8 @@ export default function App() {
   const [pendingDeleteProject, setPendingDeleteProject] = useState<{ project: Project; threadCount: number } | null>(null);
   const [toast, setToast] = useState("");
   const [selectedTurn, setSelectedTurn] = useState<number | null>(null);
+  const [turnPickerOpenSignal, setTurnPickerOpenSignal] = useState(0);
+  const consumeTurnPickerSignal = useCallback(() => setTurnPickerOpenSignal(0), []);
 
   // Hands-free Voice Director (routed through One AI Cloud Relay)
   const [voiceOpen, setVoiceOpen] = useState(false);
@@ -857,7 +857,24 @@ export default function App() {
         isMac: IS_MAC,
       };
       const command = matchKeybinding(e, effectiveBindings, ctx);
-      if (!command) return;
+      if (!command) {
+        if (
+          (e.metaKey || e.ctrlKey) &&
+          e.key.toLowerCase() === "g" &&
+          !e.shiftKey &&
+          !ctx.modalOpen &&
+          activeThreadRef.current &&
+          activeThreadRef.current.turns > 0 &&
+          (!inspectorOpen || inspectorTab !== "context")
+        ) {
+          e.preventDefault();
+          setZenMode(false);
+          setInspectorOpen(true);
+          setInspectorTab("context");
+          setTurnPickerOpenSignal((n) => n + 1);
+        }
+        return;
+      }
 
       if (command.startsWith("script.") && command.endsWith(".run")) {
         const scriptId = command.slice("script.".length, -".run".length);
@@ -972,6 +989,7 @@ export default function App() {
     settings,
     terminalOpen,
     inspectorOpen,
+    inspectorTab,
     sidebarOpen,
     settingsOpen,
     cmdkOpen,
@@ -2786,135 +2804,24 @@ export default function App() {
             )
           ) : (
             <>
-              <div className="thread-header" data-slot="chat-header">
-                <div className="thread-header-top">
+              <div className="thread-banner-strip" data-slot="chat-header">
+                {activeThread.archived && (
                   <div className="thread-kicker" style={{ minWidth: 0 }}>
-                    <span className="badge-pine">{activeThread.status.replace(/_/g, " ")}</span>
-                    {activeThread.archived && (
-                      <button
-                        type="button"
-                        className="thread-archived-pill"
-                        title="Restore this archived thread to the sidebar"
-                        onClick={async () => {
-                          await api.patchThread(activeThread.id, { archived: false });
-                          setThreads(await api.listThreads());
-                          await refreshActiveDetails(activeThread.id);
-                          notify("Restored thread from archive");
-                        }}
-                      >
-                        ARCHIVED · Restore
-                      </button>
-                    )}
-                    <span>{activeThread.project_name}</span>
-                    {activeThread.branch && (
-                      <>
-                        <span>·</span>
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                          <GitBranch size={13} />
-                          {activeThread.branch}
-                        </span>
-                      </>
-                    )}
+                    <button
+                      type="button"
+                      className="thread-archived-pill"
+                      title="Restore this archived thread to the sidebar"
+                      onClick={async () => {
+                        await api.patchThread(activeThread.id, { archived: false });
+                        setThreads(await api.listThreads());
+                        await refreshActiveDetails(activeThread.id);
+                        notify("Restored thread from archive");
+                      }}
+                    >
+                      ARCHIVED · Restore
+                    </button>
                   </div>
-
-                  <div className="header-actions">
-                    {activeThread.turns > 0 && (
-                      <>
-                        <TurnPicker
-                          turns={activeThread.turns}
-                          history={activeThread.history || []}
-                          selectedTurn={selectedTurn}
-                          onSelectTurn={(n) => {
-                            setSelectedTurn(n);
-                            const node = document.getElementById(`turn-${n}`);
-                            if (node) {
-                              stickToBottomRef.current = n === activeThread.turns;
-                              node.scrollIntoView({ behavior: "smooth", block: "start" });
-                              node.classList.remove("is-jumped");
-                              void node.offsetWidth;
-                              node.classList.add("is-jumped");
-                            }
-                          }}
-                        />
-                        <button
-                          type="button"
-                          className="ghost-btn"
-                          style={{ height: 28, fontSize: 12.5 }}
-                          title="Copy full conversation (prompts + responses) as Markdown"
-                          onClick={async () => {
-                            const parts: string[] = [];
-                            if (activeThread.title) parts.push(`# ${activeThread.title}`);
-                            let count = 0;
-                            for (const item of activeThread.history || []) {
-                              if (item.kind === "user" && item.text?.trim()) {
-                                parts.push(`## User\n\n${item.text.trim()}`);
-                                count++;
-                              } else if (item.kind === "turn" && item.text?.trim()) {
-                                parts.push(`## Assistant\n\n${item.text.trim()}`);
-                                count++;
-                              }
-                            }
-                            if (parts.length === 0) {
-                              notify("Nothing to copy yet");
-                              return;
-                            }
-                            await navigator.clipboard.writeText(parts.join("\n\n---\n\n"));
-                            notify(`Copied full conversation (${count} messages)`);
-                          }}
-                        >
-                          Copy
-                        </button>
-                        <button
-                          type="button"
-                          className="ghost-btn"
-                          style={{ height: 28, fontSize: 12.5 }}
-                          title={`Fork this thread at Turn ${targetForkTurn}`}
-                          onClick={async () => {
-                            const forked = await api.forkThread(activeThread.id, targetForkTurn);
-                            setThreads(await api.listThreads());
-                            await openThread(forked.id);
-                            notify(`Forked thread at T${targetForkTurn}`);
-                          }}
-                        >
-                          ⑂ Fork
-                        </button>
-                      </>
-                    )}
-                    <div className="seg" title="Local checkout vs isolated Git worktree">
-                      <button
-                        type="button"
-                        className={activeThread.workspace_mode === "local" ? "is-active" : ""}
-                        onClick={async () => {
-                          await api.patchThread(activeThread.id, { workspace_mode: "local" });
-                          await refreshActiveDetails(activeThread.id);
-                        }}
-                      >
-                        Local
-                      </button>
-                      <button
-                        type="button"
-                        className={activeThread.workspace_mode === "worktree" ? "is-active" : ""}
-                        onClick={async () => {
-                          try {
-                            await api.patchThread(activeThread.id, { workspace_mode: "worktree" });
-                          } catch (err) {
-                            notify(err instanceof Error ? err.message : "Failed creating worktree");
-                          }
-                          await refreshActiveDetails(activeThread.id);
-                        }}
-                      >
-                        Worktree
-                      </button>
-                    </div>
-                  </div>
-                </div>
-                <h1 className="thread-h1">{activeThread.title}</h1>
-                <ThreadFoldersBar
-                  thread={activeThread}
-                  onAddFolder={handleAddThreadFolder}
-                  onToggleAccess={handleToggleThreadFolderAccess}
-                  onRemoveFolder={handleRemoveThreadFolder}
-                />
+                )}
                 <ProjectScriptsBar
                   thread={activeThread}
                   onRunScript={handleRunProjectScript}
@@ -3329,6 +3236,12 @@ export default function App() {
                       </div>
                     )}
 
+                    <ThreadFoldersChips
+                      thread={activeThread}
+                      onToggleAccess={handleToggleThreadFolderAccess}
+                      onRemoveFolder={handleRemoveThreadFolder}
+                    />
+
                     {!cloudStatus?.signed_in && (
                       <div className="signed-out-bar">
                         <span>
@@ -3481,6 +3394,11 @@ export default function App() {
                           {settings?.trust_mode ? <Zap size={12} /> : <Shield size={12} />}
                           <span>{settings?.trust_mode ? "Trust" : "Sandboxed"}</span>
                         </button>
+
+                        <ThreadFoldersTrigger
+                          thread={activeThread}
+                          onAddFolder={handleAddThreadFolder}
+                        />
 
                         {skillsOpen && (
                           <div
@@ -3923,6 +3841,61 @@ export default function App() {
             }}
             onNotify={notify}
             savingsConfig={savingsConfig}
+            selectedTurn={selectedTurn}
+            targetForkTurn={targetForkTurn}
+            turnPickerOpenSignal={turnPickerOpenSignal}
+            onTurnPickerSignalConsumed={consumeTurnPickerSignal}
+            onSelectTurn={(n) => {
+              setSelectedTurn(n);
+              const node = document.getElementById(`turn-${n}`);
+              if (node) {
+                stickToBottomRef.current = n === activeThread.turns;
+                node.scrollIntoView({ behavior: "smooth", block: "start" });
+                node.classList.remove("is-jumped");
+                void node.offsetWidth;
+                node.classList.add("is-jumped");
+              }
+            }}
+            onCopyConversation={async () => {
+              const parts: string[] = [];
+              if (activeThread.title) parts.push(`# ${activeThread.title}`);
+              let count = 0;
+              for (const item of activeThread.history || []) {
+                if (item.kind === "user" && item.text?.trim()) {
+                  parts.push(`## User\n\n${item.text.trim()}`);
+                  count++;
+                } else if (item.kind === "turn" && item.text?.trim()) {
+                  parts.push(`## Assistant\n\n${item.text.trim()}`);
+                  count++;
+                }
+              }
+              if (parts.length === 0) {
+                notify("Nothing to copy yet");
+                return;
+              }
+              await navigator.clipboard.writeText(parts.join("\n\n---\n\n"));
+              notify(`Copied full conversation (${count} messages)`);
+            }}
+            onForkThread={async () => {
+              const forked = await api.forkThread(activeThread.id, targetForkTurn);
+              setThreads(await api.listThreads());
+              await openThread(forked.id);
+              notify(`Forked thread at T${targetForkTurn}`);
+            }}
+            onSwitchWorkspaceMode={async (mode) => {
+              try {
+                await api.patchThread(activeThread.id, { workspace_mode: mode });
+              } catch (err) {
+                notify(err instanceof Error ? err.message : "Failed creating worktree");
+              }
+              await refreshActiveDetails(activeThread.id);
+            }}
+            onRestoreArchived={async () => {
+              await api.patchThread(activeThread.id, { archived: false });
+              setThreads(await api.listThreads());
+              await refreshActiveDetails(activeThread.id);
+              notify("Restored thread from archive");
+            }}
           />
           </>
         )}

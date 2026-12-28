@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Check, ChevronDown, Search, X } from "lucide-react";
 import type { HistoryItem } from "../lib/types";
 
@@ -30,6 +31,8 @@ interface TurnPickerProps {
   history: HistoryItem[];
   selectedTurn: number | null;
   onSelectTurn: (turn: number) => void;
+  openSignal?: number;
+  onOpenSignalConsumed?: () => void;
 }
 
 function fuzzyScore(needle: string, haystack: string): number {
@@ -132,12 +135,22 @@ function buildTurnEntries(turns: number, history: HistoryItem[]): TurnEntry[] {
   return out;
 }
 
-export function TurnPicker({ turns, history, selectedTurn, onSelectTurn }: TurnPickerProps) {
+export function TurnPicker({
+  turns,
+  history,
+  selectedTurn,
+  onSelectTurn,
+  openSignal,
+  onOpenSignalConsumed,
+}: TurnPickerProps) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<TurnFilter>("all");
   const [activeIdx, setActiveIdx] = useState(0);
+  const [menuPos, setMenuPos] = useState<{ top: number; left: number; width: number } | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const entries = useMemo(() => buildTurnEntries(turns, history), [turns, history]);
@@ -231,10 +244,45 @@ export function TurnPicker({ turns, history, selectedTurn, onSelectTurn }: TurnP
   }, [query, filter, open]);
 
   useEffect(() => {
+    if (openSignal && openSignal > 0) {
+      setOpen(true);
+      onOpenSignalConsumed?.();
+    }
+  }, [openSignal, onOpenSignalConsumed]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setMenuPos(null);
+      return;
+    }
+    const updatePos = () => {
+      const btn = triggerRef.current;
+      if (!btn) return;
+      const rect = btn.getBoundingClientRect();
+      const width = Math.min(440, window.innerWidth - 24);
+      const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
+      const top = Math.min(rect.bottom + 6, Math.max(12, window.innerHeight - 280));
+      setMenuPos({ top, left, width });
+    };
+    updatePos();
+    window.addEventListener("resize", updatePos);
+    window.addEventListener("scroll", updatePos, true);
+    return () => {
+      window.removeEventListener("resize", updatePos);
+      window.removeEventListener("scroll", updatePos, true);
+    };
+  }, [open]);
+
+  useEffect(() => {
     if (!open) return;
     requestAnimationFrame(() => inputRef.current?.focus());
     const onDocClick = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        rootRef.current &&
+        !rootRef.current.contains(target) &&
+        (!menuRef.current || !menuRef.current.contains(target))
+      ) {
         setOpen(false);
       }
     };
@@ -275,6 +323,7 @@ export function TurnPicker({ turns, history, selectedTurn, onSelectTurn }: TurnP
   return (
     <div className="turn-picker" ref={rootRef}>
       <button
+        ref={triggerRef}
         type="button"
         className={`flat-select-trigger ${open ? "is-open" : ""}`}
         aria-haspopup="dialog"
@@ -294,8 +343,16 @@ export function TurnPicker({ turns, history, selectedTurn, onSelectTurn }: TurnP
         />
       </button>
 
-      {open && (
-        <div className="turn-menu" role="dialog" aria-label="Search turns">
+      {open &&
+        menuPos &&
+        createPortal(
+          <div
+            ref={menuRef}
+            className="turn-menu is-portal"
+            role="dialog"
+            aria-label="Search turns"
+            style={{ top: menuPos.top, left: menuPos.left, width: menuPos.width }}
+          >
           <div className="turn-search-row">
             <Search size={14} style={{ color: "var(--ink-soft)", flexShrink: 0 }} />
             <input
@@ -394,8 +451,9 @@ export function TurnPicker({ turns, history, selectedTurn, onSelectTurn }: TurnP
               })
             )}
           </div>
-        </div>
-      )}
+        </div>,
+          document.body
+        )}
     </div>
   );
 }

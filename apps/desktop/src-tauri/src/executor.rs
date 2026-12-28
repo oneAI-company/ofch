@@ -391,7 +391,7 @@ pub fn save_uploaded_attachment(
         }
         let meta = fs::metadata(&p).map_err(|e| format!("Cannot read file: {e}"))?;
         if !meta.is_file() {
-            return Err("Dropped item is a folder — use '+ Add folder' to attach folders".into());
+            return Err("Dropped item is a folder — use the 'Folder' button in the composer to attach folders".into());
         }
         if meta.len() as usize > MAX_UPLOAD_FILE_BYTES {
             return Err(format!("File exceeds {} MB limit", MAX_UPLOAD_FILE_BYTES / (1024 * 1024)));
