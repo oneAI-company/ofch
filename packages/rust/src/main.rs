@@ -1294,6 +1294,7 @@ fn ctrl_c_flag() -> Arc<AtomicBool> {
         thread::spawn(move || {
             for _ in signals.forever() {
                 if flag.swap(true, Ordering::Relaxed) {
+                    ui::restore_terminal_on_exit();
                     sandbox::clean_up();
                     process::exit(Outcome::Cancelled.exit_code());
                 }
@@ -2550,10 +2551,35 @@ fn saved_theme() -> Theme {
     find_theme(&name)
 }
 
+fn install_terminal_cleanup_hooks() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        ui::restore_terminal_on_exit();
+        prev(info);
+    }));
+
+    #[cfg(unix)]
+    if let Ok(mut signals) = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+    ]) {
+        thread::spawn(move || {
+            if let Some(sig) = signals.forever().next() {
+                ui::restore_terminal_on_exit();
+                sandbox::clean_up();
+                process::exit(128 + sig);
+            }
+        });
+    }
+}
+
 fn main() {
+    ui::sanitize_tty();
+    install_terminal_cleanup_hooks();
     let args: Vec<String> = env::args().skip(1).collect();
     update::start(&args);
     let code = run_cli(args);
+    ui::restore_terminal_on_exit();
     sandbox::clean_up();
     update::show(&saved_theme(), false);
     if code != 0 {
