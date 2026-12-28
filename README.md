@@ -1,6 +1,6 @@
 <div align="center">
 
-# One Fucking Cheap Harness (`ofch`)
+# OFCH (`ofch`)
 
 **Cut your AI coding bill by 56% on Claude Opus 5.5 and 79% on Gemini 4.**<br/>
 Open-source MIT clients (macOS Desktop, 2.8 MB Rust CLI & Mobile) powered by One AI Company's hosted optimization engine (**from $49.99/seat/mo · Pure BYOK · Zero Token Markup · Zero Prompt Retention**).
@@ -24,7 +24,7 @@ Open-source MIT clients (macOS Desktop, 2.8 MB Rust CLI & Mobile) powered by One
 </p>
 
 <p>
-  <a href="https://github.com/oneAI-company/ofch/releases/latest/download/One-Fucking-Cheap-Harness-aarch64.dmg"><strong>Download macOS App (.dmg)</strong></a>
+  <a href="https://github.com/oneAI-company/ofch/releases/latest/download/OFCH-aarch64.dmg"><strong>Download macOS App (.dmg)</strong></a>
   &nbsp;·&nbsp;
   <a href="#install"><strong>Install Rust CLI</strong></a>
   &nbsp;·&nbsp;
@@ -35,7 +35,7 @@ Open-source MIT clients (macOS Desktop, 2.8 MB Rust CLI & Mobile) powered by One
 
 <br/>
 
-<img src="docs/screenshots/desktop-workbench.webp" alt="One Fucking Cheap Harness macOS Desktop Workbench with isolated Git worktrees, live per-turn cost savings, and rendered Mermaid architecture diagram" width="100%" />
+<img src="docs/screenshots/desktop-workbench.webp" alt="OFCH macOS Desktop Workbench with isolated Git worktrees, live per-turn cost savings, and rendered Mermaid architecture diagram" width="100%" />
 
 </div>
 
@@ -88,8 +88,8 @@ Measured on identical frontier models across all 89 official Terminal-Bench 2.1 
 
 Download the Apple-notarized installer directly from [GitHub Releases](https://github.com/oneAI-company/ofch/releases/latest):
 
-- **[Download `One-Fucking-Cheap-Harness-aarch64.dmg`](https://github.com/oneAI-company/ofch/releases/latest/download/One-Fucking-Cheap-Harness-aarch64.dmg)**
-- Drag **One Fucking Cheap Harness.app** to **Applications**, open it, and sign in with GitHub, Google, or Corporate SSO.
+- **[Download `OFCH-aarch64.dmg`](https://github.com/oneAI-company/ofch/releases/latest/download/OFCH-aarch64.dmg)**
+- Drag **OFCH.app** to **Applications**, open it, and sign in with GitHub, Google, or Corporate SSO.
 
 ### 2. Native Rust CLI (`2.8 MB` · `17ms` startup)
 
@@ -326,7 +326,7 @@ Developers live in their tools—so OFCH lets you tune everything from quick col
 
 ## Two Ways to Cut Token Spend (Both Included in One Seat)
 
-| | **One AI Company Gateway** *(2-min drop-in)* | **One Fucking Cheap Harness** *(Native App & CLI)* |
+| | **One AI Company Gateway** *(2-min drop-in)* | **OFCH** *(Native App & CLI)* |
 | :--- | :--- | :--- |
 | **Best for** | Keeping **Claude Code, Codex CLI, Antigravity CLI, Cursor, Cline, or Aider** | Eliminating client system-prompt bloat completely |
 | **Setup** | Point `base_url` to Gateway + scoped `oneai_gw_*` key | Install macOS `.dmg`, Rust CLI, or Mobile companion |
@@ -346,7 +346,7 @@ ofch/
 │   ├── npm/                # `@oneai-company/ofch`: starts the native CLI
 │   └── python/             # `ofch` on PyPI: starts the native CLI
 ├── apps/
-│   ├── desktop/            # macOS Tauri v2 + React Desktop App (`One Fucking Cheap Harness.app`)
+│   ├── desktop/            # macOS Tauri v2 + React Desktop App (`OFCH.app`)
 │   └── mobile/             # Flutter iOS & Android Companion App + Hands-Free Voice Director
 └── scripts/
     ├── install.sh          # One-line POSIX CLI installer

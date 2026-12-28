@@ -202,6 +202,13 @@ mod tests {
     fn test_macos_bundle_root_extracts_app_bundle() {
         assert_eq!(
             macos_bundle_root(Path::new(
+                "/Applications/OFCH.app/Contents/MacOS/oneai-harness"
+            )),
+            Some(PathBuf::from("/Applications/OFCH.app"))
+        );
+        // Legacy pre-rename installs must still resolve cleanly for in-place auto-updates.
+        assert_eq!(
+            macos_bundle_root(Path::new(
                 "/Applications/One Fucking Cheap Harness.app/Contents/MacOS/oneai-harness"
             )),
             Some(PathBuf::from("/Applications/One Fucking Cheap Harness.app"))
@@ -218,7 +225,7 @@ mod tests {
         );
         assert_eq!(
             macos_bundle_root(Path::new(
-                "/Applications/One Fucking Cheap Harness.app/Contents/Resources/helper"
+                "/Applications/OFCH.app/Contents/Resources/helper"
             )),
             None
         );
@@ -227,7 +234,7 @@ mod tests {
     #[test]
     fn test_filter_relaunch_args_drops_macos_psn() {
         let args = vec![
-            OsString::from("/Applications/One Fucking Cheap Harness.app/Contents/MacOS/oneai-harness"),
+            OsString::from("/Applications/OFCH.app/Contents/MacOS/oneai-harness"),
             OsString::from("-psn_0_123456"),
             OsString::from("--profile"),
             OsString::from("work"),
@@ -254,7 +261,7 @@ mod tests {
 
         let stub_open = tmp.join("stub-open.sh");
         let log_file = tmp.join("open-args.txt");
-        let bundle = tmp.join("One Fucking Cheap Harness.app");
+        let bundle = tmp.join("OFCH Desktop.app");
         fs::create_dir_all(&bundle).unwrap();
 
         // Record each invocation's timestamp and arguments; verify target PID is already gone.
@@ -309,7 +316,7 @@ mod tests {
 
         let stub_open = tmp.join("stub-open.sh");
         let log_file = tmp.join("open-calls.txt");
-        let bundle = tmp.join("One Fucking Cheap Harness.app");
+        let bundle = tmp.join("OFCH.app");
         fs::create_dir_all(&bundle).unwrap();
 
         // Fail the first call (plain `open`), succeed on the fallback (`open -n`).
@@ -341,9 +348,9 @@ mod tests {
 
         let lines: Vec<&str> = content.lines().collect();
         assert_eq!(lines.len(), 2, "expected plain open + fallback open -n: {content}");
-        assert!(lines[0].contains("One Fucking Cheap Harness.app --args --flag value"));
+        assert!(lines[0].contains("OFCH.app --args --flag value"));
         assert!(!lines[0].contains(" -g "));
-        assert!(lines[1].contains("-n ") && lines[1].contains("One Fucking Cheap Harness.app --args --flag value"));
+        assert!(lines[1].contains("-n ") && lines[1].contains("OFCH.app --args --flag value"));
         assert!(!lines[1].contains(" -g "));
 
         let _ = fs::remove_dir_all(&tmp);

@@ -6,7 +6,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 OUT_DIR="${1:-$ROOT_DIR/docs/screenshots}"
-APP_BIN="$ROOT_DIR/target/release/bundle/macos/One Fucking Cheap Harness.app/Contents/MacOS/oneai-harness"
+APP_BIN="$ROOT_DIR/target/release/bundle/macos/OFCH.app/Contents/MacOS/oneai-harness"
 DEMO_HOME="/tmp/ofch-demo-home"
 
 mkdir -p "$OUT_DIR"
@@ -55,7 +55,7 @@ APP_PID=$!
 sleep 3.5
 
 echo "3. Capturing Desktop Onboarding screen..."
-capture_window "Harness" "$OUT_DIR/desktop-onboarding.png"
+capture_window "OFCH" "$OUT_DIR/desktop-onboarding.png"
 
 echo "4. Entering Preview mode and capturing Desktop Workbench (with live Mermaid artifact)..."
 python3 - "$OUT_DIR/desktop-workbench.png" <<'PY'
@@ -67,7 +67,8 @@ time.sleep(0.3)
 wins = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID)
 b = wid = None
 for w in wins:
-    if "Harness" in (w.get("kCGWindowOwnerName") or "") and float((w.get("kCGWindowBounds") or {}).get("Width", 0)) > 500:
+    owner = (w.get("kCGWindowOwnerName") or "")
+    if ("OFCH" in owner or "oneai-harness" in owner.lower()) and float((w.get("kCGWindowBounds") or {}).get("Width", 0)) > 500:
         b, wid = w["kCGWindowBounds"], w["kCGWindowNumber"]
         break
 if b and wid:

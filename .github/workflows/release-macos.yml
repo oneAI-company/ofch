@@ -87,6 +87,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           BUNDLE=../../target/aarch64-apple-darwin/release/bundle
-          cp "$BUNDLE"/dmg/*.dmg "$RUNNER_TEMP/One-Fucking-Cheap-Harness-aarch64.dmg"
-          gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/One-Fucking-Cheap-Harness-aarch64.dmg" \
+          cp "$BUNDLE"/dmg/*.dmg "$RUNNER_TEMP/OFCH-aarch64.dmg"
+          gh release upload "$GITHUB_REF_NAME" "$RUNNER_TEMP/OFCH-aarch64.dmg" \
             "$BUNDLE"/updater/*.app.tar.gz "$BUNDLE"/updater/desktop.json --clobber

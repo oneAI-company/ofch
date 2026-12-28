@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "One Fucking Cheap Harness",
+  "productName": "OFCH",
   "version": "0.7.0",
   "identifier": "company.oneai.harness",
   "build": {
@@ -13,7 +13,7 @@
     "withGlobalTauri": false,
     "windows": [
       {
-        "title": "One Fucking Cheap Harness",
+        "title": "OFCH",
         "width": 1440,
         "height": 900,
         "minWidth": 980,

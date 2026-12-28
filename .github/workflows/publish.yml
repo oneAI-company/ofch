@@ -225,7 +225,7 @@ jobs:
           mkdir files && cd files
           gh release download "$GITHUB_REF_NAME"
           rm -f SHA256SUMS.txt
-          for f in One-Fucking-Cheap-Harness-aarch64.dmg ofch-desktop-aarch64.app.tar.gz desktop.json \
+          for f in OFCH-aarch64.dmg ofch-desktop-aarch64.app.tar.gz desktop.json \
             ofch-aarch64-apple-darwin.tar.gz ofch-x86_64-apple-darwin.tar.gz ofch-x86_64-unknown-linux-gnu.tar.gz \
             ofch-aarch64-unknown-linux-gnu.tar.gz; do
             [ -s "$f" ] || { echo "Missing download: $f" >&2; exit 1; }
