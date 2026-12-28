@@ -1,9 +1,29 @@
-import { useEffect, useId, useMemo, useState } from "react";
+import { memo, useEffect, useId, useMemo, useState } from "react";
 import { Check, Code2, Copy, ExternalLink, Eye, FileText, Trash2 } from "lucide-react";
 import { api, openExternalUrl } from "../lib/api";
 import { THEME_CHANGE_EVENT } from "../lib/themes";
 import type { ArtifactDetail, ArtifactMeta } from "../lib/types";
 import { Markdown } from "./Markdown";
+
+const MAX_CACHED_ARTIFACTS = 16;
+const ARTIFACT_DETAIL_CACHE = new Map<string, ArtifactDetail>();
+
+function getCachedArtifactDetail(key: string): ArtifactDetail | undefined {
+  const hit = ARTIFACT_DETAIL_CACHE.get(key);
+  if (!hit) return undefined;
+  ARTIFACT_DETAIL_CACHE.delete(key);
+  ARTIFACT_DETAIL_CACHE.set(key, hit);
+  return hit;
+}
+
+function setCachedArtifactDetail(key: string, detail: ArtifactDetail): void {
+  ARTIFACT_DETAIL_CACHE.delete(key);
+  ARTIFACT_DETAIL_CACHE.set(key, detail);
+  if (ARTIFACT_DETAIL_CACHE.size > MAX_CACHED_ARTIFACTS) {
+    const oldest = ARTIFACT_DETAIL_CACHE.keys().next().value;
+    if (oldest !== undefined) ARTIFACT_DETAIL_CACHE.delete(oldest);
+  }
+}
 
 interface ArtifactsPaneProps {
   threadId: string;
@@ -118,7 +138,7 @@ function parseCsvRows(text: string): string[][] {
   return rows.slice(0, 200);
 }
 
-export function ArtifactsPane({
+export const ArtifactsPane = memo(function ArtifactsPane({
   threadId,
   artifacts,
   selectedName,
@@ -135,21 +155,29 @@ export function ArtifactsPane({
   const [viewMode, setViewMode] = useState<"preview" | "source">("preview");
   const [copied, setCopied] = useState(false);
 
-  // Reset version selector when switching artifact or when a newer revision lands
+  // Reset version selector when switching thread, artifact, or when a newer revision lands
   useEffect(() => {
     setSelectedVersion(undefined);
     setViewMode("preview");
-  }, [activeName, activeMeta?.current_version]);
+  }, [threadId, activeName, activeMeta?.current_version]);
 
   useEffect(() => {
     if (!activeName) {
       setDetail(null);
       return;
     }
+    const verKey = selectedVersion ?? activeMeta?.current_version ?? "latest";
+    const cacheKey = `${threadId}:${activeName}:${verKey}:${activeMeta?.updated_at ?? ""}`;
+    const cached = getCachedArtifactDetail(cacheKey);
+    if (cached) {
+      setDetail(cached);
+      return;
+    }
     let cancelled = false;
     api
       .getArtifact(threadId, activeName, selectedVersion)
       .then((res) => {
+        setCachedArtifactDetail(cacheKey, res);
         if (!cancelled) setDetail(res);
       })
       .catch(() => {
@@ -158,7 +186,7 @@ export function ArtifactsPane({
     return () => {
       cancelled = true;
     };
-  }, [threadId, activeName, selectedVersion, activeMeta?.updated_at]);
+  }, [threadId, activeName, selectedVersion, activeMeta?.current_version, activeMeta?.updated_at]);
 
   const csvRows = useMemo(
     () => (detail?.kind === "csv" ? parseCsvRows(detail.content) : []),
@@ -375,4 +403,4 @@ export function ArtifactsPane({
       </div>
     </div>
   );
-}
+});

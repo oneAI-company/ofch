@@ -20,7 +20,7 @@ use crate::git_ops::{
     commit_all, create_worktree, get_repo_info, get_workspace_diff, has_commits, is_git_repo,
     list_sibling_directories, push_and_open_pr, run_local_shell, sync_local_checkout_to_default_branch,
 };
-use crate::models::{model_catalog, DEFAULT_CLOUD_URL, DEFAULT_FALLBACK_MODEL};
+use crate::models::{model_catalog, SkillMeta, DEFAULT_CLOUD_URL, DEFAULT_FALLBACK_MODEL};
 use crate::remote::{
     detect_host_name, ensure_persistent_host_id, list_paired_devices, revoke_paired_device, start_pairing,
     RemoteBridge,
@@ -71,6 +71,45 @@ const ALLOWED_ORIGINS: &[&str] = &[
 ];
 
 const PROJECT_GIT_CACHE_TTL: Duration = Duration::from_secs(30);
+const SKILLS_CACHE_TTL: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Copy, Default)]
+pub struct ThreadEnrichOptions {
+    pub compact_tools: bool,
+    pub include_thoughts: bool,
+    pub include_artifacts: bool,
+}
+
+fn compact_history_for_stream(history: &mut Value, include_thoughts: bool) {
+    let Some(items) = history.as_array_mut() else {
+        return;
+    };
+    for item in items.iter_mut() {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        if obj.get("kind").and_then(|v| v.as_str()) != Some("turn") {
+            continue;
+        }
+        if !include_thoughts {
+            obj.remove("thoughts");
+        }
+        if let Some(tools) = obj.get_mut("tools").and_then(|v| v.as_array_mut()) {
+            for tool in tools.iter_mut() {
+                if let Some(tobj) = tool.as_object_mut() {
+                    tobj.remove("output");
+                    tobj.remove("image_data_url");
+                    if let Some(cmd) = tobj.get("cmd").and_then(|v| v.as_str()) {
+                        if cmd.len() > 240 {
+                            let short: String = cmd.chars().take(240).collect();
+                            tobj.insert("cmd".into(), Value::String(short));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 pub struct AppState {
     pub store: DeskStore,
@@ -83,6 +122,7 @@ pub struct AppState {
     pub followups: Mutex<HashMap<String, VecDeque<String>>>,
     pub cached_models: Mutex<Option<(Instant, Value)>>,
     pub project_git_cache: Mutex<HashMap<String, (Instant, Value)>>,
+    pub skills_cache: Mutex<HashMap<(PathBuf, Option<std::ffi::OsString>), (Instant, Vec<SkillMeta>)>>,
     pub project_git_refresh_in_flight: AtomicBool,
     pub ipc_token: String,
     pub daemon_url: String,
@@ -116,6 +156,7 @@ impl AppState {
             followups: Mutex::new(HashMap::new()),
             cached_models: Mutex::new(None),
             project_git_cache: Mutex::new(HashMap::new()),
+            skills_cache: Mutex::new(HashMap::new()),
             project_git_refresh_in_flight: AtomicBool::new(false),
             ipc_token,
             daemon_url,
@@ -305,10 +346,37 @@ impl AppState {
         }
     }
 
-    fn enrich_thread(&self, mut thread: Value) -> Value {
+    fn discover_skills_cached(&self, ws: &Path, force_refresh: bool) -> Vec<SkillMeta> {
+        let canon_ws = fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
+        let key = (canon_ws.clone(), std::env::var_os("HOME"));
+        if !force_refresh {
+            if let Ok(cache) = self.skills_cache.lock() {
+                if let Some((ts, ref items)) = cache.get(&key) {
+                    if Instant::now().duration_since(*ts) < SKILLS_CACHE_TTL {
+                        return items.clone();
+                    }
+                }
+            }
+        }
+        let fresh = discover_skills(&self.store.data_dir, Some(&canon_ws));
+        if let Ok(mut cache) = self.skills_cache.lock() {
+            cache.insert(key, (Instant::now(), fresh.clone()));
+        }
+        fresh
+    }
+
+    fn enrich_thread(&self, thread: Value) -> Value {
+        self.enrich_thread_with_opts(thread, ThreadEnrichOptions::default())
+    }
+
+    fn enrich_thread_with_opts(&self, mut thread: Value, opts: ThreadEnrichOptions) -> Value {
         let tid = thread.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let sess = self.store.session_dir_for(&tid);
-        let history = safe_read_json_inside(&sess, &sess.join("ui_history.json"), json!([]));
+        let mut history = safe_read_json_inside(&sess, &sess.join("ui_history.json"), json!([]));
+        if opts.compact_tools {
+            compact_history_for_stream(&mut history, opts.include_thoughts);
+            thread["history_compact"] = json!(true);
+        }
         let steps = read_plan_steps(&sess);
         let pending_approval = read_pending_host_approval(&self.store.data_dir, &tid);
         let pending_shell = read_pending_shell_events(&sess);
@@ -365,6 +433,10 @@ impl AppState {
         thread["pending_approval"] = pending_approval.unwrap_or(Value::Null);
         thread["pending_shell_events"] = Value::Array(pending_shell);
         thread["history"] = if history.is_array() { history } else { json!([]) };
+        if opts.include_artifacts {
+            let (artifacts, _) = sync_artifacts(&sess);
+            thread["artifacts"] = Value::Array(artifacts);
+        }
         thread
     }
 }
@@ -613,7 +685,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             header::HeaderName::from_static("x-oneai-timer-token"),
             header::HeaderName::from_static("x-oneai-theme-token"),
         ])
-        .allow_credentials(true);
+        .allow_credentials(true)
+        .max_age(Duration::from_secs(600));
 
     Router::new()
         .route("/api/health", get(h_health))
@@ -779,39 +852,68 @@ async fn h_bootstrap(
     State(state): State<Arc<AppState>>,
     Query(q): Query<BootstrapQuery>,
 ) -> Json<Value> {
-    let health = state.health_payload();
-    let settings = Value::Object(state.store.get_settings(true));
-    let models = state.cached_models_or_default();
-    let (projects, needs_git_refresh) = state.list_projects_fast();
-    if needs_git_refresh {
-        spawn_project_git_refresh(state.clone());
-    }
-    let threads = state.list_threads_summary();
+    let st_bg = state.clone();
     let preferred_id = q
         .thread_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let chosen_raw = preferred_id
-        .and_then(|pid| threads.iter().find(|t| t.get("id").and_then(|v| v.as_str()) == Some(pid)))
-        .or_else(|| {
-            threads
-                .iter()
-                .find(|t| !t.get("archived").and_then(|v| v.as_bool()).unwrap_or(false))
-        })
-        .or_else(|| threads.first())
-        .cloned();
-    let active_thread = chosen_raw
-        .map(|t| state.enrich_thread(t))
-        .unwrap_or(Value::Null);
-    Json(json!({
-        "health": health,
-        "settings": settings,
-        "models": models,
-        "projects": projects,
-        "threads": threads,
-        "active_thread": active_thread,
-    }))
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let (payload, needs_git_refresh) = tokio::task::spawn_blocking(move || {
+        let health = st_bg.health_payload();
+        let settings_map = st_bg.store.get_settings(true);
+        let show_tool_turns = settings_map
+            .get("show_tool_turns")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let show_reasoning = settings_map
+            .get("show_reasoning")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let settings = Value::Object(settings_map);
+        let models = st_bg.cached_models_or_default();
+        let (projects, needs_git_refresh) = st_bg.list_projects_fast();
+        let threads = st_bg.list_threads_summary();
+        let chosen_raw = preferred_id
+            .as_deref()
+            .and_then(|pid| threads.iter().find(|t| t.get("id").and_then(|v| v.as_str()) == Some(pid)))
+            .or_else(|| {
+                threads
+                    .iter()
+                    .find(|t| !t.get("archived").and_then(|v| v.as_bool()).unwrap_or(false))
+            })
+            .or_else(|| threads.first())
+            .cloned();
+        let active_thread = chosen_raw
+            .map(|t| {
+                st_bg.enrich_thread_with_opts(
+                    t,
+                    ThreadEnrichOptions {
+                        compact_tools: !show_tool_turns,
+                        include_thoughts: show_reasoning,
+                        include_artifacts: true,
+                    },
+                )
+            })
+            .unwrap_or(Value::Null);
+        (
+            json!({
+                "health": health,
+                "settings": settings,
+                "models": models,
+                "projects": projects,
+                "threads": threads,
+                "active_thread": active_thread,
+            }),
+            needs_git_refresh,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| (json!({}), false));
+    if needs_git_refresh {
+        spawn_project_git_refresh(state);
+    }
+    Json(payload)
 }
 
 async fn h_models(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -2118,9 +2220,59 @@ async fn h_create_thread(State(state): State<Arc<AppState>>, Json(req): Json<Thr
     Json(state.enrich_thread(saved)).into_response()
 }
 
-async fn h_get_thread(State(state): State<Arc<AppState>>, AxPath(thread_id): AxPath<String>) -> Response {
-    match state.store.get_thread(&thread_id) {
-        Some(t) => Json(state.enrich_thread(t)).into_response(),
+fn de_query_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" | "" => Ok(false),
+        other => Err(serde::de::Error::custom(format!("invalid boolean query value: {other}"))),
+    }
+}
+
+#[derive(Deserialize)]
+struct GetThreadQuery {
+    #[serde(default, deserialize_with = "de_query_bool")]
+    compact: bool,
+    #[serde(default = "default_true", deserialize_with = "de_query_bool")]
+    include_thoughts: bool,
+    #[serde(default, deserialize_with = "de_query_bool")]
+    include_artifacts: bool,
+}
+
+impl Default for GetThreadQuery {
+    fn default() -> Self {
+        Self {
+            compact: false,
+            include_thoughts: true,
+            include_artifacts: false,
+        }
+    }
+}
+
+async fn h_get_thread(
+    State(state): State<Arc<AppState>>,
+    AxPath(thread_id): AxPath<String>,
+    Query(q): Query<GetThreadQuery>,
+) -> Response {
+    let opts = ThreadEnrichOptions {
+        compact_tools: q.compact,
+        include_thoughts: q.include_thoughts,
+        include_artifacts: q.include_artifacts,
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        state
+            .store
+            .get_thread(&thread_id)
+            .map(|t| state.enrich_thread_with_opts(t, opts))
+    })
+    .await
+    .ok()
+    .flatten();
+    match res {
+        Some(t) => Json(t).into_response(),
         None => err_resp(StatusCode::NOT_FOUND, "Thread not found"),
     }
 }
@@ -3760,10 +3912,17 @@ async fn h_thread_pr(
 }
 
 async fn h_get_transcript(State(state): State<Arc<AppState>>, AxPath(thread_id): AxPath<String>) -> Response {
-    if state.store.get_thread(&thread_id).is_none() {
-        return err_resp(StatusCode::NOT_FOUND, "Thread not found");
+    let res = tokio::task::spawn_blocking(move || {
+        state.store.get_thread(&thread_id)?;
+        Some(summarize_transcript(&state.store.session_dir_for(&thread_id)))
+    })
+    .await
+    .ok()
+    .flatten();
+    match res {
+        Some(entries) => Json(json!({ "entries": entries })).into_response(),
+        None => err_resp(StatusCode::NOT_FOUND, "Thread not found"),
     }
-    Json(json!({ "entries": summarize_transcript(&state.store.session_dir_for(&thread_id)) })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -3792,33 +3951,52 @@ async fn h_rollback_transcript(State(state): State<Arc<AppState>>, AxPath(thread
     Json(json!({ "entries": rollback_transcript(&state.store.session_dir_for(&thread_id)) })).into_response()
 }
 
-async fn h_thread_skills(State(state): State<Arc<AppState>>, AxPath(thread_id): AxPath<String>) -> Response {
-    let Some(t) = state.store.get_thread(&thread_id) else {
-        return err_resp(StatusCode::NOT_FOUND, "Thread not found");
-    };
-    let loaded: HashSet<String> = t
-        .get("skills_loaded")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-        .unwrap_or_default();
-    let ws = PathBuf::from(t.get("workspace_path").and_then(|v| v.as_str()).unwrap_or("."));
-    let items: Vec<Value> = discover_skills(&state.store.data_dir, Some(&ws))
-        .into_iter()
-        .map(|s| {
-            let is_loaded = loaded.contains(&s.name);
-            json!({
-                "name": s.name,
-                "description": s.description,
-                "path": s.path,
-                "source": s.source,
-                "scope": s.scope,
-                "user_invocable": s.user_invocable,
-                "user_invocation_only": s.user_invocation_only,
-                "loaded": is_loaded,
+#[derive(Deserialize, Default)]
+struct SkillsQuery {
+    #[serde(default, deserialize_with = "de_query_bool")]
+    refresh: bool,
+}
+
+async fn h_thread_skills(
+    State(state): State<Arc<AppState>>,
+    AxPath(thread_id): AxPath<String>,
+    Query(q): Query<SkillsQuery>,
+) -> Response {
+    let force_refresh = q.refresh;
+    let res = tokio::task::spawn_blocking(move || {
+        let t = state.store.get_thread(&thread_id)?;
+        let loaded: HashSet<String> = t
+            .get("skills_loaded")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let ws = PathBuf::from(t.get("workspace_path").and_then(|v| v.as_str()).unwrap_or("."));
+        let items: Vec<Value> = state
+            .discover_skills_cached(&ws, force_refresh)
+            .into_iter()
+            .map(|s| {
+                let is_loaded = loaded.contains(&s.name);
+                json!({
+                    "name": s.name,
+                    "description": s.description,
+                    "path": s.path,
+                    "source": s.source,
+                    "scope": s.scope,
+                    "user_invocable": s.user_invocable,
+                    "user_invocation_only": s.user_invocation_only,
+                    "loaded": is_loaded,
+                })
             })
-        })
-        .collect();
-    Json(Value::Array(items)).into_response()
+            .collect();
+        Some(items)
+    })
+    .await
+    .ok()
+    .flatten();
+    match res {
+        Some(items) => Json(Value::Array(items)).into_response(),
+        None => err_resp(StatusCode::NOT_FOUND, "Thread not found"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -3836,94 +4014,102 @@ async fn h_thread_terminal(
     AxPath(thread_id): AxPath<String>,
     Query(q): Query<TerminalQuery>,
 ) -> Response {
-    let Some(t) = state.store.get_thread(&thread_id) else {
-        return err_resp(StatusCode::NOT_FOUND, "Thread not found");
-    };
-    let sess = state.store.session_dir_for(&thread_id);
-    let sess_is_symlink = fs::symlink_metadata(&sess)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(true);
-    let sess_root = if sess_is_symlink {
-        sess.clone()
-    } else {
-        fs::canonicalize(&sess).unwrap_or_else(|_| sess.clone())
-    };
-    let read_sess_file = |name: &str| -> Option<String> {
-        if sess_is_symlink {
-            return None;
-        }
-        let p = sess.join(name);
-        if fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
-            return None;
-        }
-        let mut f = open_inside(&sess_root, &p, fs::OpenOptions::new().read(true)).ok()?;
-        let mut buf = String::new();
-        f.read_to_string(&mut buf).ok()?;
-        Some(buf)
-    };
-    let text = match q.tab.as_str() {
-        "shell" => {
-            if let Some(s) = read_sess_file("shell.log") {
-                s.chars().rev().take(24000).collect::<String>().chars().rev().collect()
-            } else {
-                format!(
-                    "# Local shell in {}\n# Click ▶ Run on any code block or type a command below.",
-                    t.get("workspace_path").and_then(|v| v.as_str()).unwrap_or(".")
-                )
+    let tab = q.tab;
+    let res = tokio::task::spawn_blocking(move || {
+        let t = state.store.get_thread(&thread_id)?;
+        let sess = state.store.session_dir_for(&thread_id);
+        let sess_is_symlink = fs::symlink_metadata(&sess)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true);
+        let sess_root = if sess_is_symlink {
+            sess.clone()
+        } else {
+            fs::canonicalize(&sess).unwrap_or_else(|_| sess.clone())
+        };
+        let read_sess_file = |name: &str| -> Option<String> {
+            if sess_is_symlink {
+                return None;
             }
-        }
-        "logs" => {
-            let ldir = sess.join("logs");
-            let ldir_safe = !sess_is_symlink
-                && fs::symlink_metadata(&ldir)
-                    .map(|m| !m.file_type().is_symlink() && m.is_dir())
-                    .unwrap_or(false);
-            let mut names: Vec<String> = if ldir_safe {
-                fs::read_dir(&ldir)
-                    .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            names.sort();
-            if names.is_empty() {
-                "session/logs/\n  (empty)".into()
-            } else {
-                format!("session/logs/\n{}", names.into_iter().map(|n| format!("  {n}")).collect::<Vec<_>>().join("\n"))
+            let p = sess.join(name);
+            if fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                return None;
             }
-        }
-        "events" => read_sess_file("events.jsonl")
-            .map(|s| s.chars().rev().take(12000).collect::<String>().chars().rev().collect())
-            .unwrap_or_else(|| "(no events yet)".into()),
-        _ => {
-            let mut lines = Vec::new();
-            let parsed_hist = read_sess_file("ui_history.json")
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .unwrap_or_else(|| json!([]));
-            if let Value::Array(hist) = parsed_hist {
-                for item in hist {
-                    if item.get("kind").and_then(|v| v.as_str()) == Some("turn") {
-                        if let Some(tools) = item.get("tools").and_then(|v| v.as_array()) {
-                            for tool in tools {
-                                lines.push(format!("$ {}", tool.get("cmd").and_then(|v| v.as_str()).unwrap_or("")));
-                                if let Some(out) = tool.get("output").and_then(|v| v.as_str()) {
-                                    if !out.is_empty() {
-                                        lines.push(out.chars().take(1200).collect());
+            let mut f = open_inside(&sess_root, &p, fs::OpenOptions::new().read(true)).ok()?;
+            let mut buf = String::new();
+            f.read_to_string(&mut buf).ok()?;
+            Some(buf)
+        };
+        let text = match tab.as_str() {
+            "shell" => {
+                if let Some(s) = read_sess_file("shell.log") {
+                    s.chars().rev().take(24000).collect::<String>().chars().rev().collect()
+                } else {
+                    format!(
+                        "# Local shell in {}\n# Click ▶ Run on any code block or type a command below.",
+                        t.get("workspace_path").and_then(|v| v.as_str()).unwrap_or(".")
+                    )
+                }
+            }
+            "logs" => {
+                let ldir = sess.join("logs");
+                let ldir_safe = !sess_is_symlink
+                    && fs::symlink_metadata(&ldir)
+                        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                        .unwrap_or(false);
+                let mut names: Vec<String> = if ldir_safe {
+                    fs::read_dir(&ldir)
+                        .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                names.sort();
+                if names.is_empty() {
+                    "session/logs/\n  (empty)".into()
+                } else {
+                    format!("session/logs/\n{}", names.into_iter().map(|n| format!("  {n}")).collect::<Vec<_>>().join("\n"))
+                }
+            }
+            "events" => read_sess_file("events.jsonl")
+                .map(|s| s.chars().rev().take(12000).collect::<String>().chars().rev().collect())
+                .unwrap_or_else(|| "(no events yet)".into()),
+            _ => {
+                let mut lines = Vec::new();
+                let parsed_hist = read_sess_file("ui_history.json")
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .unwrap_or_else(|| json!([]));
+                if let Value::Array(hist) = parsed_hist {
+                    for item in hist {
+                        if item.get("kind").and_then(|v| v.as_str()) == Some("turn") {
+                            if let Some(tools) = item.get("tools").and_then(|v| v.as_array()) {
+                                for tool in tools {
+                                    lines.push(format!("$ {}", tool.get("cmd").and_then(|v| v.as_str()).unwrap_or("")));
+                                    if let Some(out) = tool.get("output").and_then(|v| v.as_str()) {
+                                        if !out.is_empty() {
+                                            lines.push(out.chars().take(1200).collect());
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+                if lines.is_empty() {
+                    "$ # Waiting for first bash command…".into()
+                } else {
+                    lines.join("\n")
+                }
             }
-            if lines.is_empty() {
-                "$ # Waiting for first bash command…".into()
-            } else {
-                lines.join("\n")
-            }
-        }
-    };
-    Json(json!({ "text": text })).into_response()
+        };
+        Some(text)
+    })
+    .await
+    .ok()
+    .flatten();
+    match res {
+        Some(text) => Json(json!({ "text": text })).into_response(),
+        None => err_resp(StatusCode::NOT_FOUND, "Thread not found"),
+    }
 }
 
 #[derive(Deserialize)]
@@ -3964,11 +4150,18 @@ async fn h_clear_pending_shell(
 }
 
 async fn h_list_artifacts(State(state): State<Arc<AppState>>, AxPath(thread_id): AxPath<String>) -> Response {
-    if state.store.get_thread(&thread_id).is_none() {
-        return err_resp(StatusCode::NOT_FOUND, "Thread not found");
+    let res = tokio::task::spawn_blocking(move || {
+        state.store.get_thread(&thread_id)?;
+        let (items, _) = sync_artifacts(&state.store.session_dir_for(&thread_id));
+        Some(items)
+    })
+    .await
+    .ok()
+    .flatten();
+    match res {
+        Some(items) => Json(json!({ "artifacts": items })).into_response(),
+        None => err_resp(StatusCode::NOT_FOUND, "Thread not found"),
     }
-    let (items, _) = sync_artifacts(&state.store.session_dir_for(&thread_id));
-    Json(json!({ "artifacts": items })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -3982,12 +4175,18 @@ async fn h_get_artifact(
     AxPath(thread_id): AxPath<String>,
     Query(q): Query<ArtifactQuery>,
 ) -> Response {
-    if state.store.get_thread(&thread_id).is_none() {
-        return err_resp(StatusCode::NOT_FOUND, "Thread not found");
-    }
-    match read_artifact(&state.store.session_dir_for(&thread_id), &q.name, q.v) {
+    let res = tokio::task::spawn_blocking(move || {
+        if state.store.get_thread(&thread_id).is_none() {
+            return Err((StatusCode::NOT_FOUND, "Thread not found".to_string()));
+        }
+        read_artifact(&state.store.session_dir_for(&thread_id), &q.name, q.v)
+            .map_err(|e| (StatusCode::NOT_FOUND, e))
+    })
+    .await
+    .unwrap_or_else(|e| Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())));
+    match res {
         Ok(v) => Json(v).into_response(),
-        Err(e) => err_resp(StatusCode::NOT_FOUND, e),
+        Err((status, msg)) => err_resp(status, msg),
     }
 }
 
@@ -4569,7 +4768,12 @@ async fn h_remote_revoke_device(
 async fn h_cloud_skills_sync(State(state): State<Arc<AppState>>) -> Response {
     let s = state.store.get_settings(false);
     match state.cloud.sync_skills(&s, &state.store.data_dir).await {
-        Ok(synced) => Json(json!({ "ok": true, "count": synced.len(), "skills": synced })).into_response(),
+        Ok(synced) => {
+            if let Ok(mut cache) = state.skills_cache.lock() {
+                cache.clear();
+            }
+            Json(json!({ "ok": true, "count": synced.len(), "skills": synced })).into_response()
+        }
         Err(e) => cloud_err(e),
     }
 }
@@ -7557,6 +7761,136 @@ time.sleep(10)
         let _ = child.kill();
         let _ = child.wait();
         srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_get_thread_compact_mode_bundles_artifacts_and_strips_hidden_tool_blobs() {
+        let tmp = std::env::temp_dir().join(format!("oneai-compact-thr-{}", random_hex(4)));
+        let ws = tmp.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let state = AppState::new(Some(tmp.join("desk")), random_hex(32), "http://127.0.0.1:0".into());
+        let proj = state.store.add_project(&ws.to_string_lossy(), Some("demo")).unwrap();
+        state.store.save_thread(json!({
+            "id": "thr-fast",
+            "project_id": proj["id"],
+            "project_name": "demo",
+            "title": "Fast switch",
+            "workspace_path": ws.to_string_lossy(),
+            "turns": 2
+        }));
+        let sess = state.store.session_dir_for("thr-fast");
+        let big_img = format!("data:image/png;base64,{}", "A".repeat(4096));
+        let big_out = "x".repeat(4096);
+        let hist = json!([
+            {
+                "kind": "user",
+                "text": "check screenshot",
+                "images": [{ "name": "u.png", "mime_type": "image/png", "data_url": "data:image/png;base64,USER" }]
+            },
+            {
+                "kind": "turn",
+                "turn": 1,
+                "text": "",
+                "thoughts": "internal reasoning",
+                "tools": [{
+                    "kind": "view_image",
+                    "cmd": "view_image shot.png",
+                    "summary": "Inspect screenshot",
+                    "exit": 0,
+                    "duration": "0.1s",
+                    "output": big_out,
+                    "image_data_url": big_img
+                }]
+            },
+            {
+                "kind": "turn",
+                "turn": 2,
+                "text": "Looks good!",
+                "thoughts": "final thoughts",
+                "tools": []
+            }
+        ]);
+        fs::write(sess.join("ui_history.json"), serde_json::to_string(&hist).unwrap()).unwrap();
+        let art_dir = artifacts_dir_for(&sess);
+        fs::write(art_dir.join("report.md"), "# Report\n").unwrap();
+
+        let resp = h_get_thread(
+            State(state.clone()),
+            AxPath("thr-fast".into()),
+            Query(GetThreadQuery {
+                compact: true,
+                include_thoughts: false,
+                include_artifacts: true,
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let compact: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(compact["history_compact"], json!(true));
+        assert_eq!(compact["history"].as_array().unwrap().len(), 3);
+        assert_eq!(compact["history"][0]["images"][0]["data_url"], json!("data:image/png;base64,USER"));
+        assert!(compact["history"][1].get("thoughts").is_none());
+        assert!(compact["history"][1]["tools"][0].get("output").is_none());
+        assert!(compact["history"][1]["tools"][0].get("image_data_url").is_none());
+        assert_eq!(compact["history"][1]["tools"][0]["summary"], json!("Inspect screenshot"));
+        assert_eq!(compact["history"][1]["tools"][0]["exit"], json!(0));
+        assert_eq!(compact["history"][2]["text"], json!("Looks good!"));
+        assert_eq!(compact["artifacts"].as_array().unwrap().len(), 1);
+        assert_eq!(compact["artifacts"][0]["name"], json!("report.md"));
+
+        let resp_full = h_get_thread(
+            State(state.clone()),
+            AxPath("thr-fast".into()),
+            Query(GetThreadQuery::default()),
+        )
+        .await;
+        let body_full = axum::body::to_bytes(resp_full.into_body(), 1024 * 1024).await.unwrap();
+        let full: Value = serde_json::from_slice(&body_full).unwrap();
+        assert!(full.get("history_compact").is_none());
+        assert_eq!(full["history"][1]["thoughts"], json!("internal reasoning"));
+        assert_eq!(full["history"][1]["tools"][0]["image_data_url"], json!(big_img));
+        assert_eq!(full["history"][1]["tools"][0]["output"], json!(big_out));
+
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = crate::transport::build_standard_local_client(5);
+        let pre_resp = http
+            .request(reqwest::Method::OPTIONS, format!("http://{addr}/api/threads/thr-fast"))
+            .header("origin", "tauri://localhost")
+            .header("access-control-request-method", "GET")
+            .header("access-control-request-headers", "x-oneai-ipc-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            pre_resp
+                .headers()
+                .get("access-control-max-age")
+                .and_then(|v| v.to_str().ok()),
+            Some("600")
+        );
+        for qs in [
+            "compact=1&include_thoughts=0&include_artifacts=1",
+            "compact=true&include_thoughts=false&include_artifacts=true",
+        ] {
+            let get_resp = http
+                .get(format!("http://{addr}/api/threads/thr-fast?{qs}"))
+                .header("x-oneai-ipc-token", &state.ipc_token)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(get_resp.status(), StatusCode::OK, "query {qs} should succeed");
+            let parsed: Value = get_resp.json().await.unwrap();
+            assert_eq!(parsed["history_compact"], json!(true));
+            assert!(parsed["history"][1].get("thoughts").is_none());
+            assert_eq!(parsed["artifacts"].as_array().unwrap().len(), 1);
+        }
+        srv.abort();
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

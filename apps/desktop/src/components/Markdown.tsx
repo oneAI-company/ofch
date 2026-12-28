@@ -1,9 +1,13 @@
-import { Children, isValidElement, useMemo, useState, type ReactNode } from "react";
+import { Children, isValidElement, memo, useMemo, useState, type ComponentProps, type ReactNode } from "react";
 import { Check, Copy, Play } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { openExternalUrl } from "../lib/api";
 import { TOKEN_CLASS_MAP, tokenizeCode } from "../lib/syntaxHighlight";
+
+const REMARK_PLUGINS: ComponentProps<typeof ReactMarkdown>["remarkPlugins"] = [
+  [remarkGfm, { singleTilde: false }],
+];
 
 interface MarkdownProps {
   text: string;
@@ -109,48 +113,50 @@ function CodeBlock({
   );
 }
 
-export function Markdown({ text, onRunCommand, onCopyCode }: MarkdownProps) {
+export const Markdown = memo(function Markdown({ text, onRunCommand, onCopyCode }: MarkdownProps) {
+  const components = useMemo<ComponentProps<typeof ReactMarkdown>["components"]>(
+    () => ({
+      a({ href, children }) {
+        return (
+          <a
+            href={href}
+            onClick={(e) => {
+              e.preventDefault();
+              if (href) openExternalUrl(href);
+            }}
+          >
+            {children}
+          </a>
+        );
+      },
+      pre({ children }) {
+        const first = Children.toArray(children)[0];
+        let lang = "";
+        let code = extractText(children);
+        if (isValidElement<{ className?: string; children?: ReactNode }>(first)) {
+          const cls = String(first.props.className || "");
+          const m = cls.match(/language-([a-zA-Z0-9_-]+)/);
+          if (m) lang = m[1];
+          code = extractText(first.props.children);
+        }
+        return (
+          <CodeBlock
+            lang={lang}
+            code={code}
+            onRunCommand={onRunCommand}
+            onCopyCode={onCopyCode}
+          />
+        );
+      },
+    }),
+    [onRunCommand, onCopyCode],
+  );
+
   return (
     <div className="md-prose">
-      <ReactMarkdown
-        remarkPlugins={[[remarkGfm, { singleTilde: false }]]}
-        components={{
-          a({ href, children }) {
-            return (
-              <a
-                href={href}
-                onClick={(e) => {
-                  e.preventDefault();
-                  if (href) openExternalUrl(href);
-                }}
-              >
-                {children}
-              </a>
-            );
-          },
-          pre({ children }) {
-            const first = Children.toArray(children)[0];
-            let lang = "";
-            let code = extractText(children);
-            if (isValidElement<{ className?: string; children?: ReactNode }>(first)) {
-              const cls = String(first.props.className || "");
-              const m = cls.match(/language-([a-zA-Z0-9_-]+)/);
-              if (m) lang = m[1];
-              code = extractText(first.props.children);
-            }
-            return (
-              <CodeBlock
-                lang={lang}
-                code={code}
-                onRunCommand={onRunCommand}
-                onCopyCode={onCopyCode}
-              />
-            );
-          },
-        }}
-      >
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={components}>
         {text}
       </ReactMarkdown>
     </div>
   );
-}
+});

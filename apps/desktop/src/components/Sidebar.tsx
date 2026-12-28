@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { Archive, ArchiveRestore, Check, ChevronDown, ChevronRight, Cloud, Copy, ExternalLink, FolderPlus, FolderSymlink, Lock, Pencil, Pin, PinOff, Plus, Search, Trash2, X } from "lucide-react";
 import { api, openExternalUrl } from "../lib/api";
 import { computeSavings, fmtUsdShort, formatSavingsTooltip, type SavingsConfig } from "../lib/savings";
@@ -57,6 +57,7 @@ interface SidebarProps {
   onRemoveReadonlyFolder: (projectId: string, path: string) => Promise<void>;
   onNewThread: (projectId: string) => void;
   onSelectThread: (threadId: string) => void;
+  onHoverThread?: (threadId: string) => void;
   onRenameThread: (threadId: string, title: string) => Promise<void>;
   onTogglePinThread: (threadId: string, pinned: boolean) => Promise<void>;
   onToggleArchiveThread: (threadId: string, archived: boolean) => Promise<void>;
@@ -92,7 +93,7 @@ interface ProjectMenuState {
 
 const DEFAULT_VISIBLE_THREADS = 3;
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   projects,
   threads,
   loading = false,
@@ -112,6 +113,7 @@ export function Sidebar({
   onRemoveReadonlyFolder,
   onNewThread,
   onSelectThread,
+  onHoverThread,
   onRenameThread,
   onTogglePinThread,
   onToggleArchiveThread,
@@ -143,6 +145,30 @@ export function Sidebar({
   const isMac = useMemo(() => isMacPlatform(), []);
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const prevActiveThreadIdRef = useRef(activeThreadId);
+  const hoverTimerRef = useRef<number | null>(null);
+  const mouseDownOpenedRef = useRef<{ id: string; at: number } | null>(null);
+  const effLayout = useMemo(() => normalizeSidebarRowLayout(rowLayout), [rowLayout]);
+
+  const cancelHoverPrefetch = useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleHoverPrefetch = useCallback(
+    (threadId: string) => {
+      cancelHoverPrefetch();
+      if (!onHoverThread || threadId === activeThreadId) return;
+      hoverTimerRef.current = window.setTimeout(() => {
+        hoverTimerRef.current = null;
+        onHoverThread(threadId);
+      }, 55);
+    },
+    [activeThreadId, cancelHoverPrefetch, onHoverThread],
+  );
+
+  useEffect(() => cancelHoverPrefetch, [cancelHoverPrefetch]);
 
   async function toggleRoPanel(projId: string) {
     if (roPanelProjId === projId) {
@@ -390,17 +416,53 @@ export function Sidebar({
     onBulkDeleteThreads(selectedThreads);
   }
 
-  function handleThreadMouseDown(e: ReactMouseEvent<HTMLDivElement>, isEditing: boolean) {
-    if (!isEditing && (e.shiftKey || e.metaKey || e.ctrlKey)) {
+  function handleThreadMouseDown(t: Thread, e: ReactMouseEvent<HTMLDivElement>, isEditing: boolean) {
+    if (isEditing) return;
+    if (e.shiftKey || e.metaKey || e.ctrlKey) {
       e.preventDefault();
+      mouseDownOpenedRef.current = null;
+      return;
+    }
+    // Select on pointerdown for plain primary single-click (~60-120ms faster than waiting for mouseup/click)
+    if (e.button === 0 && e.detail === 1 && !e.altKey) {
+      cancelHoverPrefetch();
+      setMenu(null);
+      setProjMenu(null);
+      const { nextState, openThread } = applyThreadClick(
+        selection,
+        t.id,
+        visibleThreadIds,
+        activeThreadId,
+        { shiftKey: false, toggleKey: false },
+      );
+      setSelection(nextState);
+      if (openThread) {
+        mouseDownOpenedRef.current = { id: t.id, at: performance.now() };
+        onSelectThread(t.id);
+      }
     }
   }
 
   function handleThreadClick(t: Thread, e: ReactMouseEvent<HTMLDivElement>, isEditing: boolean) {
     if (isEditing) return;
+    const toggleKey = isToggleModifier(e, isMac);
+    if (
+      !e.shiftKey &&
+      !toggleKey &&
+      !e.altKey &&
+      mouseDownOpenedRef.current &&
+      mouseDownOpenedRef.current.id === t.id &&
+      performance.now() - mouseDownOpenedRef.current.at < 800
+    ) {
+      mouseDownOpenedRef.current = null;
+      return;
+    }
+    mouseDownOpenedRef.current = null;
+    if (e.detail >= 2 && !e.shiftKey && !toggleKey && t.id === activeThreadId) {
+      return;
+    }
     setMenu(null);
     setProjMenu(null);
-    const toggleKey = isToggleModifier(e, isMac);
     const { nextState, openThread } = applyThreadClick(
       selection,
       t.id,
@@ -825,7 +887,6 @@ export function Sidebar({
                             const costVal = t.cost_usd || 0;
                             const rowTip = `${t.title}\n${t.branch || "local"} · $${costVal.toFixed(3)}`;
 
-                            const effLayout = normalizeSidebarRowLayout(rowLayout);
                             const keepUniform = Boolean(effLayout.keep && effLayout.keep.length > 0);
                             const extraFoldersCount = (t.extra_folders || []).length;
 
@@ -955,7 +1016,9 @@ export function Sidebar({
                                 ref={setRowRef(t.id)}
                                 className={`thread-row ${hasMultiLine ? "is-multiline" : ""} ${isActive ? "is-active" : ""} ${isSelected ? "is-selected" : ""}`}
                                 title={rowTip}
-                                onMouseDown={(e) => handleThreadMouseDown(e, isEditing)}
+                                onMouseEnter={() => scheduleHoverPrefetch(t.id)}
+                                onMouseLeave={cancelHoverPrefetch}
+                                onMouseDown={(e) => handleThreadMouseDown(t, e, isEditing)}
                                 onClick={(e) => handleThreadClick(t, e, isEditing)}
                                 onBlur={(e) => {
                                   delete e.currentTarget.dataset.pointerFocus;
@@ -1054,7 +1117,9 @@ export function Sidebar({
                           role="button"
                           tabIndex={0}
                           aria-selected={isSelected || (!isMultiSelect && isActive)}
-                          onMouseDown={(e) => handleThreadMouseDown(e, false)}
+                          onMouseEnter={() => scheduleHoverPrefetch(t.id)}
+                          onMouseLeave={cancelHoverPrefetch}
+                          onMouseDown={(e) => handleThreadMouseDown(t, e, false)}
                           onClick={(e) => handleThreadClick(t, e, false)}
                           onBlur={(e) => {
                             delete e.currentTarget.dataset.pointerFocus;
@@ -1393,4 +1458,4 @@ export function Sidebar({
       )}
     </aside>
   );
-}
+});

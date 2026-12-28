@@ -191,6 +191,7 @@ pub fn validate_thread_id(id: &str) -> Result<&str, String> {
 /// Create (if absent) and verify a private `0700` directory, refusing symlinks at `path`.
 /// Uses atomic `mode(0o700)` on Unix creation so no permissive window exists.
 pub fn ensure_private_dir_no_symlink(path: &Path) -> std::io::Result<PathBuf> {
+    let mut already_private = false;
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -204,6 +205,11 @@ pub fn ensure_private_dir_no_symlink(path: &Path) -> std::io::Result<PathBuf> {
                     std::io::ErrorKind::AlreadyExists,
                     format!("Expected directory at {}", path.display()),
                 ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                already_private = (meta.permissions().mode() & 0o777) == 0o700;
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -237,7 +243,9 @@ pub fn ensure_private_dir_no_symlink(path: &Path) -> std::io::Result<PathBuf> {
         }
         Err(e) => return Err(e),
     }
-    enforce_private_dir_perms(path);
+    if !already_private {
+        enforce_private_dir_perms(path);
+    }
     fs::canonicalize(path)
 }
 
@@ -697,6 +705,54 @@ pub fn default_settings() -> Map<String, Value> {
     m
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime_sec: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+}
+
+fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileFingerprint {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            ino: meta.ino(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FileFingerprint {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+struct StateCache {
+    fp: Option<FileFingerprint>,
+    value: Value,
+}
+
+impl Default for StateCache {
+    fn default() -> Self {
+        Self {
+            fp: None,
+            value: json!({ "projects": [], "threads": [], "timers": [] }),
+        }
+    }
+}
+
 pub struct DeskStore {
     pub data_dir: PathBuf,
     pub sessions_dir: PathBuf,
@@ -706,7 +762,7 @@ pub struct DeskStore {
     pub state_path: PathBuf,
     last_own_state_stamp: AtomicU64,
     vault: LocalSecretVault,
-    lock: Mutex<()>,
+    lock: Mutex<StateCache>,
 }
 
 impl DeskStore {
@@ -749,14 +805,14 @@ impl DeskStore {
             settings_path,
             state_path,
             last_own_state_stamp: AtomicU64::new(0),
-            lock: Mutex::new(()),
+            lock: Mutex::new(StateCache::default()),
         };
         store.ensure_initialized();
         store
     }
 
     fn ensure_initialized(&self) {
-        let _g = self.lock.lock().unwrap();
+        let mut cache = self.lock.lock().unwrap();
         if !self.settings_path.exists() {
             let mut clean = default_settings();
             for sk in SECRET_KEYS {
@@ -792,11 +848,11 @@ impl DeskStore {
         }
         if !self.state_path.exists() {
             let _flock = ofch_core::sessions::StateFileLock::acquire(&self.data_dir).ok();
-            let _ = self.write_state_unlocked(&json!({ "projects": [], "threads": [] }));
+            let _ = self.write_state_unlocked(&mut cache, json!({ "projects": [], "threads": [], "timers": [] }));
         } else {
             enforce_private_file_perms(&self.state_path);
             let _flock = ofch_core::sessions::StateFileLock::acquire(&self.data_dir).ok();
-            let mut st = self.read_state_unlocked();
+            let mut st = self.read_state_cached(&mut cache).clone();
             let mut changed = false;
             if let Some(threads) = st.get_mut("threads").and_then(|v| v.as_array_mut()) {
                 for t in threads.iter_mut() {
@@ -812,7 +868,7 @@ impl DeskStore {
                 }
             }
             if changed {
-                let _ = self.write_state_unlocked(&st);
+                let _ = self.write_state_unlocked(&mut cache, st);
             } else {
                 self.last_own_state_stamp.store(
                     ofch_core::sessions::file_stamp(&self.state_path),
@@ -826,18 +882,22 @@ impl DeskStore {
         self.last_own_state_stamp.load(Ordering::Relaxed)
     }
 
-    fn write_state_unlocked(&self, st: &Value) -> std::io::Result<()> {
-        let res = atomic_write_json(&self.state_path, st);
+    fn write_state_unlocked(&self, cache: &mut StateCache, st: Value) -> std::io::Result<()> {
+        let res = atomic_write_json(&self.state_path, &st);
         if res.is_ok() {
             self.last_own_state_stamp.store(
                 ofch_core::sessions::file_stamp(&self.state_path),
                 Ordering::Relaxed,
             );
+            cache.fp = file_fingerprint(&self.state_path);
+            cache.value = st;
+        } else {
+            cache.fp = None;
         }
         res
     }
 
-    fn read_state_unlocked(&self) -> Value {
+    fn read_state_from_disk_unlocked(&self) -> Value {
         let mut data = safe_read_json(&self.state_path, json!({ "projects": [], "threads": [], "timers": [] }));
         if !data.is_object() {
             data = json!({ "projects": [], "threads": [], "timers": [] });
@@ -853,6 +913,16 @@ impl DeskStore {
             obj.insert("timers".into(), json!([]));
         }
         data
+    }
+
+    fn read_state_cached<'a>(&self, cache: &'a mut StateCache) -> &'a Value {
+        let cur_fp = file_fingerprint(&self.state_path);
+        if cur_fp.is_some() && cur_fp == cache.fp {
+            return &cache.value;
+        }
+        cache.value = self.read_state_from_disk_unlocked();
+        cache.fp = cur_fp;
+        &cache.value
     }
 
     /// Fast check for cost cap settings only (reads settings.json without touching Keychain, themes, or gcloud).
@@ -1294,8 +1364,8 @@ impl DeskStore {
     }
 
     pub fn list_projects(&self) -> Vec<Value> {
-        let _g = self.lock.lock().unwrap();
-        self.read_state_unlocked()
+        let mut cache = self.lock.lock().unwrap();
+        self.read_state_cached(&mut cache)
             .get("projects")
             .and_then(|v| v.as_array())
             .cloned()
@@ -1311,9 +1381,9 @@ impl DeskStore {
         }
         let resolved_str = resolved.to_string_lossy().to_string();
         let settings = self.get_settings(false);
-        let _g = self.lock.lock().unwrap();
+        let mut cache = self.lock.lock().unwrap();
         let _flock = ofch_core::sessions::StateFileLock::acquire(&self.data_dir).ok();
-        let mut st = self.read_state_unlocked();
+        let mut st = self.read_state_cached(&mut cache).clone();
         if let Some(existing) = st["projects"]
             .as_array()
             .and_then(|arr| arr.iter().find(|p| p["path"].as_str() == Some(&resolved_str)))
@@ -1339,13 +1409,13 @@ impl DeskStore {
             "last_workspace_mode": "worktree",
         });
         st["projects"].as_array_mut().unwrap().push(proj.clone());
-        let _ = self.write_state_unlocked(&st);
+        let _ = self.write_state_unlocked(&mut cache, st);
         Ok(proj)
     }
 
     pub fn get_project(&self, project_id: &str) -> Option<Value> {
-        let _g = self.lock.lock().unwrap();
-        self.read_state_unlocked()["projects"]
+        let mut cache = self.lock.lock().unwrap();
+        self.read_state_cached(&mut cache)["projects"]
             .as_array()
             .and_then(|arr| arr.iter().find(|p| p["id"].as_str() == Some(project_id)))
             .cloned()
@@ -1377,9 +1447,9 @@ impl DeskStore {
         }
         let resolved_str = resolved.to_string_lossy().to_string();
 
-        let _g = self.lock.lock().unwrap();
+        let mut cache = self.lock.lock().unwrap();
         let _flock = ofch_core::sessions::StateFileLock::acquire(&self.data_dir).ok();
-        let mut st = self.read_state_unlocked();
+        let mut st = self.read_state_cached(&mut cache).clone();
         let arr = st["projects"]
             .as_array_mut()
             .ok_or_else(|| "Project store unavailable".to_string())?;
@@ -1404,7 +1474,7 @@ impl DeskStore {
         }
         proj["readonly_folders"] = json!(folders);
         let updated = proj.clone();
-        let _ = self.write_state_unlocked(&st);
+        let _ = self.write_state_unlocked(&mut cache, st);
         Ok(updated)
     }
 
@@ -1414,9 +1484,9 @@ impl DeskStore {
             .ok()
             .map(|p| p.to_string_lossy().to_string());
 
-        let _g = self.lock.lock().unwrap();
+        let mut cache = self.lock.lock().unwrap();
         let _flock = ofch_core::sessions::StateFileLock::acquire(&self.data_dir).ok();
-        let mut st = self.read_state_unlocked();
+        let mut st = self.read_state_cached(&mut cache).clone();
         let arr = st["projects"]
             .as_array_mut()
             .ok_or_else(|| "Project store unavailable".to_string())?;
@@ -1431,7 +1501,7 @@ impl DeskStore {
         folders.retain(|f| f != trimmed && canon_target.as_deref() != Some(f.as_str()));
         proj["readonly_folders"] = json!(folders);
         let updated = proj.clone();
-        let _ = self.write_state_unlocked(&st);
+        let _ = self.write_state_unlocked(&mut cache, st);
         Ok(updated)
     }
 
@@ -1442,9 +1512,9 @@ impl DeskStore {
         effort: Option<&str>,
         workspace_mode: Option<&str>,
     ) {
-        let _g = self.lock.lock().unwrap();
+        let mut cache = self.lock.lock().unwrap();
         let _flock = ofch_core::sessions::StateFileLock::acquire(&self.data_dir).ok();
-        let mut st = self.read_state_unlocked();
+        let mut st = self.read_state_cached(&mut cache).clone();
         if let Some(arr) = st["projects"].as_array_mut() {
             for p in arr.iter_mut() {
                 if p["id"].as_str() == Some(project_id) {
@@ -1457,7 +1527,7 @@ impl DeskStore {
                     if let Some(w) = workspace_mode {
                         p["last_workspace_mode"] = Value::String(w.into());
                     }
-                    let _ = self.write_state_unlocked(&st);
+                    let _ = self.write_state_unlocked(&mut cache, st);
                     return;
                 }
             }
@@ -1465,9 +1535,9 @@ impl DeskStore {
     }
 
     pub fn delete_project(&self, project_id: &str) -> Vec<String> {
-        let _g = self.lock.lock().unwrap();
+        let mut cache = self.lock.lock().unwrap();
         let _flock = ofch_core::sessions::StateFileLock::acquire(&self.data_dir).ok();
-        let mut st = self.read_state_unlocked();
+        let mut st = self.read_state_cached(&mut cache).clone();
         if let Some(arr) = st["projects"].as_array_mut() {
             arr.retain(|p| p["id"].as_str() != Some(project_id));
         }
@@ -1493,7 +1563,7 @@ impl DeskStore {
                 });
             }
         }
-        let _ = self.write_state_unlocked(&st);
+        let _ = self.write_state_unlocked(&mut cache, st);
         for tid in &removed_tids {
             let _ = fs::remove_dir_all(self.sessions_dir.join(tid));
             let _ = fs::remove_file(self.data_dir.join("cli-sessions").join(format!("{tid}.json")));
@@ -1588,9 +1658,9 @@ impl DeskStore {
             .ok()
             .map(|p| p.to_string_lossy().to_string());
 
-        let _g = self.lock.lock().unwrap();
+        let mut cache = self.lock.lock().unwrap();
         let _flock = ofch_core::sessions::StateFileLock::acquire(&self.data_dir).ok();
-        let mut st = self.read_state_unlocked();
+        let mut st = self.read_state_cached(&mut cache).clone();
         let arr = st["threads"]
             .as_array_mut()
             .ok_or_else(|| "Thread store unavailable".to_string())?;
@@ -1613,7 +1683,7 @@ impl DeskStore {
         thr["extra_folders"] = Value::Array(folders);
         thr["updated_at"] = Value::String(utc_now_iso());
         let updated = thr.clone();
-        let _ = self.write_state_unlocked(&st);
+        let _ = self.write_state_unlocked(&mut cache, st);
         Ok(updated)
     }
 
@@ -1623,9 +1693,9 @@ impl DeskStore {
             .ok()
             .map(|p| p.to_string_lossy().to_string());
 
-        let _g = self.lock.lock().unwrap();
+        let mut cache = self.lock.lock().unwrap();
         let _flock = ofch_core::sessions::StateFileLock::acquire(&self.data_dir).ok();
-        let mut st = self.read_state_unlocked();
+        let mut st = self.read_state_cached(&mut cache).clone();
         let arr = st["threads"]
             .as_array_mut()
             .ok_or_else(|| "Thread store unavailable".to_string())?;
@@ -1648,13 +1718,13 @@ impl DeskStore {
         thr["extra_folders"] = Value::Array(folders);
         thr["updated_at"] = Value::String(utc_now_iso());
         let updated = thr.clone();
-        let _ = self.write_state_unlocked(&st);
+        let _ = self.write_state_unlocked(&mut cache, st);
         Ok(updated)
     }
 
     pub fn list_threads(&self) -> Vec<Value> {
-        let _g = self.lock.lock().unwrap();
-        let mut threads = self.read_state_unlocked()["threads"]
+        let mut cache = self.lock.lock().unwrap();
+        let mut threads = self.read_state_cached(&mut cache)["threads"]
             .as_array()
             .cloned()
             .unwrap_or_default();
@@ -1671,17 +1741,17 @@ impl DeskStore {
     }
 
     pub fn get_thread(&self, thread_id: &str) -> Option<Value> {
-        let _g = self.lock.lock().unwrap();
-        self.read_state_unlocked()["threads"]
+        let mut cache = self.lock.lock().unwrap();
+        self.read_state_cached(&mut cache)["threads"]
             .as_array()
             .and_then(|arr| arr.iter().find(|t| t["id"].as_str() == Some(thread_id)))
             .cloned()
     }
 
     pub fn save_thread(&self, mut thread: Value) -> Value {
-        let _g = self.lock.lock().unwrap();
+        let mut cache = self.lock.lock().unwrap();
         let _flock = ofch_core::sessions::StateFileLock::acquire(&self.data_dir).ok();
-        let mut st = self.read_state_unlocked();
+        let mut st = self.read_state_cached(&mut cache).clone();
         thread["updated_at"] = Value::String(utc_now_iso());
         let tid = thread["id"].as_str().unwrap_or("").to_string();
         let arr = st["threads"].as_array_mut().unwrap();
@@ -1690,21 +1760,21 @@ impl DeskStore {
         } else {
             arr.insert(0, thread.clone());
         }
-        let _ = self.write_state_unlocked(&st);
+        let _ = self.write_state_unlocked(&mut cache, st);
         thread
     }
 
     pub fn delete_thread(&self, thread_id: &str) {
-        let _g = self.lock.lock().unwrap();
+        let mut cache = self.lock.lock().unwrap();
         let _flock = ofch_core::sessions::StateFileLock::acquire(&self.data_dir).ok();
-        let mut st = self.read_state_unlocked();
+        let mut st = self.read_state_cached(&mut cache).clone();
         if let Some(arr) = st["threads"].as_array_mut() {
             arr.retain(|t| t["id"].as_str() != Some(thread_id));
         }
         if let Some(arr) = st["timers"].as_array_mut() {
             arr.retain(|t| t["thread_id"].as_str() != Some(thread_id));
         }
-        let _ = self.write_state_unlocked(&st);
+        let _ = self.write_state_unlocked(&mut cache, st);
         let _ = fs::remove_dir_all(self.sessions_dir.join(thread_id));
         let _ = fs::remove_file(self.data_dir.join("cli-sessions").join(format!("{thread_id}.json")));
         for name in [format!("{thread_id}.json"), format!("{thread_id}.allowed.json")] {
@@ -1713,8 +1783,8 @@ impl DeskStore {
     }
 
     pub fn list_timers(&self, thread_id: Option<&str>) -> Vec<crate::timers::ThreadTimer> {
-        let _g = self.lock.lock().unwrap();
-        let st = self.read_state_unlocked();
+        let mut cache = self.lock.lock().unwrap();
+        let st = self.read_state_cached(&mut cache);
         let mut out: Vec<crate::timers::ThreadTimer> = st["timers"]
             .as_array()
             .map(|arr| {
@@ -1736,17 +1806,17 @@ impl DeskStore {
     }
 
     pub fn get_timer(&self, timer_id: &str) -> Option<crate::timers::ThreadTimer> {
-        let _g = self.lock.lock().unwrap();
-        self.read_state_unlocked()["timers"]
+        let mut cache = self.lock.lock().unwrap();
+        self.read_state_cached(&mut cache)["timers"]
             .as_array()
             .and_then(|arr| arr.iter().find(|v| v["id"].as_str() == Some(timer_id)))
             .and_then(|v| serde_json::from_value(v.clone()).ok())
     }
 
     pub fn save_timer(&self, timer: &crate::timers::ThreadTimer) -> crate::timers::ThreadTimer {
-        let _g = self.lock.lock().unwrap();
+        let mut cache = self.lock.lock().unwrap();
         let _flock = ofch_core::sessions::StateFileLock::acquire(&self.data_dir).ok();
-        let mut st = self.read_state_unlocked();
+        let mut st = self.read_state_cached(&mut cache).clone();
         let val = serde_json::to_value(timer).unwrap_or_else(|_| json!({}));
         let arr = st["timers"].as_array_mut().unwrap();
         if let Some(pos) = arr.iter().position(|v| v["id"].as_str() == Some(timer.id.as_str())) {
@@ -1769,14 +1839,14 @@ impl DeskStore {
         }
         arr.extend(armed);
         arr.extend(done);
-        let _ = self.write_state_unlocked(&st);
+        let _ = self.write_state_unlocked(&mut cache, st);
         timer.clone()
     }
 
     pub fn cancel_timer(&self, thread_id: &str, timer_id: &str) -> usize {
-        let _g = self.lock.lock().unwrap();
+        let mut cache = self.lock.lock().unwrap();
         let _flock = ofch_core::sessions::StateFileLock::acquire(&self.data_dir).ok();
-        let mut st = self.read_state_unlocked();
+        let mut st = self.read_state_cached(&mut cache).clone();
         let mut count = 0usize;
         if let Some(arr) = st["timers"].as_array_mut() {
             for item in arr.iter_mut() {
@@ -1794,7 +1864,7 @@ impl DeskStore {
             }
         }
         if count > 0 {
-            let _ = self.write_state_unlocked(&st);
+            let _ = self.write_state_unlocked(&mut cache, st);
         }
         count
     }
@@ -1806,12 +1876,12 @@ impl DeskStore {
             return;
         }
         let today = Utc::now().format("%Y-%m-%d").to_string();
-        let _g = self.lock.lock().unwrap();
+        let mut cache = self.lock.lock().unwrap();
         let _flock = ofch_core::sessions::StateFileLock::acquire(&self.data_dir).ok();
-        let mut st = self.read_state_unlocked();
+        let mut st = self.read_state_cached(&mut cache).clone();
         let prev = Self::ledger_usd(&st, &today);
         st["daily_spend"] = json!({ "date": today, "usd": prev + usd });
-        let _ = self.write_state_unlocked(&st);
+        let _ = self.write_state_unlocked(&mut cache, st);
     }
 
     fn ledger_usd(state: &Value, day: &str) -> f64 {
@@ -1825,8 +1895,8 @@ impl DeskStore {
 
     pub fn today_spend_usd(&self) -> f64 {
         let today = Utc::now().format("%Y-%m-%d").to_string();
-        let _g = self.lock.lock().unwrap();
-        let total = Self::ledger_usd(&self.read_state_unlocked(), &today);
+        let mut cache = self.lock.lock().unwrap();
+        let total = Self::ledger_usd(self.read_state_cached(&mut cache), &today);
         (total * 10000.0).round() / 10000.0
     }
 
