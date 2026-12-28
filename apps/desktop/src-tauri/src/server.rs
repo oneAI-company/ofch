@@ -267,6 +267,12 @@ impl AppState {
         hex::encode(mac.finalize().into_bytes())
     }
 
+    pub fn theme_token_for(&self, thread_id: &str) -> String {
+        let mut mac = HmacSha256::new_from_slice(self.ipc_token.as_bytes()).expect("HMAC");
+        mac.update(format!("theme:{thread_id}").as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+
     /// Scoped read-only token accepted strictly on `GET /api/threads/{tid}/artifacts/raw`
     /// for one exact artifact name — never exposes the master `ipc_token` in browser URLs.
     pub fn artifact_token_for(&self, thread_id: &str, artifact_name: &str) -> String {
@@ -560,6 +566,26 @@ async fn ipc_auth_middleware(
         }
     }
 
+    // 4. Scoped theme-only token accepted strictly on /api/threads/{tid}/theme-cli/{action}
+    if parts.len() == 5
+        && parts[0] == "api"
+        && parts[1] == "threads"
+        && parts[3] == "theme-cli"
+        && matches!(*req.method(), Method::GET | Method::POST)
+    {
+        let tid = parts[2];
+        let thtok = req
+            .headers()
+            .get("x-oneai-theme-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let expected = state.theme_token_for(tid);
+        if !thtok.is_empty() && ct_eq(thtok, &expected) {
+            req.extensions_mut().insert(IpcAuthScope { full_ipc: false });
+            return next.run(req).await;
+        }
+    }
+
     err_resp(StatusCode::UNAUTHORIZED, "Unauthorized localhost IPC request")
 }
 
@@ -577,6 +603,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             header::HeaderName::from_static("x-oneai-ipc-token"),
             header::HeaderName::from_static("x-oneai-browser-token"),
             header::HeaderName::from_static("x-oneai-timer-token"),
+            header::HeaderName::from_static("x-oneai-theme-token"),
         ])
         .allow_credentials(true);
 
@@ -587,8 +614,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/models", get(h_models))
         .route("/api/settings", get(h_get_settings).patch(h_patch_settings))
         .route("/api/themes/reload", post(h_reload_themes))
+        .route("/api/themes/background/:theme_id", get(h_theme_background))
+        .route("/api/themes/openvsx/search", get(h_openvsx_search))
+        .route("/api/themes/openvsx/install", post(h_openvsx_install))
+        .route("/api/themes/import-vscode", post(h_import_vscode_theme))
+        .route("/api/fonts/installed", get(h_installed_fonts))
+        .route("/api/keybindings", get(h_get_keybindings).put(h_put_keybindings))
         .route("/api/projects", get(h_list_projects).post(h_add_project))
         .route("/api/projects/:project_id", delete(h_delete_project))
+        .route("/api/projects/:project_id/config", get(h_get_project_config))
+        .route("/api/projects/:project_id/config/approve", post(h_approve_project_config))
         .route(
             "/api/projects/:project_id/readonly-folders",
             post(h_add_project_readonly_folder).delete(h_remove_project_readonly_folder),
@@ -618,6 +653,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/threads/:thread_id/timers", get(h_list_timers).post(h_create_timer))
         .route("/api/threads/:thread_id/timers/:timer_id", delete(h_cancel_timer))
         .route("/api/threads/:thread_id/timers/:timer_id/wake", post(h_wake_timer))
+        .route("/api/threads/:thread_id/scripts/:script_id/run", post(h_run_project_script))
+        .route("/api/threads/:thread_id/theme-cli/state", get(h_theme_cli_state))
+        .route("/api/threads/:thread_id/theme-cli/set", post(h_theme_cli_set))
+        .route("/api/threads/:thread_id/theme-cli/publish", post(h_theme_cli_publish))
+        .route("/api/threads/:thread_id/theme-cli/clear-css", post(h_theme_cli_clear_css))
+        .route("/api/threads/:thread_id/theme-cli/layout", post(h_theme_cli_layout))
+        .route("/api/threads/:thread_id/theme-cli/reset", post(h_theme_cli_reset))
         .route("/api/threads/:thread_id/steps", delete(h_clear_steps))
         .route("/api/threads/:thread_id/approvals/:approval_id/approve", post(h_approve_host_command))
         .route("/api/threads/:thread_id/approvals/:approval_id/deny", post(h_deny_host_command))
@@ -817,6 +859,24 @@ async fn h_patch_settings(State(state): State<Arc<AppState>>, Json(patch): Json<
     if touches_remote {
         state.remote.notify_change();
     }
+    let touches_appearance = patch.contains_key("theme")
+        || patch.contains_key("appearance_mode")
+        || patch.contains_key("theme_light")
+        || patch.contains_key("theme_dark")
+        || patch.contains_key("custom_themes")
+        || patch.contains_key("font_sans")
+        || patch.contains_key("font_mono")
+        || patch.contains_key("font_composer")
+        || patch.contains_key("font_size_ui")
+        || patch.contains_key("font_size_code")
+        || patch.contains_key("font_size_composer")
+        || patch.contains_key("ui_density")
+        || patch.contains_key("chat_width")
+        || patch.contains_key("send_shortcut")
+        || patch.contains_key("sidebar_row_layout");
+    if touches_appearance {
+        state.broadcast(json!({ "type": "settings_changed" }));
+    }
     Json(Value::Object(updated)).into_response()
 }
 
@@ -824,6 +884,549 @@ async fn h_reload_themes(State(state): State<Arc<AppState>>) -> Json<Value> {
     let fresh = state.store.get_settings(true);
     state.broadcast(json!({ "type": "settings_changed" }));
     Json(Value::Object(fresh))
+}
+
+async fn h_theme_background(
+    State(state): State<Arc<AppState>>,
+    AxPath(theme_id): AxPath<String>,
+) -> Response {
+    let Some(path) = ofch_core::themes::find_theme_background_image(&state.store.themes_dir, &theme_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "Theme background image not found");
+    };
+    let Ok(canon_dir) = fs::canonicalize(&state.store.themes_dir) else {
+        return err_resp(StatusCode::NOT_FOUND, "Themes directory unavailable");
+    };
+    let mut file = match open_inside(&canon_dir, &path, fs::OpenOptions::new().read(true)) {
+        Ok(f) => f,
+        Err(_) => return err_resp(StatusCode::FORBIDDEN, "Blocked theme background path"),
+    };
+    let mut buf = Vec::new();
+    if file
+        .by_ref()
+        .take(ofch_core::themes::MAX_BG_IMAGE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || (buf.len() as u64) > ofch_core::themes::MAX_BG_IMAGE_BYTES
+    {
+        return err_resp(StatusCode::PAYLOAD_TOO_LARGE, "Background image exceeds 16 MB");
+    }
+    let mime = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => "image/jpeg",
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(mime)),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+        buf,
+    )
+        .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct OpenVsxSearchQuery {
+    q: Option<String>,
+    sort: Option<String>,
+}
+
+async fn h_openvsx_search(Query(q): Query<OpenVsxSearchQuery>) -> Response {
+    let query = q.q.unwrap_or_default();
+    let sort = q.sort.unwrap_or_else(|| "downloadCount".into());
+    match crate::openvsx::search_openvsx_themes(&query, &sort).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_GATEWAY, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct OpenVsxInstallReq {
+    namespace: String,
+    name: String,
+    version: Option<String>,
+    activate: Option<bool>,
+}
+
+async fn h_openvsx_install(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<OpenVsxInstallReq>,
+) -> Response {
+    let installed = match crate::openvsx::install_openvsx_extension(
+        &req.namespace,
+        &req.name,
+        req.version.as_deref(),
+        &state.store.themes_dir,
+    )
+    .await
+    {
+        Ok(list) => list,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+
+    if req.activate.unwrap_or(true) {
+        if let Some(first) = installed.first() {
+            let mut patch = Map::new();
+            patch.insert("theme".into(), Value::String(first.id.clone()));
+            if first.mode == "dark" {
+                patch.insert("theme_dark".into(), Value::String(first.id.clone()));
+                patch.insert("appearance_mode".into(), Value::String("dark".into()));
+            } else {
+                patch.insert("theme_light".into(), Value::String(first.id.clone()));
+                patch.insert("appearance_mode".into(), Value::String("light".into()));
+            }
+            let _ = state.store.update_settings(&patch);
+        }
+    }
+    let fresh = state.store.get_settings(true);
+    state.broadcast(json!({ "type": "settings_changed" }));
+    Json(json!({
+        "installed": installed.iter().map(|t| t.to_json()).collect::<Vec<_>>(),
+        "settings": Value::Object(fresh),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ImportVsCodeReq {
+    raw: String,
+    name: Option<String>,
+    activate: Option<bool>,
+}
+
+async fn h_import_vscode_theme(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ImportVsCodeReq>,
+) -> Response {
+    if req.raw.len() > ofch_core::themes::MAX_THEME_FILE_BYTES * 2 {
+        return err_resp(StatusCode::PAYLOAD_TOO_LARGE, "VS Code theme JSON is too large");
+    }
+    let spec = match ofch_core::themes::convert_vscode_theme_json(&req.raw, req.name.as_deref(), None) {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    if let Err(e) = ofch_core::themes::save_single_theme_file(&state.store.themes_dir, &spec) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed saving theme: {e}"));
+    }
+    if req.activate.unwrap_or(true) {
+        let mut patch = Map::new();
+        patch.insert("theme".into(), Value::String(spec.id.clone()));
+        if spec.mode == "dark" {
+            patch.insert("theme_dark".into(), Value::String(spec.id.clone()));
+            patch.insert("appearance_mode".into(), Value::String("dark".into()));
+        } else {
+            patch.insert("theme_light".into(), Value::String(spec.id.clone()));
+            patch.insert("appearance_mode".into(), Value::String("light".into()));
+        }
+        let _ = state.store.update_settings(&patch);
+    }
+    let fresh = state.store.get_settings(true);
+    state.broadcast(json!({ "type": "settings_changed" }));
+    Json(json!({
+        "theme": spec.to_json(),
+        "settings": Value::Object(fresh),
+    }))
+    .into_response()
+}
+
+async fn h_installed_fonts() -> Json<Value> {
+    let families = tokio::task::spawn_blocking(crate::theme_cli::list_installed_font_families)
+        .await
+        .unwrap_or_default();
+    Json(json!({ "families": families }))
+}
+
+async fn h_get_keybindings(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(state.store.get_keybindings())
+}
+
+#[derive(Deserialize)]
+struct KeybindingsPutReq {
+    rules: Value,
+}
+
+async fn h_put_keybindings(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<KeybindingsPutReq>,
+) -> Response {
+    match state.store.set_keybindings(&req.rules) {
+        Ok(saved) => {
+            state.broadcast(json!({ "type": "keybindings_changed" }));
+            Json(saved).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn h_get_project_config(
+    State(state): State<Arc<AppState>>,
+    AxPath(project_id): AxPath<String>,
+) -> Response {
+    let Some(proj) = state.store.get_project(&project_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "Project not found");
+    };
+    let repo_path = proj.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    match ofch_core::customization::load_project_config(Path::new(repo_path)) {
+        Ok(Some(cfg)) => {
+            let approved = state.store.is_ofch_json_approved(repo_path, &cfg.sha256);
+            Json(json!({
+                "exists": true,
+                "approved": approved,
+                "config": cfg.to_json(),
+            }))
+            .into_response()
+        }
+        Ok(None) => Json(json!({
+            "exists": false,
+            "approved": false,
+            "config": Value::Null,
+        }))
+        .into_response(),
+        Err(e) => Json(json!({
+            "exists": true,
+            "approved": false,
+            "config": Value::Null,
+            "error": e,
+        }))
+        .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ApproveProjectConfigReq {
+    approve: bool,
+}
+
+async fn h_approve_project_config(
+    State(state): State<Arc<AppState>>,
+    AxPath(project_id): AxPath<String>,
+    Json(req): Json<ApproveProjectConfigReq>,
+) -> Response {
+    let Some(proj) = state.store.get_project(&project_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "Project not found");
+    };
+    let repo_path = proj.get("path").and_then(|v| v.as_str()).unwrap_or("");
+    if !req.approve {
+        if let Err(e) = state.store.revoke_ofch_json(repo_path) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+        state.broadcast(json!({ "type": "projects_changed" }));
+        return Json(json!({ "ok": true, "approved": false })).into_response();
+    }
+    match ofch_core::customization::load_project_config(Path::new(repo_path)) {
+        Ok(Some(cfg)) => {
+            if let Err(e) = state.store.approve_ofch_json(repo_path, &cfg.sha256) {
+                return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+            }
+            state.broadcast(json!({ "type": "projects_changed" }));
+            Json(json!({ "ok": true, "approved": true, "sha256": cfg.sha256 })).into_response()
+        }
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, "No ofch.json found in project root"),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct RunProjectScriptReq {
+    approve: Option<bool>,
+}
+
+async fn h_run_project_script(
+    State(state): State<Arc<AppState>>,
+    AxPath((thread_id, script_id)): AxPath<(String, String)>,
+    body: Option<Json<RunProjectScriptReq>>,
+) -> Response {
+    let Some(thr) = state.store.get_thread(&thread_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "Thread not found");
+    };
+    let repo_path = thr.get("repo_path").and_then(|v| v.as_str()).unwrap_or("");
+    let ws_path = PathBuf::from(thr.get("workspace_path").and_then(|v| v.as_str()).unwrap_or(repo_path));
+    let cfg = match ofch_core::customization::load_project_config(Path::new(repo_path)) {
+        Ok(Some(c)) => c,
+        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "No ofch.json found in repository"),
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let mut approved = state.store.is_ofch_json_approved(repo_path, &cfg.sha256);
+    if !approved && body.as_ref().and_then(|b| b.approve).unwrap_or(false) {
+        if let Err(e) = state.store.approve_ofch_json(repo_path, &cfg.sha256) {
+            return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        }
+        approved = true;
+        state.broadcast(json!({ "type": "projects_changed" }));
+    }
+    if !approved {
+        return err_resp(
+            StatusCode::FORBIDDEN,
+            "Approve ofch.json scripts for this repository before running them.",
+        );
+    }
+    let Some(script) = cfg.scripts.into_iter().find(|s| s.id == script_id) else {
+        return err_resp(StatusCode::NOT_FOUND, format!("Script `{script_id}` not found in ofch.json"));
+    };
+    let sess = state.store.session_dir_for(&thread_id);
+    let cmd = script.command.clone();
+    match tokio::task::spawn_blocking(move || run_local_shell(&ws_path, &sess, &cmd))
+        .await
+        .unwrap()
+    {
+        Ok(v) => {
+            state.broadcast(json!({ "type": "thread_updated", "thread_id": thread_id }));
+            Json(json!({
+                "ok": v.get("exit_code").and_then(|x| x.as_i64()) == Some(0),
+                "exit_code": v.get("exit_code").cloned().unwrap_or(json!(0)),
+                "output": v.get("output").cloned().unwrap_or(json!("")),
+                "preview_url": script.preview_url,
+                "script": script.to_json(),
+            }))
+            .into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+// ── Agent Self-Customization Endpoints (Scoped X-OneAI-Theme-Token) ──────────
+
+#[derive(Deserialize, Default)]
+struct ThemeCliStateQuery {
+    guide: Option<String>,
+}
+
+async fn h_theme_cli_state(
+    State(state): State<Arc<AppState>>,
+    AxPath(_thread_id): AxPath<String>,
+    Query(q): Query<ThemeCliStateQuery>,
+) -> Json<Value> {
+    let settings = state.store.get_non_secret_settings();
+    let themes_dir = state.store.themes_dir.to_string_lossy().to_string();
+    let builtins: Vec<String> = ofch_core::themes::builtin_themes()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    let custom: Vec<Value> = ofch_core::themes::load_themes_dir(&state.store.themes_dir)
+        .into_iter()
+        .map(|t| {
+            json!({
+                "id": t.id,
+                "name": t.name,
+                "mode": t.mode,
+                "has_css": t.css.as_deref().map(|c| !c.trim().is_empty()).unwrap_or(false),
+                "has_syntax": t.syntax.is_some(),
+                "has_background": t.background_image.is_some(),
+            })
+        })
+        .collect();
+    let mut payload = json!({
+        "theme": settings.get("theme").cloned().unwrap_or(json!("light")),
+        "appearance_mode": settings.get("appearance_mode").cloned().unwrap_or(json!("light")),
+        "theme_light": settings.get("theme_light").cloned().unwrap_or(json!("light")),
+        "theme_dark": settings.get("theme_dark").cloned().unwrap_or(json!("dark")),
+        "sidebar_row_layout": settings.get("sidebar_row_layout").cloned().unwrap_or_else(ofch_core::customization::default_sidebar_row_layout),
+        "builtin_themes": builtins,
+        "custom_themes": custom,
+        "themes_dir": themes_dir,
+    });
+    if q.guide.is_some() {
+        payload["guide"] = Value::String(ofch_core::customization::build_customize_guide(&themes_dir));
+    }
+    Json(payload)
+}
+
+#[derive(Deserialize)]
+struct ThemeCliSetReq {
+    theme_id: Option<String>,
+    appearance_mode: Option<String>,
+}
+
+async fn h_theme_cli_set(
+    State(state): State<Arc<AppState>>,
+    AxPath(_thread_id): AxPath<String>,
+    Json(req): Json<ThemeCliSetReq>,
+) -> Response {
+    let mut patch = Map::new();
+    let mut chosen_mode: Option<String> = None;
+    if let Some(raw_id) = req.theme_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let clean = ofch_core::themes::sanitize_id(raw_id);
+        let mut all = ofch_core::themes::builtin_themes();
+        all.extend(ofch_core::themes::load_themes_dir(&state.store.themes_dir));
+        let Some(found) = all.into_iter().find(|t| t.id == clean) else {
+            return err_resp(StatusCode::NOT_FOUND, format!("Unknown theme id `{clean}`"));
+        };
+        patch.insert("theme".into(), Value::String(found.id.clone()));
+        if found.mode == "dark" {
+            patch.insert("theme_dark".into(), Value::String(found.id.clone()));
+        } else {
+            patch.insert("theme_light".into(), Value::String(found.id.clone()));
+        }
+        chosen_mode = Some(found.mode);
+    }
+    if let Some(mode) = req.appearance_mode.as_deref() {
+        patch.insert(
+            "appearance_mode".into(),
+            Value::String(ofch_core::customization::sanitize_appearance_mode(mode).into()),
+        );
+    } else if let Some(m) = chosen_mode {
+        patch.insert("appearance_mode".into(), Value::String(m));
+    }
+    if patch.is_empty() {
+        return err_resp(StatusCode::BAD_REQUEST, "Provide theme_id or appearance_mode");
+    }
+    let updated = state.store.update_settings(&patch);
+    state.broadcast(json!({ "type": "settings_changed" }));
+    Json(json!({
+        "ok": true,
+        "theme": updated.get("theme").cloned().unwrap_or(json!("light")),
+        "appearance_mode": updated.get("appearance_mode").cloned().unwrap_or(json!("light")),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ThemeCliPublishReq {
+    theme: Value,
+    activate: Option<bool>,
+}
+
+async fn h_theme_cli_publish(
+    State(state): State<Arc<AppState>>,
+    AxPath(_thread_id): AxPath<String>,
+    Json(req): Json<ThemeCliPublishReq>,
+) -> Response {
+    let Some(obj) = req.theme.as_object() else {
+        return err_resp(StatusCode::BAD_REQUEST, "theme must be a JSON object");
+    };
+    let Some(spec) = ofch_core::themes::parse_theme_object(obj, None, None) else {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            "Invalid theme object. Provide at least `name` and either `tokens` or `canvas` + `accent` hex colors.",
+        );
+    };
+    let builtin_ids: HashSet<String> = ofch_core::themes::builtin_themes()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    if builtin_ids.contains(&spec.id) {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            format!("Theme id `{}` is reserved by a built-in theme", spec.id),
+        );
+    }
+    if let Err(e) = ofch_core::themes::save_single_theme_file(&state.store.themes_dir, &spec) {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed saving theme file: {e}"));
+    }
+    let activated = req.activate.unwrap_or(true);
+    if activated {
+        let mut patch = Map::new();
+        patch.insert("theme".into(), Value::String(spec.id.clone()));
+        if spec.mode == "dark" {
+            patch.insert("theme_dark".into(), Value::String(spec.id.clone()));
+            patch.insert("appearance_mode".into(), Value::String("dark".into()));
+        } else {
+            patch.insert("theme_light".into(), Value::String(spec.id.clone()));
+            patch.insert("appearance_mode".into(), Value::String("light".into()));
+        }
+        let _ = state.store.update_settings(&patch);
+    }
+    state.broadcast(json!({ "type": "settings_changed" }));
+    Json(json!({
+        "ok": true,
+        "activated": activated,
+        "theme": spec.to_json(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct ThemeCliClearCssReq {
+    theme_id: Option<String>,
+}
+
+async fn h_theme_cli_clear_css(
+    State(state): State<Arc<AppState>>,
+    AxPath(_thread_id): AxPath<String>,
+    Json(req): Json<ThemeCliClearCssReq>,
+) -> Response {
+    let target_id = req
+        .theme_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            state
+                .store
+                .get_non_secret_settings()
+                .get("theme")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        })
+        .unwrap_or_default();
+    match ofch_core::themes::clear_theme_css_in_dir(&state.store.themes_dir, &target_id) {
+        Ok(changed) => {
+            state.broadcast(json!({ "type": "settings_changed" }));
+            Json(json!({ "ok": true, "theme_id": target_id, "cleared": changed })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+struct ThemeCliLayoutReq {
+    layout: Value,
+}
+
+async fn h_theme_cli_layout(
+    State(state): State<Arc<AppState>>,
+    AxPath(_thread_id): AxPath<String>,
+    Json(req): Json<ThemeCliLayoutReq>,
+) -> Response {
+    let validated = match ofch_core::customization::validate_sidebar_row_layout(&req.layout) {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+    };
+    let mut patch = Map::new();
+    patch.insert("sidebar_row_layout".into(), validated.clone());
+    let _ = state.store.update_settings(&patch);
+    state.broadcast(json!({ "type": "settings_changed" }));
+    Json(json!({
+        "ok": true,
+        "sidebar_row_layout": validated,
+    }))
+    .into_response()
+}
+
+async fn h_theme_cli_reset(
+    State(state): State<Arc<AppState>>,
+    AxPath(_thread_id): AxPath<String>,
+) -> Response {
+    let mut patch = Map::new();
+    patch.insert("theme".into(), Value::String("light".into()));
+    patch.insert("appearance_mode".into(), Value::String("light".into()));
+    patch.insert("theme_light".into(), Value::String("light".into()));
+    patch.insert("theme_dark".into(), Value::String("dark".into()));
+    patch.insert("font_sans".into(), Value::String("jakarta".into()));
+    patch.insert("font_mono".into(), Value::String("ibm-plex".into()));
+    patch.insert("font_composer".into(), Value::String(String::new()));
+    patch.insert("font_size_ui".into(), json!(ofch_core::customization::DEFAULT_UI_FONT_SIZE));
+    patch.insert("font_size_code".into(), json!(ofch_core::customization::DEFAULT_CODE_FONT_SIZE));
+    patch.insert("font_size_composer".into(), json!(ofch_core::customization::DEFAULT_COMPOSER_FONT_SIZE));
+    patch.insert("ui_density".into(), Value::String("default".into()));
+    patch.insert("chat_width".into(), Value::String("comfortable".into()));
+    patch.insert("sidebar_row_layout".into(), ofch_core::customization::default_sidebar_row_layout());
+    patch.insert("sidebar_width".into(), json!(0));
+    patch.insert("inspector_width".into(), json!(0));
+    patch.insert("terminal_height".into(), json!(0));
+    patch.insert("terminal_position".into(), Value::String("bottom".into()));
+    patch.insert("diff_layout".into(), Value::String("unified".into()));
+    patch.insert("diff_color_scheme".into(), Value::String("standard".into()));
+    patch.insert("diff_ignore_whitespace".into(), json!(false));
+    patch.insert("diff_default_expanded".into(), json!(true));
+    patch.insert("auto_open_inspector".into(), json!(false));
+    let _ = state.store.update_settings(&patch);
+    state.broadcast(json!({ "type": "settings_changed" }));
+    Json(json!({ "ok": true, "reset": true })).into_response()
 }
 
 fn enrich_project_json(p: Value, git_wrap: &[String]) -> (Value, String, Value) {
@@ -1371,10 +1974,18 @@ async fn h_create_thread(State(state): State<Arc<AppState>>, Json(req): Json<Thr
     };
     let settings = state.store.get_settings(false);
     let repo_path = PathBuf::from(proj.get("path").and_then(|v| v.as_str()).unwrap_or(""));
+    let project_cfg = ofch_core::customization::load_project_config(&repo_path)
+        .ok()
+        .flatten();
+    let cfg_approved = project_cfg
+        .as_ref()
+        .map(|c| state.store.is_ofch_json_approved(&repo_path.to_string_lossy(), &c.sha256))
+        .unwrap_or(false);
     let mut ws_path = repo_path.clone();
     let mut ws_mode = req
         .workspace_mode
         .or_else(|| proj.get("last_workspace_mode").and_then(|v| v.as_str()).map(String::from))
+        .or_else(|| project_cfg.as_ref().and_then(|c| c.default_workspace_mode.clone()))
         .unwrap_or_else(|| "worktree".into());
     let mut branch = String::new();
     let mut base_sha = String::new();
@@ -1421,6 +2032,7 @@ async fn h_create_thread(State(state): State<Arc<AppState>>, Json(req): Json<Thr
     let model = req
         .model
         .or_else(|| proj.get("last_model").and_then(|v| v.as_str()).map(String::from))
+        .or_else(|| project_cfg.as_ref().and_then(|c| c.default_model.clone()))
         .or(remote_default_model)
         .or_else(|| settings.get("default_model").and_then(|v| v.as_str()).map(String::from))
         .unwrap_or_else(|| DEFAULT_FALLBACK_MODEL.into());
@@ -1428,6 +2040,7 @@ async fn h_create_thread(State(state): State<Arc<AppState>>, Json(req): Json<Thr
         .effort
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+        .or_else(|| project_cfg.as_ref().and_then(|c| c.default_effort.clone()))
         .unwrap_or_else(|| "auto".into());
     let max_cost = req
         .max_cost_usd
@@ -1470,7 +2083,26 @@ async fn h_create_thread(State(state): State<Arc<AppState>>, Json(req): Json<Thr
         "updated_at": now,
     });
     let saved = state.store.save_thread(thread);
-    state.store.session_dir_for(&tid);
+    let sess_dir = state.store.session_dir_for(&tid);
+    if ws_mode == "worktree" && cfg_approved {
+        if let Some(cfg) = project_cfg {
+            for script in cfg.scripts.into_iter().filter(|s| s.run_on_worktree_create) {
+                let ws_c = ws_path.clone();
+                let sess_c = sess_dir.clone();
+                let cmd_c = script.command.clone();
+                let tid_c = tid.clone();
+                let st_c = state.clone();
+                if script.is_async {
+                    tokio::spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || run_local_shell(&ws_c, &sess_c, &cmd_c)).await;
+                        st_c.broadcast(json!({ "type": "thread_updated", "thread_id": tid_c }));
+                    });
+                } else {
+                    let _ = tokio::task::spawn_blocking(move || run_local_shell(&ws_c, &sess_c, &cmd_c)).await;
+                }
+            }
+        }
+    }
     if repo_synced {
         invalidate_project_git_cache(&state, &repo_path);
         state.broadcast(json!({ "type": "projects_changed" }));
@@ -1533,10 +2165,14 @@ async fn h_patch_thread(
         }
         list_changed = true;
     }
+    let was_archived = t.get("archived").and_then(|v| v.as_bool()).unwrap_or(false);
     if let Some(archived) = req.archived {
         t["archived"] = json!(archived);
         if archived {
             t["pinned"] = json!(false);
+            if !was_archived && t.get("workspace_mode").and_then(|v| v.as_str()) == Some("worktree") {
+                spawn_settle_scripts_if_approved(&state, &t);
+            }
         }
         list_changed = true;
     }
@@ -1599,11 +2235,48 @@ async fn h_delete_thread(State(state): State<Arc<AppState>>, AxPath(thread_id): 
     if let Some(ctrl) = state.active_runs.lock().unwrap().get(&thread_id) {
         ctrl.abort_flag.store(true, Ordering::Relaxed);
     }
+    if let Some(t) = state.store.get_thread(&thread_id) {
+        if t.get("workspace_mode").and_then(|v| v.as_str()) == Some("worktree") {
+            spawn_settle_scripts_if_approved(&state, &t);
+        }
+    }
     state.followups.lock().unwrap().remove(&thread_id);
     state.browser_mgr.close_sync(&thread_id);
     state.store.delete_thread(&thread_id);
     state.broadcast(json!({ "type": "threads_changed" }));
     Json(json!({ "ok": true }))
+}
+
+fn spawn_settle_scripts_if_approved(state: &Arc<AppState>, thread: &Value) {
+    let repo_path = thread.get("repo_path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let ws_path = PathBuf::from(thread.get("workspace_path").and_then(|v| v.as_str()).unwrap_or(""));
+    let tid = thread.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if repo_path.is_empty() || !ws_path.is_dir() || tid.is_empty() {
+        return;
+    }
+    let Ok(Some(cfg)) = ofch_core::customization::load_project_config(Path::new(&repo_path)) else {
+        return;
+    };
+    if !state.store.is_ofch_json_approved(&repo_path, &cfg.sha256) {
+        return;
+    }
+    let settle_scripts: Vec<String> = cfg
+        .scripts
+        .into_iter()
+        .filter(|s| s.run_on_settle)
+        .map(|s| s.command)
+        .collect();
+    if settle_scripts.is_empty() {
+        return;
+    }
+    let sess = state.store.session_dir_for(&tid);
+    tokio::spawn(async move {
+        for cmd in settle_scripts {
+            let ws_c = ws_path.clone();
+            let sess_c = sess.clone();
+            let _ = tokio::task::spawn_blocking(move || run_local_shell(&ws_c, &sess_c, &cmd)).await;
+        }
+    });
 }
 
 #[derive(Deserialize)]
@@ -2022,6 +2695,7 @@ fn spawn_claimed_run(state: Arc<AppState>, thread_id: String, initial_prompt: St
             let sess_dir = state.store.session_dir_for(&thread_id);
             let btok = state.browser_token_for(&thread_id);
             let ttok = state.timer_token_for(&thread_id);
+            ctrl.set_theme_token(state.theme_token_for(&thread_id));
             let mut res = run_thin_turn_loop(
                 &state.cloud,
                 &cur_prompt,
@@ -2177,6 +2851,63 @@ fn dispatch_timer_wakeup(state: Arc<AppState>, mut timer: ThreadTimer, reason: &
         "reason": reason,
     }));
     spawn_background_run(state, tid, wakeup_prompt);
+}
+
+/// Lightweight poller that detects external dotfile drops in `~/.one-ai-company-ofch/themes/`,
+/// CLI `ofch theme set ...` writes to `settings.json`, or edits to `keybindings.json` and pushes
+/// live SSE reload signals to the Desktop WebView.
+pub fn spawn_customization_watcher(state: Arc<AppState>) {
+    fn file_stamp(p: &Path) -> u64 {
+        let Ok(m) = fs::metadata(p) else { return 0 };
+        let modified = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        modified ^ (m.len().wrapping_mul(0x9e3779b97f4a7c15))
+    }
+
+    fn dir_stamp(dir: &Path) -> u64 {
+        let Ok(entries) = fs::read_dir(dir) else { return 0 };
+        let mut names: Vec<(String, u64)> = entries
+            .flatten()
+            .map(|e| {
+                let p = e.path();
+                (e.file_name().to_string_lossy().to_string(), file_stamp(&p))
+            })
+            .collect();
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut h: u64 = 14695981039346656037;
+        for (name, st) in names {
+            for b in name.as_bytes() {
+                h ^= *b as u64;
+                h = h.wrapping_mul(1099511628211);
+            }
+            h ^= st;
+            h = h.wrapping_mul(1099511628211);
+        }
+        h
+    }
+
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(1500));
+        let mut last_themes = dir_stamp(&state.store.themes_dir) ^ file_stamp(&state.store.settings_path);
+        let mut last_kb = file_stamp(&state.store.keybindings_path);
+        loop {
+            tick.tick().await;
+            let cur_themes = dir_stamp(&state.store.themes_dir) ^ file_stamp(&state.store.settings_path);
+            if cur_themes != last_themes {
+                last_themes = cur_themes;
+                state.broadcast(json!({ "type": "settings_changed" }));
+            }
+            let cur_kb = file_stamp(&state.store.keybindings_path);
+            if cur_kb != last_kb {
+                last_kb = cur_kb;
+                state.broadcast(json!({ "type": "keybindings_changed" }));
+            }
+        }
+    });
 }
 
 /// Durable UTC wall-clock background scheduler + zero-LLM Seatbelt-sandboxed gate watcher.
@@ -6409,6 +7140,177 @@ mod tests {
         assert_eq!(local_thr["base_sha"], json!(v3_sha));
         assert_eq!(fs::read_to_string(repo.join("ver.txt")).unwrap(), "v3\n");
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_customization_endpoints_theme_token_isolation_and_ofch_json_approval() {
+        let tmp = std::env::temp_dir().join(format!("oneai-custom-it-{}", random_hex(4)));
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(
+            repo.join("ofch.json"),
+            r#"{
+              "default_workspace_mode": "local",
+              "scripts": [
+                { "name": "Hello", "command": "echo hello-from-ofch-json", "icon": "play" }
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let ipc_token = random_hex(16);
+        let state = AppState::new(Some(tmp.join("desk")), ipc_token.clone(), "http://127.0.0.1:0".into());
+        let proj = state.store.add_project(&repo.to_string_lossy(), Some("demo")).unwrap();
+        let thr_req: ThreadCreateReq = serde_json::from_value(json!({ "project_id": proj["id"] })).unwrap();
+        assert_eq!(h_create_thread(State(state.clone()), Json(thr_req)).await.status(), StatusCode::OK);
+        let tid = state.store.list_threads()[0]["id"].as_str().unwrap().to_string();
+
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Scoped X-OneAI-Theme-Token works ONLY on its thread's /theme-cli/* endpoints, NEVER /api/settings
+        let ttok = state.theme_token_for(&tid);
+        let denied_settings = client
+            .get(format!("{base}/api/settings"))
+            .header("X-OneAI-Theme-Token", &ttok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied_settings.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong_thread = client
+            .get(format!("{base}/api/threads/thr-other/theme-cli/state"))
+            .header("X-OneAI-Theme-Token", &ttok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_thread.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Agent publishes a minimal seed theme + CSS (with a remote @import that gets stripped)
+        let pub_resp = client
+            .post(format!("{base}/api/threads/{tid}/theme-cli/publish"))
+            .header("X-OneAI-Theme-Token", &ttok)
+            .json(&json!({
+                "theme": {
+                    "name": "Agent Midnight",
+                    "canvas": "#0f141e",
+                    "accent": "#7aa2f7",
+                    "css": "@import 'https://evil.example/x.css'; [data-slot=\"sidebar\"] { border-right-width: 2px; }"
+                },
+                "activate": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pub_resp.status(), StatusCode::OK);
+        let pub_json: Value = pub_resp.json().await.unwrap();
+        let theme_id = pub_json["theme"]["id"].as_str().unwrap().to_string();
+        let saved_css = pub_json["theme"]["css"].as_str().unwrap_or("");
+        assert!(!saved_css.contains("evil.example"));
+        assert!(saved_css.contains("border-right-width"));
+
+        // 3. Agent sets sidebar row layout
+        let lay_resp = client
+            .post(format!("{base}/api/threads/{tid}/theme-cli/layout"))
+            .header("X-OneAI-Theme-Token", &ttok)
+            .json(&json!({
+                "layout": {
+                    "top": ["status", "title:wrap", "spacer", "cost"],
+                    "middle": ["branch:wide", "model"]
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(lay_resp.status(), StatusCode::OK);
+
+        // 4. Panic clear-css removes CSS from the custom theme
+        let clr_resp = client
+            .post(format!("{base}/api/threads/{tid}/theme-cli/clear-css"))
+            .header("X-OneAI-Theme-Token", &ttok)
+            .json(&json!({ "theme_id": theme_id }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(clr_resp.status(), StatusCode::OK);
+        assert_eq!(clr_resp.json::<Value>().await.unwrap()["cleared"], json!(true));
+
+        // 5. Keybindings GET/PUT round-trip
+        let kb_put = client
+            .put(format!("{base}/api/keybindings"))
+            .header("X-OneAI-IPC-Token", &ipc_token)
+            .json(&json!({
+                "rules": [{ "key": "mod+g", "command": "toggle_terminal", "when": "!modalOpen" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(kb_put.status(), StatusCode::OK);
+        let kb_get: Value = client
+            .get(format!("{base}/api/keybindings"))
+            .header("X-OneAI-IPC-Token", &ipc_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(kb_get["rules"][0]["command"], json!("toggle_terminal"));
+
+        // 6. ofch.json scripts are BLOCKED (403) until explicitly approved by SHA-256
+        let run_blocked = client
+            .post(format!("{base}/api/threads/{tid}/scripts/hello/run"))
+            .header("X-OneAI-IPC-Token", &ipc_token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(run_blocked.status(), StatusCode::FORBIDDEN);
+
+        let approve_resp = client
+            .post(format!("{base}/api/projects/{}/config/approve", proj["id"].as_str().unwrap()))
+            .header("X-OneAI-IPC-Token", &ipc_token)
+            .json(&json!({ "approve": true }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(approve_resp.status(), StatusCode::OK);
+
+        let run_ok = client
+            .post(format!("{base}/api/threads/{tid}/scripts/hello/run"))
+            .header("X-OneAI-IPC-Token", &ipc_token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(run_ok.status(), StatusCode::OK);
+        let run_body: Value = run_ok.json().await.unwrap();
+        assert_eq!(run_body["ok"], json!(true));
+        assert!(run_body["output"].as_str().unwrap_or("").contains("hello-from-ofch-json"));
+
+        // Mutating ofch.json by even 1 byte immediately invalidates SHA-256 approval!
+        fs::write(
+            repo.join("ofch.json"),
+            r#"{"scripts":[{"name":"Hello","command":"echo tampered"}]}"#,
+        )
+        .unwrap();
+        let run_tampered = client
+            .post(format!("{base}/api/threads/{tid}/scripts/hello/run"))
+            .header("X-OneAI-IPC-Token", &ipc_token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(run_tampered.status(), StatusCode::FORBIDDEN);
+
+        srv.abort();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

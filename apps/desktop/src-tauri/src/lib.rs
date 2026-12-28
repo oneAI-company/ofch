@@ -9,12 +9,14 @@ pub mod executor;
 pub mod git_ops;
 pub mod mcp;
 pub mod models;
+pub mod openvsx;
 pub mod remote;
 pub mod security;
 pub mod server;
 pub mod shell_path;
 pub mod skills;
 pub mod store;
+pub mod theme_cli;
 pub mod timers;
 pub mod transport;
 pub mod updates;
@@ -161,6 +163,25 @@ fn open_themes_folder(handle: tauri::State<'_, RuntimeHandle>) -> Result<String,
 }
 
 #[tauri::command]
+fn open_keybindings_file(handle: tauri::State<'_, RuntimeHandle>) -> Result<String, String> {
+    let path = &handle.state.store.keybindings_path;
+    if !path.exists() {
+        let _ = handle.state.store.set_keybindings(&serde_json::json!([]));
+    }
+    for cmd in ["cursor", "code"] {
+        if Command::new(cmd).arg(path).spawn().is_ok() {
+            return Ok(path.to_string_lossy().to_string());
+        }
+    }
+    Command::new("open")
+        .arg("-t")
+        .arg(path)
+        .spawn()
+        .map_err(|e| format!("Failed to open keybindings.json: {e}"))?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
@@ -240,6 +261,11 @@ pub fn run() {
         std::process::exit(code);
     }
 
+    if args.get(1).map(|s| s.as_str()) == Some("--theme-cli") {
+        let code = theme_cli::run_theme_cli(&args[2..]);
+        std::process::exit(code);
+    }
+
     shell_path::start();
 
     // 2. Ephemeral 256-bit per-launch IPC token & OS-assigned ephemeral loopback port (prevents port squatting)
@@ -281,6 +307,7 @@ pub fn run() {
             .expect("Tokio runtime");
         rt.block_on(async move {
             server::spawn_timer_scheduler(srv_state.clone());
+            server::spawn_customization_watcher(srv_state.clone());
             remote::spawn_remote_bridge(srv_state.clone());
             let router = server::build_router(srv_state);
             let listener = tokio::net::TcpListener::from_std(std_listener).expect("tokio TcpListener");
@@ -303,6 +330,7 @@ pub fn run() {
             get_ipc_config,
             open_in_editor,
             open_themes_folder,
+            open_keybindings_file,
             open_external_url,
             set_ui_zoom,
             pick_folder,

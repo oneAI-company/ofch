@@ -53,6 +53,7 @@ struct RunControlInner {
     steer_queue: Vec<String>,
     after_stop: Vec<String>,
     approved: Vec<String>,
+    theme_token: Option<String>,
 }
 
 impl RunControl {
@@ -66,8 +67,17 @@ impl RunControl {
                 steer_queue: Vec::new(),
                 after_stop: Vec::new(),
                 approved: Vec::new(),
+                theme_token: None,
             }),
         }
+    }
+
+    pub fn set_theme_token(&self, token: String) {
+        self.inner.lock().unwrap().theme_token = Some(token);
+    }
+
+    pub fn theme_token(&self) -> Option<String> {
+        self.inner.lock().unwrap().theme_token.clone()
     }
 
     pub fn trust_mode(&self) -> bool {
@@ -692,9 +702,9 @@ fn ensure_cli_trampolines(data_dir: &Path) -> PathBuf {
             let script = format!("#!/bin/sh\nexec \"{}\" {} \"$@\"\n", exe.display(), flag);
             write_script(&cli_path, &script);
         }
-        // Our own `ofch` only answers `ofch mcp`. Everything else goes to the CLI, if there is one.
+        // Our own `ofch` answers `ofch mcp` and `ofch theme`. Everything else goes to the CLI, if there is one.
         let script = format!(
-            "#!/bin/sh\nif [ \"$1\" = mcp ] && [ -n \"$OFCH_MCP_HOST\" ]; then shift; exec \"{}\" --mcp-cli \"$@\"; fi\nIFS=:\nfor d in $PATH; do\n  if [ -x \"$d/ofch\" ] && ! [ \"$d/ofch\" -ef \"$0\" ]; then exec \"$d/ofch\" \"$@\"; fi\ndone\necho 'ofch: the CLI is not installed' >&2\nexit 127\n",
+            "#!/bin/sh\nif [ \"$1\" = mcp ] && [ -n \"$OFCH_MCP_HOST\" ]; then shift; exec \"{0}\" --mcp-cli \"$@\"; fi\nif [ \"$1\" = theme ] && [ -n \"$ONEAI_THEME_TOKEN\" ]; then shift; exec \"{0}\" --theme-cli \"$@\"; fi\nIFS=:\nfor d in $PATH; do\n  if [ -x \"$d/ofch\" ] && ! [ \"$d/ofch\" -ef \"$0\" ]; then exec \"$d/ofch\" \"$@\"; fi\ndone\necho 'ofch: the CLI is not installed' >&2\nexit 127\n",
             exe.display()
         );
         write_script(&bin_dir.join("ofch"), &script);
@@ -1786,6 +1796,11 @@ pub async fn run_thin_turn_loop(
     }
     if !timer_token.is_empty() {
         bash_extra_env.insert("ONEAI_TIMER_TOKEN".into(), timer_token.to_string());
+    }
+    if let Some(tt) = control.theme_token() {
+        if !tt.is_empty() {
+            bash_extra_env.insert("ONEAI_THEME_TOKEN".into(), tt);
+        }
     }
 
     let mcp_host = {

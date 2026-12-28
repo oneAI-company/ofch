@@ -9,18 +9,22 @@ use std::path::Path;
 const BUILTIN_ARTIFACTS_SKILL: &str = include_str!("../resources/skills/artifacts/SKILL.md");
 const BUILTIN_BROWSER_SKILL: &str = include_str!("../resources/skills/browser-control/SKILL.md");
 const BUILTIN_TIMERS_SKILL: &str = include_str!("../resources/skills/timers/SKILL.md");
+const BUILTIN_CUSTOMIZE_SKILL: &str = include_str!("../resources/skills/customize-ofch/SKILL.md");
 
 pub fn ensure_builtin_skills_materialized(data_dir: &Path) {
     let root = data_dir.join("builtin_skills");
     let art_dir = root.join("artifacts");
     let brw_dir = root.join("browser-control");
     let tmr_dir = root.join("timers");
+    let cus_dir = root.join("customize-ofch");
     let _ = fs::create_dir_all(&art_dir);
     let _ = fs::create_dir_all(&brw_dir);
     let _ = fs::create_dir_all(&tmr_dir);
+    let _ = fs::create_dir_all(&cus_dir);
     let _ = fs::write(art_dir.join("SKILL.md"), BUILTIN_ARTIFACTS_SKILL);
     let _ = fs::write(brw_dir.join("SKILL.md"), BUILTIN_BROWSER_SKILL);
     let _ = fs::write(tmr_dir.join("SKILL.md"), BUILTIN_TIMERS_SKILL);
+    let _ = fs::write(cus_dir.join("SKILL.md"), BUILTIN_CUSTOMIZE_SKILL);
 }
 
 pub fn discover_skills(data_dir: &Path, workspace_dir: Option<&Path>) -> Vec<SkillMeta> {
