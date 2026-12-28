@@ -1992,7 +1992,6 @@ async fn h_create_thread(State(state): State<Arc<AppState>>, Json(req): Json<Thr
     let mut ws_path = repo_path.clone();
     let mut ws_mode = req
         .workspace_mode
-        .or_else(|| proj.get("last_workspace_mode").and_then(|v| v.as_str()).map(String::from))
         .or_else(|| project_cfg.as_ref().and_then(|c| c.default_workspace_mode.clone()))
         .unwrap_or_else(|| "worktree".into());
     let mut branch = String::new();
@@ -7254,6 +7253,20 @@ mod tests {
         assert_eq!(local_thr["branch"], json!("main"));
         assert_eq!(local_thr["base_sha"], json!(v3_sha));
         assert_eq!(fs::read_to_string(repo.join("ver.txt")).unwrap(), "v3\n");
+
+        // 3. Even after a previous thread used local mode, a new default thread still starts in a fresh worktree from main.
+        let req_default: ThreadCreateReq =
+            serde_json::from_value(json!({ "project_id": proj["id"] })).unwrap();
+        assert_eq!(h_create_thread(State(state.clone()), Json(req_default)).await.status(), StatusCode::OK);
+        let newest = state
+            .store
+            .list_threads()
+            .into_iter()
+            .find(|t| t["id"] != wt_thr["id"] && t["id"] != local_thr["id"])
+            .unwrap();
+        assert_eq!(newest["workspace_mode"], json!("worktree"));
+        assert_eq!(newest["base_sha"], json!(v3_sha));
+        assert_ne!(newest["workspace_path"], wt_thr["workspace_path"]);
 
         let _ = fs::remove_dir_all(&tmp);
     }
