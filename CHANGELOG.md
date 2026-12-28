@@ -2,6 +2,13 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.8.1
+
+- Cleaner chat view without the large duplicate title bar
+- Move Folder picker into the prompt box next to Trust
+- Move branch, turns, Copy, Fork, and Worktree to Context
+- Always start new threads in a fresh worktree from main
+
 ## 0.8.0
 
 - Sync sessions live between CLI, Desktop, and Phone
