@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { GitBranch } from "lucide-react";
 import { openExternalUrl } from "../lib/api";
 import { BENCHMARK_URL, computeSavings, fmtUsdShort, type SavingsConfig } from "../lib/savings";
@@ -54,7 +54,7 @@ interface InspectorProps {
   onRestoreArchived: () => Promise<void>;
 }
 
-export function Inspector({
+export const Inspector = memo(function Inspector({
   thread,
   transcript,
   artifacts,
@@ -493,4 +493,4 @@ export function Inspector({
       </div>
     </aside>
   );
-}
+});

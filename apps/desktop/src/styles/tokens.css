@@ -1266,7 +1266,7 @@ button { background: none; border: 0; padding: 0; cursor: pointer; }
   cursor: pointer;
   user-select: none;
   -webkit-user-select: none;
-  transition: background-color 0.12s, border-color 0.12s, box-shadow 0.12s;
+  transition: background-color 0.06s, border-color 0.06s, box-shadow 0.06s;
 }
 .thread-row:hover { background: var(--bg-hover); }
 .thread-row:focus-visible {
@@ -1279,6 +1279,7 @@ button { background: none; border: 0; padding: 0; cursor: pointer; }
 .thread-row.is-active {
   border-left-color: var(--accent-pine);
   background: var(--accent-pine-soft);
+  transition: none;
 }
 .thread-row.is-selected {
   border-left-color: var(--accent-pine);
@@ -3623,6 +3624,19 @@ button { background: none; border: 0; padding: 0; cursor: pointer; }
 .boot-skel-line-lg { width: 88%; height: 13px; }
 .boot-skel-line-md { width: 66%; height: 13px; }
 .boot-skel-line-sm { width: 42%; height: 13px; }
+
+@keyframes streamSkelReveal {
+  0% { opacity: 0; }
+  100% { opacity: 1; }
+}
+.stream-loading-skel {
+  padding: 20px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  opacity: 0;
+  animation: streamSkelReveal 0.14s ease-out 0.09s forwards;
+}
 
 .sb-skeleton {
   padding: 12px 10px;

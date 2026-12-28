@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, ChevronDown, Search, X } from "lucide-react";
 import type { HistoryItem } from "../lib/types";
@@ -135,7 +135,7 @@ function buildTurnEntries(turns: number, history: HistoryItem[]): TurnEntry[] {
   return out;
 }
 
-export function TurnPicker({
+export const TurnPicker = memo(function TurnPicker({
   turns,
   history,
   selectedTurn,
@@ -153,19 +153,23 @@ export function TurnPicker({
   const menuRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const entries = useMemo(() => buildTurnEntries(turns, history), [turns, history]);
+  const entries = useMemo(() => (open ? buildTurnEntries(turns, history) : []), [open, turns, history]);
 
   const counts = useMemo(
-    () => ({
-      all: entries.length,
-      replies: entries.filter((e) => e.hasReply).length,
-      errors: entries.filter((e) => e.hasError).length,
-      deep: entries.filter((e) => e.isDeep).length,
-    }),
-    [entries]
+    () =>
+      open
+        ? {
+            all: entries.length,
+            replies: entries.filter((e) => e.hasReply).length,
+            errors: entries.filter((e) => e.hasError).length,
+            deep: entries.filter((e) => e.isDeep).length,
+          }
+        : { all: 0, replies: 0, errors: 0, deep: 0 },
+    [open, entries]
   );
 
   const results: ScoredTurn[] = useMemo(() => {
+    if (!open) return [];
     const filtered = entries.filter((e) => {
       if (filter === "replies") return e.hasReply;
       if (filter === "errors") return e.hasError;
@@ -237,7 +241,7 @@ export function TurnPicker({
 
     scored.sort((a, b) => b.score - a.score || b.entry.turn - a.entry.turn);
     return scored;
-  }, [entries, filter, query]);
+  }, [open, entries, filter, query]);
 
   useEffect(() => {
     setActiveIdx(0);
@@ -456,4 +460,4 @@ export function TurnPicker({
         )}
     </div>
   );
-}
+});

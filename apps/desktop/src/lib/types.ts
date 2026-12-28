@@ -601,7 +601,10 @@ export interface Thread {
   steps?: PlanStep[];
   pending_approval?: PendingHostApproval | null;
   pending_shell_events?: PendingShellEvent[];
+  running_client?: string;
   history?: HistoryItem[];
+  history_compact?: boolean;
+  artifacts?: ArtifactMeta[];
 }
 
 export interface DiffLine {

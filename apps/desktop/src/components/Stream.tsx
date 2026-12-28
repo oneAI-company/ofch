@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { Clock, FileText, Sparkles } from "lucide-react";
 import type { HistoryItem, Thread, ThreadTimer } from "../lib/types";
 import { Markdown } from "./Markdown";
@@ -76,7 +76,221 @@ function summarizeCommand(cmd: string): string {
   return "Running command";
 }
 
-export function Stream({
+function fmtFileSize(n?: number): string {
+  if (!n) return "";
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${n} B`;
+}
+
+const UserHistoryRow = memo(function UserHistoryRow({
+  item,
+  idx,
+}: {
+  item: HistoryItem;
+  idx: number;
+}) {
+  return (
+    <div data-hist-idx={idx} data-message-role="user" className="msg-user">
+      {item.images && item.images.length > 0 && (
+        <div className="msg-user-images">
+          {item.images.map((img, iIdx) => (
+            <img
+              key={`${img.name}-${iIdx}`}
+              src={img.data_url}
+              alt={img.display_name || img.name}
+              title={img.display_name || img.name}
+              className="msg-user-img"
+            />
+          ))}
+        </div>
+      )}
+      {item.files && item.files.length > 0 && (
+        <div className="msg-user-files">
+          {item.files.map((f, fIdx) => (
+            <span key={`${f.name}-${fIdx}`} className="msg-user-file-chip" title={f.mime_type}>
+              <FileText size={12} />
+              <span>{f.display_name || f.name}</span>
+              {f.size_bytes ? <span className="msg-user-file-sz">{fmtFileSize(f.size_bytes)}</span> : null}
+            </span>
+          ))}
+        </div>
+      )}
+      {item.invoked_skills && item.invoked_skills.length > 0 && (
+        <div className="msg-user-skills">
+          {item.invoked_skills.map((skillName) => (
+            <span key={skillName} className="msg-user-skill-chip" title={`Invoked skill: ${skillName}`}>
+              <Sparkles size={11} />
+              <span>/{skillName}</span>
+            </span>
+          ))}
+        </div>
+      )}
+      {item.text ? <div className="msg-text">{item.text}</div> : null}
+    </div>
+  );
+});
+
+const TurnHistoryRow = memo(function TurnHistoryRow({
+  item,
+  idx,
+  fallbackModel,
+  showReasoning,
+  showToolTurns,
+  onRunCommand,
+  onCopyCode,
+  onOpenArtifact,
+}: {
+  item: HistoryItem;
+  idx: number;
+  fallbackModel: string;
+  showReasoning: boolean;
+  showToolTurns: boolean;
+  onRunCommand: (command: string) => void;
+  onCopyCode: () => void;
+  onOpenArtifact: (name: string) => void;
+}) {
+  const [openTools, setOpenTools] = useState<Record<number, boolean>>({});
+  const [thoughtsOpen, setThoughtsOpen] = useState(false);
+
+  const turnNo = item.turn || idx;
+  const hasVisibleContent = Boolean(
+    (item.text && item.text.trim()) ||
+    (item.artifacts && item.artifacts.length > 0) ||
+    (showReasoning && item.thoughts),
+  );
+  // Hide pure intermediate tool-only turns by default (enable via Settings -> Show intermediate tool & turn logs)
+  if (!showToolTurns && !hasVisibleContent) {
+    return null;
+  }
+
+  return (
+    <article id={`turn-${turnNo}`} data-hist-idx={idx} data-message-role="assistant" className="turn-block">
+      {showToolTurns && (
+        <div className="turn-head">
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+            <span className="arch-emblem" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none">
+                <path d="M7.5 18.5V11a4.5 4.5 0 0 1 9 0v7.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                <line x1="5" y1="18.5" x2="19" y2="18.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+                <circle cx="12" cy="11.2" r="1.8" fill="currentColor" />
+              </svg>
+            </span>
+            <strong>T{turnNo}</strong>
+            <span>{item.model || fallbackModel}</span>
+            {item.thinking_level ? (
+              <span style={{ color: "var(--ink-soft)" }}>· {item.thinking_level}</span>
+            ) : null}
+          </div>
+          {item.meter ? <span className="turn-meter">{item.meter.replace(/^\[|\]$/g, "")}</span> : null}
+        </div>
+      )}
+
+      {showReasoning && item.thoughts ? (
+        <div style={{ borderLeft: "2px solid var(--border-primary)", paddingLeft: 14, marginLeft: 10 }}>
+          <button
+            type="button"
+            onClick={() => setThoughtsOpen((v) => !v)}
+            style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-muted)" }}
+          >
+            {thoughtsOpen ? "▾ Hide reasoning" : "▸ Reasoning"}
+          </button>
+          {thoughtsOpen && (
+            <div style={{ marginTop: 6, fontSize: 14, color: "var(--ink-secondary)", whiteSpace: "pre-wrap" }}>
+              {item.thoughts}
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {showToolTurns && (item.tools || []).map((tool, tIdx) => {
+        const isOpen = !!openTools[tIdx] || tool.kind === "view_image";
+        return (
+          <div key={tIdx} className="tool-card">
+            <button
+              type="button"
+              className="tool-head"
+              onClick={() => setOpenTools((p) => ({ ...p, [tIdx]: !isOpen }))}
+            >
+              <div className="tool-head-left">
+                <span className="tool-kind">{tool.kind}</span>
+                <span className="tool-cmd" title={tool.cmd}>
+                  {tool.summary || tool.cmd}
+                </span>
+              </div>
+              <div className="tool-head-right">
+                <span style={{ color: tool.exit === 0 ? "var(--accent-pine)" : "var(--accent-error)", fontWeight: 600 }}>
+                  exit {tool.exit}
+                </span>
+                <span>{tool.duration}</span>
+              </div>
+            </button>
+
+            {isOpen && tool.kind === "view_image" && tool.image_data_url ? (
+              <div style={{ padding: 12, borderTop: "1px solid var(--border-faint)", background: "var(--bg-white)" }}>
+                <img
+                  src={tool.image_data_url}
+                  alt={tool.cmd}
+                  style={{ maxHeight: 240, maxWidth: "100%", borderRadius: 6, border: "1px solid var(--border-secondary)" }}
+                />
+              </div>
+            ) : null}
+
+            {isOpen && tool.output ? (
+              <div className="tool-out">
+                {tool.summary ? `$ ${tool.cmd}\n\n${tool.output}` : tool.output}
+              </div>
+            ) : null}
+          </div>
+        );
+      })}
+
+      {(item.artifacts || []).length > 0 && (
+        <div className="stream-artifacts">
+          {(item.artifacts || []).map((art) => (
+            <button
+              key={`${art.name}-${art.version}`}
+              type="button"
+              className="stream-artifact-row"
+              onClick={() => onOpenArtifact(art.name)}
+            >
+              <span className="stream-artifact-left">
+                <FileText size={14} style={{ color: "var(--accent-pine)", flexShrink: 0 }} />
+                <span className="stream-artifact-name">{art.name}</span>
+                <span className="stream-artifact-meta">
+                  {art.kind} · v{art.version}
+                </span>
+              </span>
+              <span className="stream-artifact-cta">Open →</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {item.text ? (
+        <div>
+          <Markdown text={item.text} onRunCommand={onRunCommand} onCopyCode={onCopyCode} />
+          <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 6 }}>
+            <button
+              type="button"
+              className="ghost-btn"
+              style={{ height: 24, fontSize: 11.5, padding: "0 8px", opacity: 0.72 }}
+              title="Copy this response"
+              onClick={async () => {
+                await navigator.clipboard.writeText(item.text || "");
+                onCopyCode();
+              }}
+            >
+              Copy response
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </article>
+  );
+});
+
+export const Stream = memo(function Stream({
   thread,
   showReasoning,
   showToolTurns = false,
@@ -92,8 +306,6 @@ export function Stream({
   onWakeTimer,
   onCancelTimer,
 }: StreamProps) {
-  const [openTools, setOpenTools] = useState<Record<string, boolean>>({});
-  const [openThoughts, setOpenThoughts] = useState<Record<number, boolean>>({});
   const [liveExpanded, setLiveExpanded] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -146,6 +358,19 @@ export function Stream({
       : "Sign in to One AI Company to run agents in this workspace.";
   } else if (thread.status.startsWith("error")) {
     stopNote = `Run ended with ${thread.status}.`;
+  }
+
+  if (thread.history === undefined && (thread.turns > 0 || thread.status === "running")) {
+    return (
+      <div className="stream-inner" data-slot="stream">
+        <div className="stream-loading-skel" aria-busy="true" aria-label="Loading thread">
+          <div className="boot-skel-bar boot-skel-kicker" />
+          <div className="boot-skel-bar boot-skel-line-lg" />
+          <div className="boot-skel-bar boot-skel-line-md" />
+          <div className="boot-skel-bar boot-skel-line-sm" />
+        </div>
+      </div>
+    );
   }
 
   const history: HistoryItem[] = thread.history || [];
@@ -208,191 +433,23 @@ export function Stream({
 
   return (
     <div className="stream-inner" data-slot="stream">
-      {history.map((item, idx) => {
-        if (item.kind === "user") {
-          const fmtSize = (n?: number) => {
-            if (!n) return "";
-            if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-            if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
-            return `${n} B`;
-          };
-          return (
-            <div key={`u-${idx}`} data-hist-idx={idx} data-message-role="user" className="msg-user">
-              {item.images && item.images.length > 0 && (
-                <div className="msg-user-images">
-                  {item.images.map((img, iIdx) => (
-                    <img
-                      key={`${img.name}-${iIdx}`}
-                      src={img.data_url}
-                      alt={img.display_name || img.name}
-                      title={img.display_name || img.name}
-                      className="msg-user-img"
-                    />
-                  ))}
-                </div>
-              )}
-              {item.files && item.files.length > 0 && (
-                <div className="msg-user-files">
-                  {item.files.map((f, fIdx) => (
-                    <span key={`${f.name}-${fIdx}`} className="msg-user-file-chip" title={f.mime_type}>
-                      <FileText size={12} />
-                      <span>{f.display_name || f.name}</span>
-                      {f.size_bytes ? <span className="msg-user-file-sz">{fmtSize(f.size_bytes)}</span> : null}
-                    </span>
-                  ))}
-                </div>
-              )}
-              {item.invoked_skills && item.invoked_skills.length > 0 && (
-                <div className="msg-user-skills">
-                  {item.invoked_skills.map((skillName) => (
-                    <span key={skillName} className="msg-user-skill-chip" title={`Invoked skill: ${skillName}`}>
-                      <Sparkles size={11} />
-                      <span>/{skillName}</span>
-                    </span>
-                  ))}
-                </div>
-              )}
-              {item.text ? <div className="msg-text">{item.text}</div> : null}
-            </div>
-          );
-        }
-
-        const turnNo = item.turn || idx;
-        const hasVisibleContent = Boolean(
-          (item.text && item.text.trim()) ||
-          (item.artifacts && item.artifacts.length > 0) ||
-          (showReasoning && item.thoughts),
-        );
-        // Hide pure intermediate tool-only turns by default (enable via Settings -> Show intermediate tool & turn logs)
-        if (!showToolTurns && !hasVisibleContent) {
-          return null;
-        }
-        return (
-          <article key={`t-${idx}`} id={`turn-${turnNo}`} data-hist-idx={idx} data-message-role="assistant" className="turn-block">
-            {showToolTurns && (
-              <div className="turn-head">
-                <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
-                  <span className="arch-emblem" aria-hidden="true">
-                    <svg viewBox="0 0 24 24" width="13" height="13" fill="none">
-                      <path d="M7.5 18.5V11a4.5 4.5 0 0 1 9 0v7.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-                      <line x1="5" y1="18.5" x2="19" y2="18.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
-                      <circle cx="12" cy="11.2" r="1.8" fill="currentColor" />
-                    </svg>
-                  </span>
-                  <strong>T{turnNo}</strong>
-                  <span>{item.model || thread.model}</span>
-                  {item.thinking_level ? (
-                    <span style={{ color: "var(--ink-soft)" }}>· {item.thinking_level}</span>
-                  ) : null}
-                </div>
-                {item.meter ? <span className="turn-meter">{item.meter.replace(/^\[|\]$/g, "")}</span> : null}
-              </div>
-            )}
-
-            {showReasoning && item.thoughts ? (
-              <div style={{ borderLeft: "2px solid var(--border-primary)", paddingLeft: 14, marginLeft: 10 }}>
-                <button
-                  type="button"
-                  onClick={() => setOpenThoughts((p) => ({ ...p, [idx]: !p[idx] }))}
-                  style={{ fontSize: 13.5, fontWeight: 500, color: "var(--ink-muted)" }}
-                >
-                  {openThoughts[idx] ? "▾ Hide reasoning" : "▸ Reasoning"}
-                </button>
-                {openThoughts[idx] && (
-                  <div style={{ marginTop: 6, fontSize: 14, color: "var(--ink-secondary)", whiteSpace: "pre-wrap" }}>
-                    {item.thoughts}
-                  </div>
-                )}
-              </div>
-            ) : null}
-
-            {showToolTurns && (item.tools || []).map((tool, tIdx) => {
-              const key = `${idx}-${tIdx}`;
-              const isOpen = !!openTools[key] || tool.kind === "view_image";
-              return (
-                <div key={key} className="tool-card">
-                  <button
-                    type="button"
-                    className="tool-head"
-                    onClick={() => setOpenTools((p) => ({ ...p, [key]: !isOpen }))}
-                  >
-                    <div className="tool-head-left">
-                      <span className="tool-kind">{tool.kind}</span>
-                      <span className="tool-cmd" title={tool.cmd}>
-                        {tool.summary || tool.cmd}
-                      </span>
-                    </div>
-                    <div className="tool-head-right">
-                      <span style={{ color: tool.exit === 0 ? "var(--accent-pine)" : "var(--accent-error)", fontWeight: 600 }}>
-                        exit {tool.exit}
-                      </span>
-                      <span>{tool.duration}</span>
-                    </div>
-                  </button>
-
-                  {isOpen && tool.kind === "view_image" && tool.image_data_url ? (
-                    <div style={{ padding: 12, borderTop: "1px solid var(--border-faint)", background: "var(--bg-white)" }}>
-                      <img
-                        src={tool.image_data_url}
-                        alt={tool.cmd}
-                        style={{ maxHeight: 240, maxWidth: "100%", borderRadius: 6, border: "1px solid var(--border-secondary)" }}
-                      />
-                    </div>
-                  ) : null}
-
-                  {isOpen && tool.output ? (
-                    <div className="tool-out">
-                      {tool.summary ? `$ ${tool.cmd}\n\n${tool.output}` : tool.output}
-                    </div>
-                  ) : null}
-                </div>
-              );
-            })}
-
-            {(item.artifacts || []).length > 0 && (
-              <div className="stream-artifacts">
-                {(item.artifacts || []).map((art) => (
-                  <button
-                    key={`${art.name}-${art.version}`}
-                    type="button"
-                    className="stream-artifact-row"
-                    onClick={() => onOpenArtifact(art.name)}
-                  >
-                    <span className="stream-artifact-left">
-                      <FileText size={14} style={{ color: "var(--accent-pine)", flexShrink: 0 }} />
-                      <span className="stream-artifact-name">{art.name}</span>
-                      <span className="stream-artifact-meta">
-                        {art.kind} · v{art.version}
-                      </span>
-                    </span>
-                    <span className="stream-artifact-cta">Open →</span>
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {item.text ? (
-              <div>
-                <Markdown text={item.text} onRunCommand={onRunCommand} onCopyCode={() => onCopyCode()} />
-                <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 6 }}>
-                  <button
-                    type="button"
-                    className="ghost-btn"
-                    style={{ height: 24, fontSize: 11.5, padding: "0 8px", opacity: 0.72 }}
-                    title="Copy this response"
-                    onClick={async () => {
-                      await navigator.clipboard.writeText(item.text || "");
-                      onCopyCode();
-                    }}
-                  >
-                    Copy response
-                  </button>
-                </div>
-              </div>
-            ) : null}
-          </article>
-        );
-      })}
+      {history.map((item, idx) =>
+        item.kind === "user" ? (
+          <UserHistoryRow key={`${thread.id}-u-${idx}`} item={item} idx={idx} />
+        ) : (
+          <TurnHistoryRow
+            key={`${thread.id}-t-${idx}`}
+            item={item}
+            idx={idx}
+            fallbackModel={thread.model}
+            showReasoning={showReasoning}
+            showToolTurns={showToolTurns}
+            onRunCommand={onRunCommand}
+            onCopyCode={onCopyCode}
+            onOpenArtifact={onOpenArtifact}
+          />
+        ),
+      )}
 
       {thread.status === "running" && (() => {
         const activeStep = (thread.steps || []).find((s) => s.status === "in_progress");
@@ -499,4 +556,4 @@ export function Stream({
       )}
     </div>
   );
-}
+});

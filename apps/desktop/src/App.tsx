@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp,
   FileText,
@@ -89,6 +89,7 @@ import {
 import { formatAgentCompletionReport } from "./lib/voiceTools";
 import { visibleText } from "./lib/visibleText";
 import { readStartupCache, writeStartupCache, type StartupShellCache } from "./lib/startupCache";
+import { ThreadLruCache, applyLoadedSkills, threadRenderSignature } from "./lib/threadCache";
 
 interface VoiceRequest {
   title: string;
@@ -205,11 +206,11 @@ export default function App() {
   const wasSignedInRef = useRef(false);
   const [confirmProviderChoice, setConfirmProviderChoice] = useState(false);
   const [cloudAgents, setCloudAgents] = useState<AutopilotAgent[]>([]);
-  const openSignInScreen = () => {
+  const openSignInScreen = useCallback(() => {
     setSettingsOpen(false);
     setRemoteModalOpen(false);
     setOnboardingDismissed(false);
-  };
+  }, []);
   const [remoteStatus, setRemoteStatus] = useState<RemoteStatus | null>(null);
   const [remoteModalOpen, setRemoteModalOpen] = useState(false);
   const [promoteProject, setPromoteProject] = useState<Project | null | undefined>(undefined);
@@ -220,6 +221,23 @@ export default function App() {
   const streamRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
+  const pendingJumpRef = useRef<{ threadId: string; historyIndex: number; turn: number | null } | null>(null);
+  const threadCacheRef = useRef(new ThreadLruCache(30));
+  const skillsCacheRef = useRef<Map<string, { skills: SkillItem[]; fetchedAt: number }>>(new Map());
+  const transcriptCacheRef = useRef<Map<string, { entries: TranscriptEntry[]; turns: number }>>(new Map());
+  const diffCacheRef = useRef<Map<string, { payload: DiffPayload; fetchedAt: number; turns: number }>>(new Map());
+  const diffInFlightRef = useRef<Set<string>>(new Set());
+  const prefetchInFlightRef = useRef<Set<string>>(new Set());
+  const artifactsRef = useRef<ArtifactMeta[]>(artifacts);
+  artifactsRef.current = artifacts;
+  const showToolTurnsRef = useRef(false);
+  showToolTurnsRef.current = Boolean(settings?.show_tool_turns);
+  const showReasoningRef = useRef(false);
+  showReasoningRef.current = Boolean(settings?.show_reasoning);
+  const inspectorOpenRef = useRef(inspectorOpen);
+  inspectorOpenRef.current = inspectorOpen;
+  const inspectorTabRef = useRef<InspectorTab>(inspectorTab);
+  inspectorTabRef.current = inspectorTab;
   const zoomRef = useRef<number>((() => {
     try {
       const saved = Number(window.localStorage.getItem("oneai.zoom"));
@@ -293,67 +311,124 @@ export default function App() {
     window.setTimeout(() => setToast((cur) => (cur === msg ? "" : cur)), 2800);
   }, []);
 
-  const refreshDiff = useCallback((threadId: string) => {
-    setDiffLoading(true);
+  const refreshHealth = useCallback(() => {
+    api
+      .health()
+      .then((h) => {
+        setTodaySpend(h.today_spend_usd);
+        setDailyCap(h.daily_cost_cap_usd);
+      })
+      .catch(() => {});
+  }, []);
+
+  const refreshDiff = useCallback((threadId: string, opts?: { background?: boolean }) => {
+    if (diffInFlightRef.current.has(threadId)) return;
+    diffInFlightRef.current.add(threadId);
+    const cached = diffCacheRef.current.get(threadId);
+    if (!opts?.background && !cached) setDiffLoading(true);
     api
       .getDiff(threadId)
       .then((d) => {
+        const turns =
+          activeThreadRef.current?.id === threadId
+            ? activeThreadRef.current.turns
+            : threadsRef.current.find((t) => t.id === threadId)?.turns ?? -1;
+        diffCacheRef.current.set(threadId, { payload: d, fetchedAt: Date.now(), turns });
         if (wantedThreadRef.current === threadId) setDiffPayload(d);
       })
       .catch(() => {})
       .finally(() => {
+        diffInFlightRef.current.delete(threadId);
         if (wantedThreadRef.current === threadId) setDiffLoading(false);
       });
   }, []);
 
-  const hydrateThreadSidePanes = useCallback(
-    (threadId: string) => {
-      api
-        .listArtifacts(threadId)
-        .then((art) => {
-          if (wantedThreadRef.current === threadId) setArtifacts(art.artifacts);
-        })
-        .catch(() => {});
-      api
-        .getSkills(threadId)
-        .then((sk) => {
-          if (wantedThreadRef.current === threadId) setSkills(sk);
-        })
-        .catch(() => {});
-      api
-        .getTranscript(threadId)
-        .then((tr) => {
-          if (wantedThreadRef.current === threadId) setTranscript(tr.entries);
-        })
-        .catch(() => {});
-      refreshDiff(threadId);
-      if (terminalOpenRef.current) {
-        api
-          .getTerminal(threadId, termTabRef.current)
-          .then((term) => {
-            if (wantedThreadRef.current === threadId) setTerminalText(term.text);
-          })
-          .catch(() => {});
+  const syncSkillsForThread = useCallback((thread: Thread, force = false) => {
+    const wsKey = thread.workspace_path || thread.repo_path || thread.project_id;
+    const cached = skillsCacheRef.current.get(wsKey);
+    const now = Date.now();
+    if (!force && cached && now - cached.fetchedAt < 20_000) {
+      if (wantedThreadRef.current === thread.id) {
+        setSkills(applyLoadedSkills(cached.skills, thread.skills_loaded));
       }
+      return;
+    }
+    lastSkillsRefreshRef.current = { threadId: thread.id, at: now };
+    api
+      .getSkills(thread.id, force ? { refresh: true } : undefined)
+      .then((sk) => {
+        skillsCacheRef.current.set(wsKey, { skills: sk, fetchedAt: Date.now() });
+        if (wantedThreadRef.current === thread.id) setSkills(sk);
+      })
+      .catch(() => {});
+  }, []);
+
+  const fetchThreadForCache = useCallback(async (threadId: string) => {
+    const compact = !showToolTurnsRef.current;
+    const includeThoughts = showReasoningRef.current;
+    const full = await api.getThread(threadId, {
+      compact,
+      includeThoughts,
+      includeArtifacts: true,
+    });
+    const arts = Array.isArray(full.artifacts) ? full.artifacts : [];
+    const entry = {
+      thread: full,
+      artifacts: arts,
+      compact: Boolean(full.history_compact),
+      includeThoughts,
+      fetchedAt: Date.now(),
+    };
+    threadCacheRef.current.set(threadId, entry);
+    return entry;
+  }, []);
+
+  const prefetchThread = useCallback(
+    (threadId: string) => {
+      if (!threadId || threadId === activeIdRef.current) return;
+      const existing = threadCacheRef.current.get(threadId);
+      if (existing) {
+        const needsUpgrade =
+          (existing.compact && showToolTurnsRef.current) ||
+          (!existing.includeThoughts && showReasoningRef.current);
+        if (!needsUpgrade && Date.now() - existing.fetchedAt < 15_000) return;
+      }
+      if (prefetchInFlightRef.current.has(threadId)) return;
+      prefetchInFlightRef.current.add(threadId);
+      fetchThreadForCache(threadId)
+        .catch(() => {})
+        .finally(() => {
+          prefetchInFlightRef.current.delete(threadId);
+        });
     },
-    [refreshDiff],
+    [fetchThreadForCache],
   );
 
   const refreshActiveDetails = useCallback(
-    async (threadId: string) => {
+    async (threadId: string, opts?: { force?: boolean }) => {
       try {
-        // Hydrate secondary panes and daily spend in parallel without blocking the main chat stream
-        hydrateThreadSidePanes(threadId);
-        api
-          .health()
-          .then((h) => {
-            setTodaySpend(h.today_spend_usd);
-            setDailyCap(h.daily_cost_cap_usd);
-          })
-          .catch(() => {});
-        const full = await api.getThread(threadId);
+        if (terminalOpenRef.current) {
+          api
+            .getTerminal(threadId, termTabRef.current)
+            .then((term) => {
+              if (wantedThreadRef.current === threadId) setTerminalText(term.text);
+            })
+            .catch(() => {});
+        }
+        const entry = await fetchThreadForCache(threadId);
         if (wantedThreadRef.current !== threadId) return;
-        setActiveThread(full);
+        const curThread = activeThreadRef.current;
+        const unchanged =
+          !opts?.force &&
+          curThread?.id === threadId &&
+          curThread.history !== undefined &&
+          threadRenderSignature(curThread, artifactsRef.current) ===
+            threadRenderSignature(entry.thread, entry.artifacts);
+        if (!unchanged) {
+          setActiveThread(entry.thread);
+          setArtifacts(entry.artifacts);
+        }
+        syncSkillsForThread(entry.thread);
       } catch (err) {
         if (wantedThreadRef.current !== threadId) return;
         // Opening failed: keep following the thread that is still on screen
@@ -361,18 +436,118 @@ export default function App() {
         notify(err instanceof Error ? err.message : "Failed refreshing thread");
       }
     },
-    [hydrateThreadSidePanes, notify],
+    [fetchThreadForCache, syncSkillsForThread, notify],
   );
 
-  /** Switch to a thread. `refreshActiveDetails` only reloads and never switches. */
+  /** Switch to a thread instantly using the in-memory LRU cache or optimistic sidebar metadata. */
   const openThread = useCallback(
     (threadId: string) => {
+      if (
+        wantedThreadRef.current === threadId &&
+        activeIdRef.current === threadId &&
+        activeThreadRef.current?.history !== undefined
+      ) {
+        return Promise.resolve();
+      }
       wantedThreadRef.current = threadId;
       agentRequestRef.current += 1;
-      return refreshActiveDetails(threadId);
+      setLiveActivity(null);
+      setSelectedArtifact(null);
+
+      const cached = threadCacheRef.current.get(threadId);
+      const summary = threadsRef.current.find((t) => t.id === threadId);
+      setTranscript(transcriptCacheRef.current.get(threadId)?.entries ?? []);
+      setDiffPayload(diffCacheRef.current.get(threadId)?.payload ?? null);
+
+      if (cached) {
+        setActiveThread(cached.thread);
+        setArtifacts(cached.artifacts);
+        syncSkillsForThread(cached.thread);
+        const needsUpgrade =
+          (cached.compact && showToolTurnsRef.current) ||
+          (!cached.includeThoughts && showReasoningRef.current);
+        const summaryNewer = Boolean(
+          summary &&
+            (summary.updated_at !== cached.thread.updated_at ||
+              summary.turns !== cached.thread.turns ||
+              summary.status !== cached.thread.status ||
+              summary.title !== cached.thread.title ||
+              summary.pinned !== cached.thread.pinned ||
+              summary.archived !== cached.thread.archived ||
+              summary.model !== cached.thread.model ||
+              summary.effort !== cached.thread.effort),
+        );
+        if (
+          !needsUpgrade &&
+          !summaryNewer &&
+          cached.thread.status !== "running" &&
+          Date.now() - cached.fetchedAt < 3000
+        ) {
+          return Promise.resolve();
+        }
+        return refreshActiveDetails(threadId, { force: needsUpgrade });
+      }
+
+      if (summary) {
+        setActiveThread(summary);
+        setArtifacts([]);
+        syncSkillsForThread(summary);
+      }
+      return refreshActiveDetails(threadId, { force: true });
     },
-    [refreshActiveDetails],
+    [refreshActiveDetails, syncSkillsForThread],
   );
+
+  // Lazy-load transcript.json ONLY when Inspector -> Context tab is actually open
+  useEffect(() => {
+    const tid = activeThread?.id;
+    const turns = activeThread?.turns ?? 0;
+    if (!inspectorOpen || inspectorTab !== "context" || !tid) return;
+    const cached = transcriptCacheRef.current.get(tid);
+    if (cached && cached.turns === turns) {
+      setTranscript(cached.entries);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getTranscript(tid)
+      .then((tr) => {
+        transcriptCacheRef.current.set(tid, { entries: tr.entries, turns });
+        if (!cancelled && wantedThreadRef.current === tid) setTranscript(tr.entries);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [inspectorOpen, inspectorTab, activeThread?.id, activeThread?.turns]);
+
+  // Lazy-load git diff ONLY when Inspector -> Diff tab is actually open
+  useEffect(() => {
+    const tid = activeThread?.id;
+    const turns = activeThread?.turns ?? 0;
+    if (!inspectorOpen || inspectorTab !== "diff" || !tid) return;
+    const cached = diffCacheRef.current.get(tid);
+    if (cached && cached.turns === turns && Date.now() - cached.fetchedAt < 5_000) {
+      setDiffPayload(cached.payload);
+      return;
+    }
+    if (cached) {
+      setDiffPayload(cached.payload);
+    }
+    refreshDiff(tid, { background: Boolean(cached) });
+  }, [inspectorOpen, inspectorTab, activeThread?.id, activeThread?.turns, refreshDiff]);
+
+  // If the user enables tool logs or reasoning while viewing a compact cached thread, upgrade in-place
+  useEffect(() => {
+    const cur = activeThreadRef.current;
+    if (!cur?.id) return;
+    const cached = threadCacheRef.current.get(cur.id);
+    const needsFullTools = Boolean(settings?.show_tool_turns && (cur.history_compact || cached?.compact));
+    const needsThoughts = Boolean(settings?.show_reasoning && cached && !cached.includeThoughts);
+    if (needsFullTools || needsThoughts) {
+      void refreshActiveDetails(cur.id, { force: true });
+    }
+  }, [settings?.show_tool_turns, settings?.show_reasoning, refreshActiveDetails]);
 
   const closeThread = useCallback(() => {
     wantedThreadRef.current = null;
@@ -442,9 +617,26 @@ export default function App() {
       setProjects(boot.projects);
       setThreads(boot.threads);
       if (boot.active_thread && (!wantedThreadRef.current || wantedThreadRef.current === boot.active_thread.id)) {
+        const bootArts = Array.isArray(boot.active_thread.artifacts) ? boot.active_thread.artifacts : [];
         wantedThreadRef.current = boot.active_thread.id;
+        threadCacheRef.current.set(boot.active_thread.id, {
+          thread: boot.active_thread,
+          artifacts: bootArts,
+          compact: Boolean(boot.active_thread.history_compact),
+          includeThoughts: Boolean(boot.settings.show_reasoning),
+          fetchedAt: Date.now(),
+        });
         setActiveThread(boot.active_thread);
-        hydrateThreadSidePanes(boot.active_thread.id);
+        setArtifacts(bootArts);
+        syncSkillsForThread(boot.active_thread);
+        if (terminalOpenRef.current) {
+          api
+            .getTerminal(boot.active_thread.id, termTabRef.current)
+            .then((term) => {
+              if (wantedThreadRef.current === boot.active_thread!.id) setTerminalText(term.text);
+            })
+            .catch(() => {});
+        }
       } else if (!boot.active_thread && !wantedThreadRef.current) {
         setActiveThread(null);
       }
@@ -482,7 +674,7 @@ export default function App() {
     } catch {
       setDaemonError("Connecting to local harness daemon…");
     }
-  }, [hydrateThreadSidePanes, refreshCloud]);
+  }, [syncSkillsForThread, refreshCloud]);
 
   useEffect(() => {
     void bootstrap();
@@ -500,16 +692,19 @@ export default function App() {
     return () => window.clearInterval(retry);
   }, [bootstrap, daemonError]);
 
-  // Persist lightweight sidebar shell metadata so subsequent launches paint real sessions on frame 1
+  // Persist lightweight sidebar shell metadata (debounced off the click critical path)
   useEffect(() => {
     if (!workspaceLoaded) return;
-    writeStartupCache({
-      projects,
-      threads,
-      activeThreadId: activeThread?.id ?? null,
-      todaySpend,
-      dailyCap,
-    });
+    const id = window.setTimeout(() => {
+      writeStartupCache({
+        projects,
+        threads,
+        activeThreadId: activeThread?.id ?? null,
+        todaySpend,
+        dailyCap,
+      });
+    }, 180);
+    return () => window.clearTimeout(id);
   }, [workspaceLoaded, projects, threads, activeThread?.id, todaySpend, dailyCap]);
 
   // Live SSE stream from embedded Rust local executor (authenticated via ephemeral IPC token)
@@ -577,22 +772,27 @@ export default function App() {
           }
           // The session may have ended
           loadCloudStatus().catch(() => {});
-        } else if (data.type === "artifacts_changed" && data.thread_id === activeIdRef.current) {
+        } else if (data.type === "artifacts_changed" && data.thread_id) {
+          const tid = String(data.thread_id);
           api
-            .listArtifacts(data.thread_id)
+            .listArtifacts(tid)
             .then((r) => {
-              setArtifacts(r.artifacts);
-              const firstChanged = Array.isArray(data.changed) && data.changed[0]?.name;
-              if (firstChanged) {
-                setSelectedArtifact(String(firstChanged));
-                setInspectorOpen(true);
-                setInspectorTab("artifacts");
+              threadCacheRef.current.setArtifacts(tid, r.artifacts);
+              if (tid === activeIdRef.current) {
+                setArtifacts(r.artifacts);
+                const firstChanged = Array.isArray(data.changed) && data.changed[0]?.name;
+                if (firstChanged) {
+                  setSelectedArtifact(String(firstChanged));
+                  setInspectorOpen(true);
+                  setInspectorTab("artifacts");
+                }
               }
             })
             .catch(() => {});
         } else if (data.type === "steps_updated" && data.thread_id) {
           const tid = String(data.thread_id);
           const nextSteps = Array.isArray(data.steps) ? data.steps : [];
+          threadCacheRef.current.patchThread(tid, (t) => ({ ...t, steps: nextSteps }));
           setThreads((prev) => prev.map((t) => (t.id === tid ? { ...t, steps: nextSteps } : t)));
           if (tid === activeIdRef.current) {
             setActiveThread((prev) => (prev && prev.id === tid ? { ...prev, steps: nextSteps } : prev));
@@ -600,6 +800,7 @@ export default function App() {
         } else if (data.type === "host_approval_required" && data.approval && data.thread_id) {
           const tid = String(data.thread_id);
           const apr = data.approval;
+          threadCacheRef.current.patchThread(tid, (t) => ({ ...t, pending_approval: apr }));
           setActiveThread((prev) => (prev && prev.id === tid ? { ...prev, pending_approval: apr } : prev));
           setThreads((prev) => prev.map((t) => (t.id === tid ? { ...t, pending_approval: apr } : t)));
           notify(`Host approval needed: ${String(apr.blocked_path || "credentials")}`);
@@ -607,6 +808,7 @@ export default function App() {
           setInspectorOpen(true);
           setInspectorTab("browser");
         } else if (data.type === "cloud_changed") {
+          skillsCacheRef.current.clear();
           refreshCloud();
           api.getSettings().then(setSettings).catch(() => {});
           api.models().then(setModels).catch(() => {});
@@ -621,6 +823,7 @@ export default function App() {
           api.listProjects({ cached: true }).then(setProjects).catch(() => {});
         } else if (data.type === "settings_changed") {
           api.getSettings().then(setSettings).catch(() => {});
+          refreshHealth();
         } else if (data.type === "keybindings_changed") {
           api.getKeybindings().then((kb) => {
             setKeybindings(kb.rules || []);
@@ -639,10 +842,12 @@ export default function App() {
           const errText = data.type === "error" ? String(data.error || "Run error") : undefined;
           void (async () => {
             try {
-              const [thr, artsRes] = await Promise.all([
-                api.getThread(finishedId),
-                api.listArtifacts(finishedId).catch(() => ({ artifacts: [] })),
-              ]);
+              const thr = await api.getThread(finishedId, {
+                compact: !showToolTurnsRef.current,
+                includeThoughts: showReasoningRef.current,
+                includeArtifacts: true,
+              });
+              const artsList = Array.isArray(thr.artifacts) ? thr.artifacts : [];
               const lastTurn = [...(thr.history || [])].reverse().find((h) => h.kind === "turn");
               const outcomeSummary =
                 data.type === "error"
@@ -655,18 +860,29 @@ export default function App() {
               const allArtNames =
                 recentArtNames.length > 0
                   ? recentArtNames
-                  : (artsRes.artifacts || []).slice(0, 4).map((a) => a.name);
+                  : artsList.slice(0, 4).map((a) => a.name);
               if (recentArtNames.length > 0 && finishedId === activeIdRef.current) {
-                setArtifacts(artsRes.artifacts || []);
+                setArtifacts(artsList);
                 setInspectorOpen(true);
                 setInspectorTab("artifacts");
-              } else if (data.type === "final" && finishedId === activeIdRef.current) {
+              } else if (
+                data.type === "final" &&
+                finishedId === activeIdRef.current &&
+                (autoOpenInspectorRef.current || (inspectorOpenRef.current && inspectorTabRef.current === "diff"))
+              ) {
                 const latestDiff = await api.getDiff(finishedId).catch(() => null);
-                if (latestDiff && wantedThreadRef.current === finishedId) {
-                  setDiffPayload(latestDiff);
-                  if (autoOpenInspectorRef.current && latestDiff.files.length > 0) {
-                    setInspectorOpen(true);
-                    setInspectorTab("diff");
+                if (latestDiff) {
+                  diffCacheRef.current.set(finishedId, {
+                    payload: latestDiff,
+                    fetchedAt: Date.now(),
+                    turns: thr.turns,
+                  });
+                  if (wantedThreadRef.current === finishedId) {
+                    setDiffPayload(latestDiff);
+                    if (autoOpenInspectorRef.current && latestDiff.files.length > 0) {
+                      setInspectorOpen(true);
+                      setInspectorTab("diff");
+                    }
                   }
                 }
               }
@@ -704,6 +920,17 @@ export default function App() {
             data.type,
           )
         ) {
+          if (data.thread_id) {
+            const evTid = String(data.thread_id);
+            transcriptCacheRef.current.delete(evTid);
+            diffCacheRef.current.delete(evTid);
+            if (evTid !== wantedThreadRef.current) {
+              threadCacheRef.current.invalidate(evTid);
+            }
+          }
+          if (["turn_end", "final", "error", "aborted", "timer_fired"].includes(data.type)) {
+            refreshHealth();
+          }
           api.listThreads().then(setThreads).catch(() => {});
           const wanted = wantedThreadRef.current;
           if (wanted && (!data.thread_id || data.thread_id === wanted)) {
@@ -719,7 +946,7 @@ export default function App() {
       cancelled = true;
       es?.close();
     };
-  }, [refreshActiveDetails, refreshCloud, loadCloudStatus, notify]);
+  }, [refreshActiveDetails, refreshHealth, refreshCloud, loadCloudStatus, notify]);
 
   const handleRunInTerminal = useCallback(
     async (command: string) => {
@@ -771,12 +998,15 @@ export default function App() {
     }
   }, [activeThread?.id, activeThread?.history?.length, activeThread?.turns, liveActivity, activeThread?.status, scrollToBottom]);
 
-  // Reset stick-to-bottom when switching threads
-  useEffect(() => {
+  // Snap straight to bottom before paint on thread switch or initial history hydration (no jump frame)
+  const activeHasHistory = activeThread?.history !== undefined;
+  useLayoutEffect(() => {
+    if (pendingJumpRef.current?.threadId === activeThread?.id) return;
     stickToBottomRef.current = true;
     setShowJumpBottom(false);
-    requestAnimationFrame(() => scrollToBottom(true));
-  }, [activeThread?.id, scrollToBottom]);
+    const el = streamRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [activeThread?.id, activeHasHistory]);
 
   const toggleZenMode = useCallback(() => {
     setZenMode((wasZen) => {
@@ -831,6 +1061,45 @@ export default function App() {
     mq.addEventListener("change", onChange);
     return () => mq.removeEventListener("change", onChange);
   }, []);
+
+  const handleNewThread = useCallback(
+    async (projectId: string) => {
+      try {
+        const viewedBefore = wantedThreadRef.current;
+        const thr = await api.createThread({ project_id: projectId });
+        threadCacheRef.current.set(thr.id, {
+          thread: thr,
+          artifacts: [],
+          compact: false,
+          includeThoughts: true,
+          fetchedAt: Date.now(),
+        });
+        setThreads(await api.listThreads());
+        // Creating a worktree can take a while; don't pull the user out of a thread opened meanwhile
+        if (wantedThreadRef.current === viewedBefore) await openThread(thr.id);
+        else notify("New thread is ready in the sidebar");
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed creating thread");
+      }
+    },
+    [openThread, notify],
+  );
+
+  const finishAddProject = useCallback(
+    async (pathStr: string) => {
+      try {
+        const proj = await api.addProject(pathStr.trim());
+        const list = await api.listProjects();
+        setProjects(list);
+        setAddFolderOpen(false);
+        notify(`Added ${proj.name}`);
+        await handleNewThread(proj.id);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Could not add folder");
+      }
+    },
+    [handleNewThread, notify],
+  );
 
   const handleRunProjectScript = useCallback(
     async (script: ProjectScript, approveFirst = false) => {
@@ -1019,7 +1288,7 @@ export default function App() {
     openThread,
   ]);
 
-  async function handleAddProject() {
+  const handleAddProject = useCallback(async () => {
     const picked = await nativePickFolder();
     if (picked) {
       await finishAddProject(picked);
@@ -1027,73 +1296,92 @@ export default function App() {
     }
     setFolderPathInput("");
     setAddFolderOpen(true);
-  }
+  }, [finishAddProject]);
 
-  async function handleAddReadonlyFolder(projectId: string, pathStr?: string) {
-    let target = pathStr?.trim();
-    if (!target) {
-      const picked = await nativePickFolder();
-      if (picked) {
-        target = picked;
-      } else {
-        const entered = window.prompt("Path to read-only reference folder:");
-        if (!entered || !entered.trim()) return;
-        target = entered.trim();
-      }
-    }
-    try {
-      const updated = await api.addReadonlyFolder(projectId, target);
-      setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-      if (activeThread && activeThread.project_id === projectId) {
-        await refreshActiveDetails(activeThread.id);
-      }
-      const base = target.split("/").filter(Boolean).pop() || target;
-      notify(`Attached read-only folder: ${base}`);
-    } catch (e) {
-      notify(String(e));
-    }
-  }
-
-  async function handleRemoveReadonlyFolder(projectId: string, pathStr: string) {
-    try {
-      const updated = await api.removeReadonlyFolder(projectId, pathStr);
-      setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
-      if (activeThread && activeThread.project_id === projectId) {
-        await refreshActiveDetails(activeThread.id);
-      }
-      notify("Removed read-only folder");
-    } catch (e) {
-      notify(String(e));
-    }
-  }
-
-  async function finishDeleteProject(proj: Project) {
-    try {
-      await api.deleteProject(proj.id);
-      setPendingDeleteProject(null);
-      const [nextProjects, nextThreads] = await Promise.all([api.listProjects(), api.listThreads()]);
-      setProjects(nextProjects);
-      setThreads(nextThreads);
-      if (activeThread?.project_id === proj.id) {
-        closeThread();
-        setLiveActivity(null);
-        if (nextThreads[0]) {
-          await openThread(nextThreads[0].id);
+  const handleAddReadonlyFolder = useCallback(
+    async (projectId: string, pathStr?: string) => {
+      let target = pathStr?.trim();
+      if (!target) {
+        const picked = await nativePickFolder();
+        if (picked) {
+          target = picked;
+        } else {
+          const entered = window.prompt("Path to read-only reference folder:");
+          if (!entered || !entered.trim()) return;
+          target = entered.trim();
         }
       }
-      notify(`Removed ${proj.name} from sidebar (local files untouched)`);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Could not remove folder");
-    }
-  }
+      try {
+        const updated = await api.addReadonlyFolder(projectId, target);
+        threadCacheRef.current.clear();
+        setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        const cur = activeThreadRef.current;
+        if (cur && cur.project_id === projectId) {
+          await refreshActiveDetails(cur.id, { force: true });
+        }
+        const base = target.split("/").filter(Boolean).pop() || target;
+        notify(`Attached read-only folder: ${base}`);
+      } catch (e) {
+        notify(String(e));
+      }
+    },
+    [refreshActiveDetails, notify],
+  );
 
-  function handleRequestDeleteProject(proj: Project, threadCount: number) {
-    if (threadCount === 0) {
-      void finishDeleteProject(proj);
-      return;
-    }
-    setPendingDeleteProject({ project: proj, threadCount });
-  }
+  const handleRemoveReadonlyFolder = useCallback(
+    async (projectId: string, pathStr: string) => {
+      try {
+        const updated = await api.removeReadonlyFolder(projectId, pathStr);
+        threadCacheRef.current.clear();
+        setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+        const cur = activeThreadRef.current;
+        if (cur && cur.project_id === projectId) {
+          await refreshActiveDetails(cur.id, { force: true });
+        }
+        notify("Removed read-only folder");
+      } catch (e) {
+        notify(String(e));
+      }
+    },
+    [refreshActiveDetails, notify],
+  );
+
+  const finishDeleteProject = useCallback(
+    async (proj: Project) => {
+      try {
+        await api.deleteProject(proj.id);
+        threadCacheRef.current.clear();
+        transcriptCacheRef.current.clear();
+        diffCacheRef.current.clear();
+        setPendingDeleteProject(null);
+        const [nextProjects, nextThreads] = await Promise.all([api.listProjects(), api.listThreads()]);
+        setProjects(nextProjects);
+        setThreads(nextThreads);
+        if (activeThreadRef.current?.project_id === proj.id) {
+          closeThread();
+          setLiveActivity(null);
+          if (nextThreads[0]) {
+            await openThread(nextThreads[0].id);
+          }
+        }
+        notify(`Removed ${proj.name} from sidebar (local files untouched)`);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Could not remove folder");
+      }
+    },
+    [closeThread, openThread, notify],
+  );
+
+  const handleRequestDeleteProject = useCallback(
+    (proj: Project, threadCount: number) => {
+      if (threadCount === 0) {
+        void finishDeleteProject(proj);
+        return;
+      }
+      setPendingDeleteProject({ project: proj, threadCount });
+    },
+    [finishDeleteProject],
+  );
 
   useEffect(() => {
     if (!pendingDeleteThreads || deletingThreads) return;
@@ -1104,62 +1392,72 @@ export default function App() {
     return () => document.removeEventListener("keydown", onKey);
   }, [pendingDeleteThreads, deletingThreads]);
 
-  async function handleBulkPinThreads(threadIds: string[], pinned: boolean) {
-    if (threadIds.length === 0) return;
-    const results = await Promise.allSettled(
-      threadIds.map((id) => api.patchThread(id, { pinned })),
-    );
-    const succeeded = results.filter((r) => r.status === "fulfilled").length;
-    const failed = results.length - succeeded;
-    const next = await api.listThreads().catch(() => null);
-    if (next) setThreads(next);
-    const curActive = activeIdRef.current;
-    if (curActive && threadIds.includes(curActive)) {
-      await refreshActiveDetails(curActive);
-    }
-    if (succeeded > 0) {
-      const noun = succeeded === 1 ? "thread" : "threads";
-      const base = pinned ? `Pinned ${succeeded} ${noun} to top` : `Unpinned ${succeeded} ${noun}`;
-      notify(failed > 0 ? `${base} (${failed} failed)` : base);
-    } else if (failed > 0) {
-      notify("Failed updating selected threads");
-    }
-  }
-
-  async function handleBulkArchiveThreads(threadIds: string[], archived: boolean) {
-    if (threadIds.length === 0) return;
-    const results = await Promise.allSettled(
-      threadIds.map((id) => api.patchThread(id, { archived })),
-    );
-    const succeededIds = new Set<string>();
-    results.forEach((r, idx) => {
-      if (r.status === "fulfilled") succeededIds.add(threadIds[idx]);
-    });
-    const succeeded = succeededIds.size;
-    const failed = results.length - succeeded;
-    const next = await api.listThreads().catch(() => null);
-    if (next) setThreads(next);
-    const curActive = activeIdRef.current;
-    if (archived && curActive && succeededIds.has(curActive)) {
-      const nextActive = (next || []).find((t) => !t.archived && !succeededIds.has(t.id));
-      if (nextActive) {
-        await openThread(nextActive.id);
-      } else {
-        closeThread();
+  const handleBulkPinThreads = useCallback(
+    async (threadIds: string[], pinned: boolean) => {
+      if (threadIds.length === 0) return;
+      const results = await Promise.allSettled(
+        threadIds.map((id) => api.patchThread(id, { pinned })),
+      );
+      threadIds.forEach((id) => threadCacheRef.current.invalidate(id));
+      const succeeded = results.filter((r) => r.status === "fulfilled").length;
+      const failed = results.length - succeeded;
+      const next = await api.listThreads().catch(() => null);
+      if (next) setThreads(next);
+      const curActive = activeIdRef.current;
+      if (curActive && threadIds.includes(curActive)) {
+        await refreshActiveDetails(curActive, { force: true });
       }
-    } else if (curActive && succeededIds.has(curActive)) {
-      await refreshActiveDetails(curActive);
-    }
-    if (succeeded > 0) {
-      const noun = succeeded === 1 ? "thread" : "threads";
-      const base = archived
-        ? `Archived ${succeeded} ${noun} (${succeeded === 1 ? "session" : "sessions"} preserved)`
-        : `Restored ${succeeded} ${noun} from archive`;
-      notify(failed > 0 ? `${base} (${failed} failed)` : base);
-    } else if (failed > 0) {
-      notify(archived ? "Failed archiving selected threads" : "Failed restoring selected threads");
-    }
-  }
+      if (succeeded > 0) {
+        const noun = succeeded === 1 ? "thread" : "threads";
+        const base = pinned ? `Pinned ${succeeded} ${noun} to top` : `Unpinned ${succeeded} ${noun}`;
+        notify(failed > 0 ? `${base} (${failed} failed)` : base);
+      } else if (failed > 0) {
+        notify("Failed updating selected threads");
+      }
+    },
+    [refreshActiveDetails, notify],
+  );
+
+  const handleBulkArchiveThreads = useCallback(
+    async (threadIds: string[], archived: boolean) => {
+      if (threadIds.length === 0) return;
+      const results = await Promise.allSettled(
+        threadIds.map((id) => api.patchThread(id, { archived })),
+      );
+      const succeededIds = new Set<string>();
+      results.forEach((r, idx) => {
+        if (r.status === "fulfilled") {
+          succeededIds.add(threadIds[idx]);
+          threadCacheRef.current.invalidate(threadIds[idx]);
+        }
+      });
+      const succeeded = succeededIds.size;
+      const failed = results.length - succeeded;
+      const next = await api.listThreads().catch(() => null);
+      if (next) setThreads(next);
+      const curActive = activeIdRef.current;
+      if (archived && curActive && succeededIds.has(curActive)) {
+        const nextActive = (next || []).find((t) => !t.archived && !succeededIds.has(t.id));
+        if (nextActive) {
+          await openThread(nextActive.id);
+        } else {
+          closeThread();
+        }
+      } else if (curActive && succeededIds.has(curActive)) {
+        await refreshActiveDetails(curActive, { force: true });
+      }
+      if (succeeded > 0) {
+        const noun = succeeded === 1 ? "thread" : "threads";
+        const base = archived
+          ? `Archived ${succeeded} ${noun} (${succeeded === 1 ? "session" : "sessions"} preserved)`
+          : `Restored ${succeeded} ${noun} from archive`;
+        notify(failed > 0 ? `${base} (${failed} failed)` : base);
+      } else if (failed > 0) {
+        notify(archived ? "Failed archiving selected threads" : "Failed restoring selected threads");
+      }
+    },
+    [openThread, closeThread, refreshActiveDetails, notify],
+  );
 
   async function finishBulkDeleteThreads(targets: Thread[]) {
     if (targets.length === 0 || deletingThreads) return;
@@ -1169,7 +1467,13 @@ export default function App() {
       const results = await Promise.allSettled(ids.map((id) => api.deleteThread(id)));
       const deletedIds = new Set<string>();
       results.forEach((r, idx) => {
-        if (r.status === "fulfilled") deletedIds.add(ids[idx]);
+        if (r.status === "fulfilled") {
+          const id = ids[idx];
+          deletedIds.add(id);
+          threadCacheRef.current.invalidate(id);
+          transcriptCacheRef.current.delete(id);
+          diffCacheRef.current.delete(id);
+        }
       });
       const succeeded = deletedIds.size;
       const failed = results.length - succeeded;
@@ -1209,7 +1513,8 @@ export default function App() {
     }
     try {
       const updated = await api.addThreadFolder(activeThread.id, { path: target, access });
-      setActiveThread((prev) => (prev?.id === updated.id ? updated : prev));
+      threadCacheRef.current.patchThread(updated.id, (prev) => ({ ...prev, ...updated }));
+      setActiveThread((prev) => (prev?.id === updated.id ? { ...prev, ...updated } : prev));
       setThreads(await api.listThreads());
       const base = target.split("/").filter(Boolean).pop() || target;
       notify(`Attached ${base} (${access === "rw" ? "Read + Write" : "Read-only"})`);
@@ -1222,7 +1527,8 @@ export default function App() {
     if (!activeThread) return;
     try {
       const updated = await api.patchThreadFolder(activeThread.id, { path: pathStr, access: nextAccess });
-      setActiveThread((prev) => (prev?.id === updated.id ? updated : prev));
+      threadCacheRef.current.patchThread(updated.id, (prev) => ({ ...prev, ...updated }));
+      setActiveThread((prev) => (prev?.id === updated.id ? { ...prev, ...updated } : prev));
       setThreads(await api.listThreads());
       const base = pathStr.split("/").filter(Boolean).pop() || pathStr;
       notify(`${base} → ${nextAccess === "rw" ? "Read + Write" : "Read-only (Seatbelt)"}`);
@@ -1235,7 +1541,8 @@ export default function App() {
     if (!activeThread) return;
     try {
       const updated = await api.removeThreadFolder(activeThread.id, pathStr);
-      setActiveThread((prev) => (prev?.id === updated.id ? updated : prev));
+      threadCacheRef.current.patchThread(updated.id, (prev) => ({ ...prev, ...updated }));
+      setActiveThread((prev) => (prev?.id === updated.id ? { ...prev, ...updated } : prev));
       setThreads(await api.listThreads());
       const base = pathStr.split("/").filter(Boolean).pop() || pathStr;
       notify(`Detached ${base} from thread`);
@@ -1244,45 +1551,30 @@ export default function App() {
     }
   }
 
-  async function finishAddProject(pathStr: string) {
-    try {
-      const proj = await api.addProject(pathStr.trim());
-      const list = await api.listProjects();
-      setProjects(list);
-      setAddFolderOpen(false);
-      notify(`Added ${proj.name}`);
-      await handleNewThread(proj.id);
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Could not add folder");
-    }
-  }
-
-  async function handleNewThread(projectId: string) {
-    try {
-      const viewedBefore = wantedThreadRef.current;
-      const thr = await api.createThread({ project_id: projectId });
-      setThreads(await api.listThreads());
-      // Creating a worktree can take a while; don't pull the user out of a thread opened meanwhile
-      if (wantedThreadRef.current === viewedBefore) await openThread(thr.id);
-      else notify("New thread is ready in the sidebar");
-    } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed creating thread");
-    }
-  }
-
-  const refreshThreadSkillsIfStale = useCallback((threadId: string | undefined, force = false) => {
-    if (!threadId) return;
-    const now = Date.now();
-    const prev = lastSkillsRefreshRef.current;
-    if (!force && prev.threadId === threadId && now - prev.at < 4000) return;
-    lastSkillsRefreshRef.current = { threadId, at: now };
-    api
-      .getSkills(threadId)
-      .then((list) => {
-        if (wantedThreadRef.current === threadId) setSkills(list);
-      })
-      .catch(() => {});
-  }, []);
+  const refreshThreadSkillsIfStale = useCallback(
+    (threadId: string | undefined, force = false) => {
+      if (!threadId) return;
+      const now = Date.now();
+      const prev = lastSkillsRefreshRef.current;
+      if (!force && prev.threadId === threadId && now - prev.at < 4000) return;
+      const thr =
+        activeThreadRef.current?.id === threadId
+          ? activeThreadRef.current
+          : threadsRef.current.find((t) => t.id === threadId);
+      if (thr) {
+        syncSkillsForThread(thr, force);
+        return;
+      }
+      lastSkillsRefreshRef.current = { threadId, at: now };
+      api
+        .getSkills(threadId, force ? { refresh: true } : undefined)
+        .then((list) => {
+          if (wantedThreadRef.current === threadId) setSkills(list);
+        })
+        .catch(() => {});
+    },
+    [syncSkillsForThread],
+  );
 
   const composerTrigger = useMemo(
     () => detectComposerTrigger(prompt, composerCursor),
@@ -1573,7 +1865,7 @@ export default function App() {
   }, [uploadDroppedPaths]);
 
   useEffect(() => {
-    setAttachedFiles([]);
+    setAttachedFiles((prev) => (prev.length === 0 ? prev : []));
   }, [activeThread?.id]);
 
   async function approveMcpChange(threadId: string, apr: Thread["pending_approval"], always: boolean) {
@@ -1822,8 +2114,6 @@ export default function App() {
     notify("Reset theme, fonts, panels, diff view, and sidebar rows to OFCH defaults");
   }
 
-  const pendingJumpRef = useRef<{ threadId: string; historyIndex: number; turn: number | null } | null>(null);
-
   const scrollAndFlashHistoryNode = useCallback((historyIndex: number, turn: number | null): boolean => {
     const node =
       document.querySelector<HTMLElement>(`[data-hist-idx="${historyIndex}"]`) ||
@@ -1869,13 +2159,15 @@ export default function App() {
     return () => window.cancelAnimationFrame(raf);
   }, [activeThread?.id, activeThread?.history?.length, scrollAndFlashHistoryNode]);
 
-  const sortedPaletteThreads = [...threads].sort((a, b) => {
-    if (Boolean(a.archived) !== Boolean(b.archived)) return a.archived ? 1 : -1;
-    if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-    return String(b.updated_at || "").localeCompare(String(a.updated_at || ""));
-  });
+  const paletteActions: PaletteAction[] = useMemo(() => {
+    if (!cmdkOpen) return [];
+    const sortedPaletteThreads = [...threads].sort((a, b) => {
+      if (Boolean(a.archived) !== Boolean(b.archived)) return a.archived ? 1 : -1;
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      return String(b.updated_at || "").localeCompare(String(a.updated_at || ""));
+    });
 
-  const paletteActions: PaletteAction[] = [
+    return [
     // ── Threads & Sessions ──────────────────────────────────────────────
     ...sortedPaletteThreads.map((t) => ({
       id: `thr-${t.id}`,
@@ -2168,6 +2460,27 @@ export default function App() {
       },
     },
   ];
+  }, [
+    cmdkOpen,
+    threads,
+    activeThread?.id,
+    settings,
+    effectiveActiveTheme.mode,
+    zenMode,
+    activeProjectConfig,
+    projects,
+    sidebarOpen,
+    artifacts.length,
+    cloudStatus,
+    openThread,
+    openSettings,
+    toggleZenMode,
+    refreshDiff,
+    handleRunProjectScript,
+    applyZoom,
+    notify,
+    openSignInScreen,
+  ]);
 
   useEffect(() => {
     setSelectedTurn(null);
@@ -2694,8 +3007,160 @@ export default function App() {
   const isRunning = activeThread?.status === "running";
   const isWaiting = !isRunning && (activeThread?.timers || []).length > 0;
   const isFocusSplit = !sidebarOpen && !inspectorOpen && !voiceOpen;
-  const savingsConfig = resolveSavingsConfig(cloudStatus, settings);
+  const savingsConfig = useMemo(() => resolveSavingsConfig(cloudStatus, settings), [cloudStatus, settings]);
   const titlebarSavings = activeThread ? formatSavingsCompact(activeThread.cost_usd || 0, savingsConfig) : "";
+
+  const handleSelectThreadFromSidebar = useCallback(
+    (tid: string) => {
+      setActiveAgent(null);
+      void openThread(tid);
+    },
+    [openThread],
+  );
+  const handleNewThreadFromSidebar = useCallback(
+    async (pid: string) => {
+      setActiveAgent(null);
+      await handleNewThread(pid);
+    },
+    [handleNewThread],
+  );
+  const handleRenameThreadFromSidebar = useCallback(
+    async (id: string, title: string) => {
+      await api.patchThread(id, { title });
+      threadCacheRef.current.invalidate(id);
+      setThreads(await api.listThreads());
+      if (activeIdRef.current === id) await refreshActiveDetails(id, { force: true });
+      notify("Thread renamed");
+    },
+    [refreshActiveDetails, notify],
+  );
+  const handleTogglePinThreadFromSidebar = useCallback(
+    async (id: string, pinned: boolean) => {
+      await api.patchThread(id, { pinned });
+      threadCacheRef.current.invalidate(id);
+      setThreads(await api.listThreads());
+      if (activeIdRef.current === id) await refreshActiveDetails(id, { force: true });
+      notify(pinned ? "Pinned thread to top" : "Unpinned thread");
+    },
+    [refreshActiveDetails, notify],
+  );
+  const handleToggleArchiveThreadFromSidebar = useCallback(
+    async (id: string, archived: boolean) => {
+      await api.patchThread(id, { archived });
+      threadCacheRef.current.invalidate(id);
+      const next = await api.listThreads();
+      setThreads(next);
+      if (archived && activeIdRef.current === id) {
+        const nextActive = next.find((t) => !t.archived && t.id !== id);
+        if (nextActive) {
+          await openThread(nextActive.id);
+        } else {
+          closeThread();
+        }
+      } else if (activeIdRef.current === id) {
+        await refreshActiveDetails(id, { force: true });
+      }
+      notify(archived ? "Archived thread (session preserved)" : "Restored thread from archive");
+    },
+    [openThread, closeThread, refreshActiveDetails, notify],
+  );
+  const handleCopyTextFromSidebar = useCallback(
+    (text: string, label: string) => {
+      navigator.clipboard?.writeText(text).catch(() => {});
+      notify(label);
+    },
+    [notify],
+  );
+  const handleDeleteThreadFromSidebar = useCallback(
+    async (id: string) => {
+      await api.deleteThread(id);
+      threadCacheRef.current.invalidate(id);
+      transcriptCacheRef.current.delete(id);
+      diffCacheRef.current.delete(id);
+      const next = await api.listThreads();
+      setThreads(next);
+      if (activeIdRef.current === id) {
+        closeThread();
+        const nextActive = next.find((t) => !t.archived) || next[0];
+        if (nextActive) await openThread(nextActive.id);
+      }
+    },
+    [closeThread, openThread],
+  );
+  const handleBulkDeleteThreadsFromSidebar = useCallback((selected: Thread[]) => {
+    setPendingDeleteThreads(selected);
+  }, []);
+  const handlePromoteProjectFromSidebar = useCallback(
+    (proj: Project | null) => {
+      if (!cloudStatus?.signed_in) {
+        notify("Sign in to One AI Cloud first to promote a repo");
+        openSignInScreen();
+      } else {
+        setPromoteProject(proj);
+      }
+    },
+    [cloudStatus?.signed_in, notify, openSignInScreen],
+  );
+
+  const handleStreamAbort = useCallback(async () => {
+    const tid = activeIdRef.current;
+    if (!tid) return;
+    await api.abortThread(tid);
+    notify("Stopping run…");
+  }, [notify]);
+  const handleStreamContinue = useCallback(async () => {
+    const thr = activeThreadRef.current;
+    if (!thr) return;
+    stickToBottomRef.current = true;
+    try {
+      await api.sendMessage(thr.id, {
+        prompt: "Continue from where the previous run stopped.",
+        mode: "send",
+        model: activeModelRef.current || thr.model,
+        effort: activeEffortRef.current || thr.effort,
+      });
+      await refreshActiveDetails(thr.id, { force: true });
+      requestAnimationFrame(() => scrollToBottom(true));
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to continue run");
+    }
+  }, [refreshActiveDetails, scrollToBottom, notify]);
+  const handleStreamCopyCode = useCallback(() => notify("Copied to clipboard"), [notify]);
+  const handleStreamOpenArtifact = useCallback((name: string) => {
+    setSelectedArtifact(name);
+    setInspectorOpen(true);
+    setInspectorTab("artifacts");
+  }, []);
+  const handleStreamStarterPrompt = useCallback((txt: string) => setPrompt(txt), []);
+  const handleStreamWakeTimer = useCallback(
+    async (timerId: string) => {
+      const tid = activeIdRef.current;
+      if (!tid) return;
+      try {
+        await api.wakeTimer(tid, timerId);
+        notify("Waking agent now…");
+        await refreshActiveDetails(tid, { force: true });
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed waking timer");
+      }
+    },
+    [notify, refreshActiveDetails],
+  );
+  const handleStreamCancelTimer = useCallback(
+    async (timerId: string) => {
+      const tid = activeIdRef.current;
+      if (!tid) return;
+      try {
+        await api.cancelTimer(tid, timerId);
+        notify("Timer cancelled");
+        await refreshActiveDetails(tid, { force: true });
+        setThreads(await api.listThreads());
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed cancelling timer");
+      }
+    },
+    [notify, refreshActiveDetails],
+  );
   const activeOnboarding =
     !daemonError && settings && cloudLoaded && !onboardingDismissed
       ? computeOnboardingState(settings, cloudStatus, {
@@ -2903,68 +3368,19 @@ export default function App() {
             onDeleteProject={handleRequestDeleteProject}
             onAddReadonlyFolder={handleAddReadonlyFolder}
             onRemoveReadonlyFolder={handleRemoveReadonlyFolder}
-            onNewThread={async (pid) => {
-              setActiveAgent(null);
-              await handleNewThread(pid);
-            }}
-            onSelectThread={(tid) => {
-              setActiveAgent(null);
-              void openThread(tid);
-            }}
-            onRenameThread={async (id, title) => {
-              await api.patchThread(id, { title });
-              setThreads(await api.listThreads());
-              if (activeThread?.id === id) await refreshActiveDetails(id);
-              notify("Thread renamed");
-            }}
-            onTogglePinThread={async (id, pinned) => {
-              await api.patchThread(id, { pinned });
-              setThreads(await api.listThreads());
-              if (activeThread?.id === id) await refreshActiveDetails(id);
-              notify(pinned ? "Pinned thread to top" : "Unpinned thread");
-            }}
-            onToggleArchiveThread={async (id, archived) => {
-              await api.patchThread(id, { archived });
-              const next = await api.listThreads();
-              setThreads(next);
-              if (archived && activeThread?.id === id) {
-                const nextActive = next.find((t) => !t.archived && t.id !== id);
-                if (nextActive) {
-                  await openThread(nextActive.id);
-                } else {
-                  closeThread();
-                }
-              } else if (activeThread?.id === id) {
-                await refreshActiveDetails(id);
-              }
-              notify(archived ? "Archived thread (session preserved)" : "Restored thread from archive");
-            }}
-            onCopyText={(text, label) => {
-              navigator.clipboard?.writeText(text).catch(() => {});
-              notify(label);
-            }}
-            onDeleteThread={async (id) => {
-              await api.deleteThread(id);
-              const next = await api.listThreads();
-              setThreads(next);
-              if (activeThread?.id === id) {
-                closeThread();
-                const nextActive = next.find((t) => !t.archived) || next[0];
-                if (nextActive) await openThread(nextActive.id);
-              }
-            }}
+            onNewThread={handleNewThreadFromSidebar}
+            onSelectThread={handleSelectThreadFromSidebar}
+            onHoverThread={prefetchThread}
+            onRenameThread={handleRenameThreadFromSidebar}
+            onTogglePinThread={handleTogglePinThreadFromSidebar}
+            onToggleArchiveThread={handleToggleArchiveThreadFromSidebar}
+            onCopyText={handleCopyTextFromSidebar}
+            onDeleteThread={handleDeleteThreadFromSidebar}
             onBulkPinThreads={handleBulkPinThreads}
             onBulkArchiveThreads={handleBulkArchiveThreads}
-            onBulkDeleteThreads={(selected) => setPendingDeleteThreads(selected)}
+            onBulkDeleteThreads={handleBulkDeleteThreadsFromSidebar}
             onOpenCloudLogin={openSignInScreen}
-            onPromoteProject={(proj) => {
-              if (!cloudStatus?.signed_in) {
-                notify("Sign in to One AI Cloud first to promote a repo");
-                openSignInScreen();
-              } else {
-                setPromoteProject(proj);
-              }
-            }}
+            onPromoteProject={handlePromoteProjectFromSidebar}
             onSelectCloudAgent={selectCloudAgent}
           />
         )}
@@ -3139,54 +3555,16 @@ export default function App() {
                       showReasoning={Boolean(settings?.show_reasoning)}
                       showToolTurns={Boolean(settings?.show_tool_turns)}
                       liveActivity={liveActivity}
-                      onAbort={async () => {
-                        await api.abortThread(activeThread.id);
-                        notify("Stopping run…");
-                      }}
-                      onContinue={async () => {
-                        stickToBottomRef.current = true;
-                        try {
-                          await api.sendMessage(activeThread.id, {
-                            prompt: "Continue from where the previous run stopped.",
-                            mode: "send",
-                            model: activeModelRef.current || activeThread.model,
-                            effort: activeEffortRef.current || activeThread.effort,
-                          });
-                          await refreshActiveDetails(activeThread.id);
-                          requestAnimationFrame(() => scrollToBottom(true));
-                        } catch (err) {
-                          notify(err instanceof Error ? err.message : "Failed to continue run");
-                        }
-                      }}
+                      onAbort={handleStreamAbort}
+                      onContinue={handleStreamContinue}
                       signedIn={Boolean(cloudStatus?.signed_in)}
                       onSignIn={openSignInScreen}
                       onRunCommand={handleRunInTerminal}
-                      onCopyCode={() => notify("Copied to clipboard")}
-                      onOpenArtifact={(name) => {
-                        setSelectedArtifact(name);
-                        setInspectorOpen(true);
-                        setInspectorTab("artifacts");
-                      }}
-                      onStarterPrompt={(txt) => setPrompt(txt)}
-                      onWakeTimer={async (timerId) => {
-                        try {
-                          await api.wakeTimer(activeThread.id, timerId);
-                          notify("Waking agent now…");
-                          await refreshActiveDetails(activeThread.id);
-                        } catch (err) {
-                          notify(err instanceof Error ? err.message : "Failed waking timer");
-                        }
-                      }}
-                      onCancelTimer={async (timerId) => {
-                        try {
-                          await api.cancelTimer(activeThread.id, timerId);
-                          notify("Timer cancelled");
-                          await refreshActiveDetails(activeThread.id);
-                          setThreads(await api.listThreads());
-                        } catch (err) {
-                          notify(err instanceof Error ? err.message : "Failed cancelling timer");
-                        }
-                      }}
+                      onCopyCode={handleStreamCopyCode}
+                      onOpenArtifact={handleStreamOpenArtifact}
+                      onStarterPrompt={handleStreamStarterPrompt}
+                      onWakeTimer={handleStreamWakeTimer}
+                      onCancelTimer={handleStreamCancelTimer}
                     />
                   </div>
                   {showJumpBottom && (
@@ -4149,7 +4527,14 @@ export default function App() {
             selectedArtifact={selectedArtifact}
             onSelectArtifact={setSelectedArtifact}
             onRefreshArtifacts={() => {
-              api.listArtifacts(activeThread.id).then((r) => setArtifacts(r.artifacts)).catch(() => {});
+              const tid = activeThread.id;
+              api
+                .listArtifacts(tid)
+                .then((r) => {
+                  threadCacheRef.current.setArtifacts(tid, r.artifacts);
+                  if (wantedThreadRef.current === tid) setArtifacts(r.artifacts);
+                })
+                .catch(() => {});
             }}
             activeTab={inspectorTab}
             onTabChange={(tab) => {
@@ -4164,8 +4549,12 @@ export default function App() {
             onCommit={async (msg) => {
               try {
                 const res = await api.commit(activeThread.id, msg);
+                diffCacheRef.current.delete(activeThread.id);
                 notify(`Committed ${res.sha}`);
-                await refreshActiveDetails(activeThread.id);
+                await refreshActiveDetails(activeThread.id, { force: true });
+                if (inspectorOpenRef.current && inspectorTabRef.current === "diff") {
+                  refreshDiff(activeThread.id);
+                }
               } catch (err) {
                 notify(err instanceof Error ? err.message : "Commit failed");
               }
@@ -4180,12 +4569,16 @@ export default function App() {
               }
             }}
             onPrune={async (index) => {
-              const res = await api.pruneTranscript(activeThread.id, index);
+              const tid = activeThread.id;
+              const res = await api.pruneTranscript(tid, index);
+              transcriptCacheRef.current.set(tid, { entries: res.entries, turns: activeThread.turns });
               setTranscript(res.entries);
               notify(`Pruned ${(res.bytes_saved / 1000).toFixed(1)} KB from transcript.json`);
             }}
             onRollback={async () => {
-              const res = await api.rollbackTranscript(activeThread.id);
+              const tid = activeThread.id;
+              const res = await api.rollbackTranscript(tid);
+              transcriptCacheRef.current.set(tid, { entries: res.entries, turns: activeThread.turns });
               setTranscript(res.entries);
               notify("Rolled back to transcript.last_good.json");
             }}
@@ -4499,7 +4892,11 @@ export default function App() {
           onSyncCloudSkills={async () => {
             try {
               const r = await api.cloudSyncSkills();
-              if (activeThread) await refreshActiveDetails(activeThread.id);
+              skillsCacheRef.current.clear();
+              if (activeThread) {
+                syncSkillsForThread(activeThread, true);
+                await refreshActiveDetails(activeThread.id);
+              }
               notify(`Synced ${r.count} company skills`);
             } catch (err) {
               notify(err instanceof Error ? err.message : "Skill sync failed");

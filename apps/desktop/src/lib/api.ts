@@ -70,7 +70,7 @@ export function getCachedIpcToken(): string {
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const { url, token } = await ensureIpcConfig();
   const headers: Record<string, string> = {
-    "Content-Type": "application/json",
+    ...(init?.body !== undefined ? { "Content-Type": "application/json" } : {}),
     ...(token ? { "X-OneAI-IPC-Token": token } : {}),
     ...((init?.headers as Record<string, string>) || {}),
   };
@@ -175,7 +175,17 @@ export const api = {
   },
   createThread: (body: { project_id: string; title?: string; workspace_mode?: string; model?: string; effort?: string }) =>
     req<Thread>("/api/threads", { method: "POST", body: JSON.stringify(body) }),
-  getThread: (id: string) => req<Thread>(`/api/threads/${id}`),
+  getThread: (
+    id: string,
+    opts?: { compact?: boolean; includeThoughts?: boolean; includeArtifacts?: boolean },
+  ) => {
+    const params = new URLSearchParams();
+    if (opts?.compact) params.set("compact", "true");
+    if (opts?.includeThoughts === false) params.set("include_thoughts", "false");
+    if (opts?.includeArtifacts) params.set("include_artifacts", "true");
+    const qs = params.toString();
+    return req<Thread>(qs ? `/api/threads/${id}?${qs}` : `/api/threads/${id}`);
+  },
   patchThread: (id: string, body: Partial<Thread>) =>
     req<Thread>(`/api/threads/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteThread: (id: string) => req<{ ok: boolean }>(`/api/threads/${id}`, { method: "DELETE" }),
@@ -277,7 +287,8 @@ export const api = {
   rollbackTranscript: (id: string) =>
     req<{ entries: TranscriptEntry[] }>(`/api/threads/${id}/transcript/rollback`, { method: "POST" }),
 
-  getSkills: (id: string) => req<SkillItem[]>(`/api/threads/${id}/skills`),
+  getSkills: (id: string, opts?: { refresh?: boolean }) =>
+    req<SkillItem[]>(opts?.refresh ? `/api/threads/${id}/skills?refresh=true` : `/api/threads/${id}/skills`),
   getTerminal: (id: string, tab: "shell" | "bash" | "logs" | "events") =>
     req<{ text: string }>(`/api/threads/${id}/terminal?tab=${tab}`),
   runTerminal: (id: string, command: string) =>
