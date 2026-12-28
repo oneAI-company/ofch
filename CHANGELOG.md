@@ -2,6 +2,11 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.10.1
+
+- Include MCP tool schemas right away on invalid arguments
+- Skip extra schema-lookup retries in CLI and Desktop
+
 ## 0.10.0
 
 - Shift-click or Cmd-click to select multiple threads
