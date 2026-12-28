@@ -2,6 +2,12 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.10.0
+
+- Shift-click or Cmd-click to select multiple threads
+- Pin, archive, restore, or delete selected threads at once
+- Select ranges with Shift+Arrow keys and Esc to clear
+
 ## 0.9.0
 
 - Invoke skills with /skill and $skill in CLI and Desktop
