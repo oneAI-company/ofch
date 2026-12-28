@@ -184,7 +184,14 @@ impl Connection {
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let answer = self.send(&msg, Some(id))?;
         match answer.get("error") {
-            Some(err) => Err(format!("MCP error: {}", err["message"].as_str().map_or_else(|| err.to_string(), String::from))),
+            Some(err) => {
+                let detail = err["message"].as_str().map_or_else(|| err.to_string(), String::from);
+                if err["code"].as_i64() == Some(-32602) {
+                    Err(format!("MCP error (-32602): {detail}"))
+                } else {
+                    Err(format!("MCP error: {detail}"))
+                }
+            }
             None => Ok(answer.get("result").cloned().unwrap_or(Value::Null)),
         }
     }
@@ -322,12 +329,33 @@ pub fn changes_something(tool: &Value) -> bool {
 const MAX_DESCRIBED_TOOLS: usize = 40;
 const MAX_NAMED_TOOLS: usize = 500;
 
+/// Exact tool names that `describe_tools` prints full `inputSchema` definitions for.
+pub fn exact_tool_queries(tools: &[Value], queries: &[String]) -> Vec<String> {
+    if queries.is_empty() {
+        return Vec::new();
+    }
+    let matched: Vec<String> = queries
+        .iter()
+        .filter(|q| tools.iter().any(|t| t["name"].as_str() == Some(q.as_str())))
+        .cloned()
+        .collect();
+    if matched.len() == queries.len() {
+        matched
+    } else {
+        Vec::new()
+    }
+}
+
 /// The tool list as text. `queries` are tool names, which shows their parameters, or words to search for.
 /// What is printed here is paid for as tokens, so parameters only appear for the tools that were asked for.
 pub fn describe_tools(server: &str, tools: &[Value], queries: &[String], max_desc: usize) -> String {
     let field = |t: &Value, k: &str| t[k].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
-    let exact: Vec<&Value> = queries.iter().filter_map(|q| tools.iter().find(|t| t["name"].as_str() == Some(q))).collect();
-    if !exact.is_empty() && exact.len() == queries.len() {
+    let exact_names = exact_tool_queries(tools, queries);
+    if !exact_names.is_empty() {
+        let exact: Vec<&Value> = exact_names
+            .iter()
+            .filter_map(|q| tools.iter().find(|t| t["name"].as_str() == Some(q.as_str())))
+            .collect();
         let show = |t: &&Value| {
             let schema = t.get("inputSchema").cloned().unwrap_or_else(|| json!({}));
             format!("{}: {}\nParameters (JSON schema): {schema}", field(t, "name"), field(t, "description"))
@@ -368,6 +396,65 @@ pub fn result_text(res: &Value) -> (String, bool) {
         parts.iter().map(|p| p["text"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n")
     };
     (text, res["isError"] == json!(true))
+}
+
+/// Cap for inlining a tool's `inputSchema` into a validation error so huge schemas never bloat context.
+pub const MAX_INLINE_SCHEMA_CHARS: usize = 3_000;
+
+/// Whether an MCP call error looks like invalid or missing tool arguments (not auth, network, or server failures).
+pub fn is_validation_error(err: &str) -> bool {
+    let sample: String = err.chars().take(4_000).collect::<String>().to_lowercase();
+    const PATTERNS: &[&str] = &[
+        "mcp error (-32602)",
+        "error -32602",
+        "code: -32602",
+        "\"code\":-32602",
+        "invalid arguments",
+        "invalid params",
+        "invalid parameters",
+        "invalid parameter",
+        "invalid input",
+        "invalid option",
+        "invalid enum",
+        "validation error",
+        "schema validation",
+        "missing required",
+        "missing parameter",
+        "missing argument",
+        "required property",
+        "required parameter",
+        "required argument",
+        "required field",
+        "field required",
+        "unknown parameter",
+        "unknown argument",
+        "unknown field",
+        "unrecognized key",
+        "unexpected keyword argument",
+        "extra inputs are not permitted",
+        "additional properties",
+        "input should be",
+        "must be of type",
+        "expected object",
+        "expected string",
+        "expected number",
+        "expected integer",
+        "expected array",
+        "expected boolean",
+    ];
+    PATTERNS.iter().any(|p| sample.contains(p))
+}
+
+/// Formats the schema suffix to append to a validation error so the agent can fix its next call without a lookup turn.
+/// Returns `None` when the tool has no `inputSchema`.
+pub fn validation_schema_suffix(server: &str, tool_name: &str, tool: &Value) -> Option<String> {
+    let schema = tool.get("inputSchema").filter(|v| !v.is_null())?;
+    let serialized = schema.to_string();
+    if serialized.chars().count() <= MAX_INLINE_SCHEMA_CHARS {
+        Some(format!("Parameters (JSON schema): {serialized}"))
+    } else {
+        Some(format!("Parameters schema is large; inspect with: ofch mcp tools {server} {tool_name}"))
+    }
 }
 
 fn login_hint(url: &str) -> String {
@@ -677,5 +764,67 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(path).unwrap().permissions()) & 0o777, 0o600);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn validation_error_detection_matches_arg_failures_not_auth_or_server_errors() {
+        for err in [
+            "Input validation error: Invalid arguments for tool ListProjects: view: Invalid input: expected object, received string",
+            "Input validation error: Invalid arguments for tool ListIssues: view.facet: Invalid option: expected one of \"all\"|\"active\"",
+            "MCP error (-32602): bad params",
+            "1 validation error for CreateIssue\ntitle\n  Field required",
+            "Missing required property 'teamId'",
+            "Unknown argument 'foo'",
+            "Extra inputs are not permitted",
+            "Input should be a valid integer",
+            "limit must be of type number",
+        ] {
+            assert!(is_validation_error(err), "expected validation error: {err}");
+        }
+
+        for err in [
+            "This server needs a login. Only the user can do that: with `ofch mcp login linear` in a terminal.",
+            "HTTP 401 Unauthorized: Invalid token",
+            "HTTP 500 Internal Server Error",
+            "The MCP server did not answer in time.",
+            "Issue AIE-42 not found",
+            "Permission denied",
+            "Rate limit exceeded",
+            "The user said no to `DeleteIssue`.",
+            "The command was stopped.",
+        ] {
+            assert!(!is_validation_error(err), "unexpected validation error match: {err}");
+        }
+    }
+
+    #[test]
+    fn validation_schema_suffix_inlines_compact_schema_and_caps_huge_ones() {
+        let small = json!({
+            "name": "ListProjects",
+            "inputSchema": { "type": "object", "properties": { "view": { "type": "object" } }, "required": ["view"] }
+        });
+        let suffix = validation_schema_suffix("linear", "ListProjects", &small).unwrap();
+        assert!(suffix.starts_with("Parameters (JSON schema): {"), "{suffix}");
+        assert!(suffix.contains(r#""required":["view"]"#), "{suffix}");
+
+        let huge = json!({
+            "name": "BigTool",
+            "inputSchema": { "type": "object", "description": "x".repeat(MAX_INLINE_SCHEMA_CHARS + 50) }
+        });
+        let large_suffix = validation_schema_suffix("linear", "BigTool", &huge).unwrap();
+        assert_eq!(large_suffix, "Parameters schema is large; inspect with: ofch mcp tools linear BigTool");
+
+        assert!(validation_schema_suffix("linear", "NoSchema", &json!({ "name": "NoSchema" })).is_none());
+        assert!(validation_schema_suffix("linear", "NullSchema", &json!({ "name": "NullSchema", "inputSchema": null })).is_none());
+    }
+
+    #[test]
+    fn exact_tool_queries_only_matches_when_every_query_is_a_tool_name() {
+        let tools = vec![json!({ "name": "ListProjects" }), json!({ "name": "ListIssues" })];
+        let q = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(exact_tool_queries(&tools, &q(&[])).is_empty());
+        assert!(exact_tool_queries(&tools, &q(&["List"])).is_empty());
+        assert!(exact_tool_queries(&tools, &q(&["ListProjects", "Missing"])).is_empty());
+        assert_eq!(exact_tool_queries(&tools, &q(&["ListProjects", "ListIssues"])), q(&["ListProjects", "ListIssues"]));
     }
 }

@@ -44,11 +44,15 @@ fn text(out: &Output) -> String {
     format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
 }
 
+/// Serializes tests that temporarily point `XDG_CONFIG_HOME` at a fixture dir.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn a_change_needs_a_yes_and_nothing_gets_around_it() {
     if std::env::var_os("AS_AGENT").is_some() {
         return;
     }
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir: PathBuf = std::env::temp_dir().join(format!("ofch-door-{:x}", rand::random::<u64>()));
     std::fs::create_dir_all(dir.join("ofch")).unwrap();
     std::env::set_var("XDG_CONFIG_HOME", &dir);
@@ -155,5 +159,154 @@ fn a_change_needs_a_yes_and_nothing_gets_around_it() {
     drop(host);
     std::thread::sleep(Duration::from_millis(200));
     assert!(std::net::TcpStream::connect(address).is_err(), "the door must close with its harness");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn validation_errors_inline_schema_once_per_tool() {
+    if std::env::var_os("AS_AGENT").is_some() {
+        return;
+    }
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir: PathBuf = std::env::temp_dir().join(format!("ofch-schema-{:x}", rand::random::<u64>()));
+    std::fs::create_dir_all(dir.join("ofch")).unwrap();
+    std::env::set_var("XDG_CONFIG_HOME", &dir);
+
+    let big_desc = "x".repeat(ofch_core::mcp::MAX_INLINE_SCHEMA_CHARS + 100);
+    let tools_list = json!({
+        "tools": [
+            {
+                "name": "list_projects",
+                "annotations": { "readOnlyHint": true },
+                "inputSchema": { "type": "object", "properties": { "view": { "type": "object" } }, "required": ["view"] }
+            },
+            {
+                "name": "rpc_bad",
+                "annotations": { "readOnlyHint": true },
+                "inputSchema": { "type": "object", "properties": { "teamId": { "type": "string" } }, "required": ["teamId"] }
+            },
+            {
+                "name": "list_issues",
+                "annotations": { "readOnlyHint": true },
+                "inputSchema": { "type": "object", "properties": { "facet": { "enum": ["all", "active"] } } }
+            },
+            {
+                "name": "not_found",
+                "annotations": { "readOnlyHint": true },
+                "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } } }
+            },
+            {
+                "name": "huge_tool",
+                "annotations": { "readOnlyHint": true },
+                "inputSchema": { "type": "object", "description": big_desc }
+            },
+            {
+                "name": "guarded",
+                "inputSchema": { "type": "object", "properties": { "title": { "type": "string" } } }
+            }
+        ]
+    });
+    let tools_file = dir.join("tools.json");
+    std::fs::write(&tools_file, tools_list.to_string()).unwrap();
+
+    let server_script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18"}}\n' "$id" ;;
+    *'"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$(cat "$TOOLS_FILE")" ;;
+    *'"list_projects"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"Input validation error: Invalid arguments for tool list_projects: view: expected object"}]}}\n' "$id" ;;
+    *'"rpc_bad"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"bad args"}}\n' "$id" ;;
+    *'"list_issues"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"Input validation error: Invalid arguments for tool list_issues: view.facet: Invalid option"}]}}\n' "$id" ;;
+    *'"not_found"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"Issue ABC-1 not found"}]}}\n' "$id" ;;
+    *'"huge_tool"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"Invalid arguments for tool huge_tool"}]}}\n' "$id" ;;
+    *) continue ;;
+  esac
+done
+"#;
+
+    let config = json!({
+        "mcpServers": {
+            "s": {
+                "command": "/bin/sh",
+                "args": ["-c", server_script],
+                "env": { "TOOLS_FILE": tools_file }
+            }
+        }
+    });
+    std::fs::write(dir.join("ofch/mcp.json"), config.to_string()).unwrap();
+
+    let ask = |_: &Change| Err("The user said no.".to_string());
+    let host = McpHost::start(Launch::default(), Arc::new(ask)).unwrap();
+    let run = |args: &str| agent(&host, args).output().unwrap();
+
+    // Listing all tools (without exact tool names) does NOT count as having shown their schemas
+    let list_out = run("tools|s");
+    assert!(list_out.status.success(), "{}", text(&list_out));
+    assert!(!text(&list_out).contains("Parameters (JSON schema):"));
+
+    // 1. First isError validation failure inlines compact JSON schema
+    let first = run("call|s|list_projects|{}");
+    assert!(!first.status.success());
+    let first_txt = text(&first);
+    assert!(first_txt.contains("Parameters (JSON schema):"), "{first_txt}");
+    assert!(first_txt.contains(r#""required":["view"]"#), "{first_txt}");
+
+    // 2. Second validation failure on the same tool does NOT repeat the schema
+    let second = run("call|s|list_projects|{}");
+    assert!(!second.status.success());
+    let second_txt = text(&second);
+    assert!(!second_txt.contains("Parameters (JSON schema):"), "schema repeated: {second_txt}");
+
+    // 3. JSON-RPC -32602 validation error also inlines schema once, then deduplicates
+    let rpc1 = run("call|s|rpc_bad|{}");
+    assert!(!rpc1.status.success());
+    let rpc1_txt = text(&rpc1);
+    assert!(rpc1_txt.contains("MCP error (-32602): bad args"), "{rpc1_txt}");
+    assert!(rpc1_txt.contains(r#""required":["teamId"]"#), "{rpc1_txt}");
+    let rpc2 = run("call|s|rpc_bad|{}");
+    assert!(!rpc2.status.success());
+    assert!(!text(&rpc2).contains("Parameters (JSON schema):"), "rpc schema repeated: {}", text(&rpc2));
+
+    // 4. If agent already inspected the tool via `ofch mcp tools s list_issues`, validation error skips schema
+    let inspect = run("tools|s|list_issues");
+    assert!(inspect.status.success());
+    assert!(text(&inspect).contains("Parameters (JSON schema):"));
+    let issues_err = run("call|s|list_issues|{}");
+    assert!(!issues_err.status.success());
+    assert!(
+        !text(&issues_err).contains("Parameters (JSON schema):"),
+        "schema duplicated after explicit `tools` lookup: {}",
+        text(&issues_err)
+    );
+
+    // 5. Non-validation errors never get a schema appended
+    let nf = run("call|s|not_found|{}");
+    assert!(!nf.status.success());
+    assert!(!text(&nf).contains("Parameters (JSON schema):"), "non-validation error got schema: {}", text(&nf));
+
+    // 6. Oversized schema falls back to short pointer (and deduplicates on repeat)
+    let huge1 = run("call|s|huge_tool|{}");
+    assert!(!huge1.status.success());
+    let huge1_txt = text(&huge1);
+    assert!(huge1_txt.contains("inspect with: ofch mcp tools s huge_tool"), "{huge1_txt}");
+    assert!(!huge1_txt.contains("Parameters (JSON schema):"), "{huge1_txt}");
+    let huge2 = run("call|s|huge_tool|{}");
+    assert!(!huge2.status.success());
+    assert!(!text(&huge2).contains("inspect with: ofch mcp tools s huge_tool"), "huge hint repeated: {}", text(&huge2));
+
+    // 7. Refused write tools never attach a schema
+    let refused = run("call|s|guarded|{}");
+    assert!(!refused.status.success());
+    assert!(!text(&refused).contains("Parameters (JSON schema):"), "refused call got schema: {}", text(&refused));
+
+    drop(host);
     let _ = std::fs::remove_dir_all(&dir);
 }
