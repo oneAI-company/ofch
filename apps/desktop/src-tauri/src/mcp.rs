@@ -106,6 +106,34 @@ pub fn start_host(
     McpHost::start(launch, Arc::new(ask)).ok()
 }
 
+fn run_approved_call(cfg: &Value, server: &str, tool: &str, args: &Value, launch_cfg: &Launch) -> (i32, String) {
+    let outcome = match mcp::call(cfg, tool, args, launch_cfg) {
+        Ok(res) => {
+            let (text, failed) = mcp::result_text(&res);
+            if failed { Err(text) } else { Ok(text) }
+        }
+        Err(e) => Err(e),
+    };
+    match outcome {
+        Ok(text) => (0, text),
+        Err(err) => {
+            let suffix = if mcp::is_validation_error(&err) && !err.contains("Parameters (JSON schema):") {
+                mcp::known_tools(cfg, launch_cfg)
+                    .ok()
+                    .and_then(|list| list.into_iter().find(|t| t["name"].as_str() == Some(tool)))
+                    .and_then(|known| mcp::validation_schema_suffix(server, tool, &known))
+            } else {
+                None
+            };
+            let text = match suffix {
+                Some(s) => format!("{err}\n{s}"),
+                None => err,
+            };
+            (1, text)
+        }
+    }
+}
+
 /// Runs a change that the user has just allowed. Returns the exit code and the text for the agent.
 pub fn run_approved(
     approval: &Value,
@@ -123,18 +151,14 @@ pub fn run_approved(
     }
     let servers = mcp::load_servers();
     let Some(cfg) = servers.get(server) else { return (1, format!("The MCP server `{server}` is gone.")) };
-    match mcp::call(cfg, tool, &approval["args"], &Launch { stop: stop.clone(), ..launch(data_dir, readonly_folders, false) }) {
-        Ok(res) => {
-            let (text, failed) = mcp::result_text(&res);
-            let text = redact_secrets(&text);
-            let shortened = ensure_session_subdir(session_dir, "logs")
-                .ok()
-                .and_then(|logs_dir| mcp::shorten_answer(&text, &logs_dir))
-                .unwrap_or(text);
-            (failed as i32, shortened)
-        }
-        Err(e) => (1, e),
-    }
+    let launch_cfg = Launch { stop: stop.clone(), ..launch(data_dir, readonly_folders, false) };
+    let (code, raw) = run_approved_call(cfg, server, tool, &approval["args"], &launch_cfg);
+    let text = redact_secrets(&raw);
+    let shortened = ensure_session_subdir(session_dir, "logs")
+        .ok()
+        .and_then(|logs_dir| mcp::shorten_answer(&text, &logs_dir))
+        .unwrap_or(text);
+    (code, shortened)
 }
 
 /// `ofch mcp ...` in the agent's shell.
@@ -377,5 +401,35 @@ mod tests {
             "symlinked session_dir must NEVER bypass MCP tool approval allowlist"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approved_call_appends_schema_only_on_validation_errors() {
+        let server_script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18"}}\n' "$id" ;;
+    *'"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"create_issue","inputSchema":{"type":"object","required":["title"]}},{"name":"delete_issue","inputSchema":{"type":"object","required":["id"]}}]}}\n' "$id" ;;
+    *'"create_issue"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"Input validation error: Invalid arguments for tool create_issue: missing required field title"}]}}\n' "$id" ;;
+    *'"delete_issue"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"Issue AIE-99 not found"}]}}\n' "$id" ;;
+    *) continue ;;
+  esac
+done
+"#;
+        let cfg = json!({ "command": "/bin/sh", "args": ["-c", server_script] });
+        let (rc, out) = run_approved_call(&cfg, "linear", "create_issue", &json!({}), &Launch::default());
+        assert_eq!(rc, 1);
+        assert!(out.contains("Parameters (JSON schema):"), "{out}");
+        assert!(out.contains(r#""required":["title"]"#), "{out}");
+
+        let (rc2, out2) = run_approved_call(&cfg, "linear", "delete_issue", &json!({}), &Launch::default());
+        assert_eq!(rc2, 1);
+        assert!(!out2.contains("Parameters (JSON schema):"), "non-validation error got schema: {out2}");
     }
 }

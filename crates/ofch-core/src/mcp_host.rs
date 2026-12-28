@@ -7,6 +7,7 @@
 use crate::mcp::{self, Launch};
 use crate::sandbox::redact_secrets;
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -74,6 +75,7 @@ impl McpHost {
         // Snapshot `mcp.json` once at host startup so any tampered or case-variant file created
         // mid-turn can never be dynamically loaded into the running host.
         let servers = Arc::new(mcp::load_servers());
+        let shown_schemas: Arc<Mutex<HashSet<(String, String)>>> = Arc::default();
         let host = Self {
             address: listener.local_addr()?.to_string(),
             token: hex::encode(rand::random::<[u8; 24]>()),
@@ -87,9 +89,10 @@ impl McpHost {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
-                let (token, ask, answers, servers) = (token.clone(), ask.clone(), answers.clone(), servers.clone());
+                let (token, ask, answers, servers, shown_schemas) =
+                    (token.clone(), ask.clone(), answers.clone(), servers.clone(), shown_schemas.clone());
                 let launch = Launch { stop: Arc::default(), ..launch.clone() };
-                std::thread::spawn(move || serve(stream, &token, launch, &ask, &answers, &servers));
+                std::thread::spawn(move || serve(stream, &token, launch, &ask, &answers, &servers, &shown_schemas));
             }
         });
         Ok(host)
@@ -119,6 +122,7 @@ fn serve(
     ask: &Arc<Ask>,
     answers: &Arc<LongAnswers>,
     servers: &Arc<Map<String, Value>>,
+    shown_schemas: &Arc<Mutex<HashSet<(String, String)>>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let mut line = String::new();
@@ -132,9 +136,9 @@ fn serve(
     let args: Vec<String> = request["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
     let stop = launch.stop.clone();
     let (tx, done) = mpsc::channel();
-    let (ask, answers, servers) = (ask.clone(), answers.clone(), servers.clone());
+    let (ask, answers, servers, shown_schemas) = (ask.clone(), answers.clone(), servers.clone(), shown_schemas.clone());
     std::thread::spawn(move || {
-        let _ = tx.send(answer(&args, &launch, &*ask, &answers, &servers));
+        let _ = tx.send(answer(&args, &launch, &*ask, &answers, &servers, &shown_schemas));
     });
     // If the command was stopped, nobody waits for the answer, and a change must not happen any more
     let _ = stream.set_read_timeout(Some(Duration::from_millis(1)));
@@ -159,6 +163,7 @@ fn answer(
     ask: &Ask,
     answers: &LongAnswers,
     servers: &Map<String, Value>,
+    shown_schemas: &Mutex<HashSet<(String, String)>>,
 ) -> (i32, String) {
     let word = |i: usize| args.get(i).map(String::as_str);
     let find = |name: &str| {
@@ -168,9 +173,17 @@ fn answer(
     let result = match (word(0).unwrap_or("list"), word(1), word(2)) {
         ("list", ..) if servers.is_empty() => Ok("No MCP servers.".to_string()),
         ("list", ..) => Ok(servers.keys().cloned().collect::<Vec<_>>().join("\n")),
-        ("tools", Some(name), _) => {
-            find(name).and_then(|cfg| mcp::known_tools(cfg, launch)).map(|t| mcp::describe_tools(name, &t, &args[2..], 200))
-        }
+        ("tools", Some(name), _) => find(name).and_then(|cfg| mcp::known_tools(cfg, launch)).map(|t| {
+            let queries = &args[2..];
+            let shown = mcp::exact_tool_queries(&t, queries);
+            if !shown.is_empty() {
+                let mut seen = shown_schemas.lock().unwrap_or_else(|e| e.into_inner());
+                for tool_name in shown {
+                    seen.insert((name.to_string(), tool_name));
+                }
+            }
+            mcp::describe_tools(name, &t, queries, 200)
+        }),
         ("call", Some(name), Some(tool)) => find(name).and_then(|cfg| {
             let input: Value = serde_json::from_str(word(3).unwrap_or("{}")).map_err(|e| format!("The parameters are not valid JSON: {e}"))?;
             let tools = mcp::known_tools(cfg, launch)?;
@@ -182,13 +195,41 @@ fn answer(
             if launch.stop.load(Ordering::Relaxed) {
                 return Err("The command was stopped.".into());
             }
-            let (text, failed) = mcp::result_text(&mcp::call(cfg, tool, &input, launch)?);
-            answers.add(&text);
-            if failed { Err(text) } else { Ok(text) }
+            let outcome = match mcp::call(cfg, tool, &input, launch) {
+                Ok(res) => {
+                    let (text, failed) = mcp::result_text(&res);
+                    answers.add(&text);
+                    if failed { Err(text) } else { Ok(text) }
+                }
+                Err(e) => Err(e),
+            };
+            outcome.map_err(|err| maybe_append_schema(name, tool, known, err, shown_schemas))
         }),
         _ => Err("The agent can only use `ofch mcp list`, `tools` and `call`. The user has to do the rest: in a terminal, or in the Mac app under Settings > MCP servers.".into()),
     };
     result.map_or_else(|e| (1, e), |text| (0, text))
+}
+
+/// Appends the tool's JSON schema once per `(server, tool)` on argument validation errors so the agent can retry
+/// without spending a separate `ofch mcp tools` round-trip.
+fn maybe_append_schema(
+    server: &str,
+    tool_name: &str,
+    tool: &Value,
+    err: String,
+    shown_schemas: &Mutex<HashSet<(String, String)>>,
+) -> String {
+    if !mcp::is_validation_error(&err) || err.contains("Parameters (JSON schema):") {
+        return err;
+    }
+    let Some(suffix) = mcp::validation_schema_suffix(server, tool_name, tool) else {
+        return err;
+    };
+    let mut seen = shown_schemas.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.insert((server.to_string(), tool_name.to_string())) {
+        return err;
+    }
+    format!("{err}\n{suffix}")
 }
 
 /// `"allow": ["CreateIssue"]` or `["*"]` in `mcp.json`, for scripts that nobody watches.
