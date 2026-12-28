@@ -2,6 +2,13 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.7.0
+
+- Open VSX themes, VS Code import, custom CSS & live picker
+- Resizable panels, Split/Colorblind diff & Zen Mode
+- Any Mac font, custom sidebar rows, keybindings & hooks
+- One-click Reset to Default & live CLI theme sync
+
 ## 0.6.18
 
 - Harden local skill discovery against symlink escapes
