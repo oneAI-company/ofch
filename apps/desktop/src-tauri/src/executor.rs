@@ -1853,10 +1853,12 @@ pub async fn run_thin_turn_loop(
     };
 
     let skills = discover_skills(data_dir, Some(&ws));
-    let skills_meta: Vec<Value> = skills
-        .iter()
+    let core_skills = crate::skills::to_core_skills(&skills);
+    let skills_meta: Vec<Value> = ofch_core::skills::passive_model_skills(&core_skills)
+        .into_iter()
         .map(|s| json!({ "name": s.name, "description": s.description, "path": s.path }))
         .collect();
+    let expanded_prompt_skills = ofch_core::skills::expand_invoked_skills(prompt, &core_skills);
 
     let mut contents = match safe_read_json_inside(&sess, &transcript_path, json!([])) {
         Value::Array(a) => normalize_contents(a),
@@ -1927,6 +1929,9 @@ pub async fn run_thin_turn_loop(
             .collect();
         prompt_sections.push(format!("[User attached files]\n{}", att_lines.join("\n")));
     }
+    if !expanded_prompt_skills.context_block.is_empty() {
+        prompt_sections.push(expanded_prompt_skills.context_block.clone());
+    }
     prompt_sections.push(prompt.to_string());
     let model_prompt = prompt_sections.join("\n\n");
 
@@ -1967,6 +1972,14 @@ pub async fn run_thin_turn_loop(
         _ => Vec::new(),
     };
     let mut user_hist_entry = json!({ "kind": "user", "text": prompt, "ts": utc_now_iso() });
+    if !expanded_prompt_skills.invoked.is_empty() {
+        let invoked_names: Vec<String> = expanded_prompt_skills
+            .invoked
+            .iter()
+            .map(|s| s.name.clone())
+            .collect();
+        user_hist_entry["invoked_skills"] = json!(invoked_names);
+    }
     if !ui_images.is_empty() {
         user_hist_entry["images"] = Value::Array(ui_images);
     }
@@ -1990,7 +2003,11 @@ pub async fn run_thin_turn_loop(
     let mut status = "step_limit".to_string();
     let mut final_text = String::new();
     let mut turn1_tokens: u64 = 0;
-    let mut skills_loaded: BTreeSet<String> = BTreeSet::new();
+    let mut skills_loaded: BTreeSet<String> = expanded_prompt_skills
+        .invoked
+        .iter()
+        .map(|s| s.name.clone())
+        .collect();
     let mut base_thinking_level = ofch_core::sessions::read_session_meta(&sess)
         .get("base_thinking_level")
         .and_then(|v| v.as_str())
@@ -2045,6 +2062,15 @@ pub async fn run_thin_turn_loop(
                     .collect();
                 steer_parts_txt.push(format!("[User attached files]\n{}", att_lines.join("\n")));
             }
+            let steer_raw_joined = steers.join("\n");
+            let expanded_steer_skills =
+                ofch_core::skills::expand_invoked_skills(&steer_raw_joined, &core_skills);
+            if !expanded_steer_skills.context_block.is_empty() {
+                steer_parts_txt.push(expanded_steer_skills.context_block.clone());
+                for inv in &expanded_steer_skills.invoked {
+                    skills_loaded.insert(inv.name.clone());
+                }
+            }
             steer_parts_txt.extend(steers.iter().map(|s| format!("[User steer]: {s}")));
             let steer_text = steer_parts_txt.join("\n\n");
             let mut steer_content_parts: Vec<Value> = vec![json!({ "text": steer_text })];
@@ -2082,6 +2108,14 @@ pub async fn run_thin_turn_loop(
                 "steered": true,
                 "ts": utc_now_iso(),
             });
+            if !expanded_steer_skills.invoked.is_empty() {
+                let invoked_names: Vec<String> = expanded_steer_skills
+                    .invoked
+                    .iter()
+                    .map(|s| s.name.clone())
+                    .collect();
+                steer_hist["invoked_skills"] = json!(invoked_names);
+            }
             if !steer_ui_images.is_empty() {
                 steer_hist["images"] = Value::Array(steer_ui_images);
             }

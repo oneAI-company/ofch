@@ -496,6 +496,7 @@ export interface HistoryItem {
   kind: "user" | "turn";
   text?: string;
   steered?: boolean;
+  invoked_skills?: string[];
   images?: HistoryImage[];
   files?: HistoryFile[];
   turn?: number;
@@ -636,11 +637,16 @@ export interface TranscriptEntry {
   pruned: boolean;
 }
 
+export type SkillScope = "project" | "personal" | "company" | "builtin" | string;
+
 export interface SkillItem {
   name: string;
   description: string;
   path: string;
   source: string;
+  scope?: SkillScope;
+  user_invocable?: boolean;
+  user_invocation_only?: boolean;
   loaded: boolean;
 }
 
