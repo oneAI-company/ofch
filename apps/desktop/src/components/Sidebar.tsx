@@ -1,8 +1,18 @@
-import { useEffect, useRef, useState } from "react";
-import { Archive, ArchiveRestore, ChevronDown, ChevronRight, Cloud, Copy, ExternalLink, FolderPlus, FolderSymlink, Lock, Pencil, Pin, PinOff, Plus, Search, Trash2, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
+import { Archive, ArchiveRestore, Check, ChevronDown, ChevronRight, Cloud, Copy, ExternalLink, FolderPlus, FolderSymlink, Lock, Pencil, Pin, PinOff, Plus, Search, Trash2, X } from "lucide-react";
 import { api, openExternalUrl } from "../lib/api";
 import { computeSavings, fmtUsdShort, formatSavingsTooltip, type SavingsConfig } from "../lib/savings";
 import { normalizeSidebarRowLayout, parseSidebarItem } from "../lib/sidebarRowLayout";
+import {
+  applyThreadArrowKey,
+  applyThreadClick,
+  isMacPlatform,
+  isToggleModifier,
+  pruneThreadSelection,
+  selectAllVisibleThreads,
+  summarizeSelectedThreads,
+  type ThreadSelectionState,
+} from "../lib/threadSelection";
 import type { AutopilotAgent, CloudStatus, Project, SiblingSuggestion, SidebarRowLayout, Thread } from "../lib/types";
 
 function fmtRelativeShort(iso?: string): string {
@@ -51,17 +61,27 @@ interface SidebarProps {
   onTogglePinThread: (threadId: string, pinned: boolean) => Promise<void>;
   onToggleArchiveThread: (threadId: string, archived: boolean) => Promise<void>;
   onDeleteThread: (threadId: string) => void;
+  onBulkPinThreads: (threadIds: string[], pinned: boolean) => Promise<void>;
+  onBulkArchiveThreads: (threadIds: string[], archived: boolean) => Promise<void>;
+  onBulkDeleteThreads: (threads: Thread[]) => void;
   onCopyText: (text: string, label: string) => void;
   onOpenCloudLogin: () => void;
   onPromoteProject: (project: Project | null) => void;
   onSelectCloudAgent: (slug: string) => void;
 }
 
-interface ContextMenuState {
-  thread: Thread;
-  x: number;
-  y: number;
-}
+type ContextMenuState =
+  | {
+      kind: "single";
+      thread: Thread;
+      x: number;
+      y: number;
+    }
+  | {
+      kind: "multi";
+      x: number;
+      y: number;
+    };
 
 interface ProjectMenuState {
   project: Project;
@@ -96,6 +116,9 @@ export function Sidebar({
   onTogglePinThread,
   onToggleArchiveThread,
   onDeleteThread,
+  onBulkPinThreads,
+  onBulkArchiveThreads,
+  onBulkDeleteThreads,
   onCopyText,
   onOpenCloudLogin,
   onPromoteProject: _onPromoteProject,
@@ -111,6 +134,15 @@ export function Sidebar({
   const [roSuggestions, setRoSuggestions] = useState<Record<string, SiblingSuggestion[]>>({});
   const [archivedOpen, setArchivedOpen] = useState(false);
   const [filterOpen, setFilterOpen] = useState(false);
+  const [selection, setSelection] = useState<ThreadSelectionState>(() => ({
+    selectedIds: [],
+    anchorId: activeThreadId,
+    focusId: activeThreadId,
+  }));
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const isMac = useMemo(() => isMacPlatform(), []);
+  const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const prevActiveThreadIdRef = useRef(activeThreadId);
 
   async function toggleRoPanel(projId: string) {
     if (roPanelProjId === projId) {
@@ -178,6 +210,7 @@ export function Sidebar({
 
   function startRename(t: Thread) {
     setMenu(null);
+    setSelection({ selectedIds: [], anchorId: t.id, focusId: t.id });
     setEditingId(t.id);
     setDraftTitle(t.title);
   }
@@ -189,19 +222,277 @@ export function Sidebar({
     await onRenameThread(threadId, clean);
   }
 
+  const clearSelection = useCallback(() => {
+    setSelection((prev) =>
+      prev.selectedIds.length === 0
+        ? prev
+        : { selectedIds: [], anchorId: activeThreadId, focusId: activeThreadId },
+    );
+  }, [activeThreadId]);
+
   const q = search.trim().toLowerCase();
   const isFilterVisible = filterOpen || q.length > 0;
-  const archivedThreads = threads.filter((t) => {
-    if (!t.archived) return false;
-    if (!q) return true;
-    return (
-      t.title.toLowerCase().includes(q) ||
-      (t.branch || "").toLowerCase().includes(q) ||
-      (t.project_name || "").toLowerCase().includes(q)
+
+  const { projectGroups, archivedThreads, showArchivedList, visibleThreadIds } = useMemo(() => {
+    const groups = projects.map((proj) => {
+      const projThreads = threads
+        .filter((t) => {
+          if (t.project_id !== proj.id || t.archived) return false;
+          if (!q) return true;
+          return (
+            t.title.toLowerCase().includes(q) ||
+            (t.branch || "").toLowerCase().includes(q) ||
+            proj.name.toLowerCase().includes(q)
+          );
+        })
+        .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
+
+      const isCollapsed = !q && !!collapsedProjects[proj.id];
+      const pinnedCount = projThreads.filter((t) => t.pinned).length;
+      const defaultCap = Math.max(DEFAULT_VISIBLE_THREADS, pinnedCount);
+      const activeIdx = projThreads.findIndex((t) => t.id === activeThreadId);
+      const showAll = !!q || !!expandedProjects[proj.id] || activeIdx >= defaultCap;
+      const visibleThreads = isCollapsed ? [] : showAll ? projThreads : projThreads.slice(0, defaultCap);
+      const hiddenCount = isCollapsed ? 0 : projThreads.length - visibleThreads.length;
+
+      return {
+        proj,
+        projThreads,
+        isCollapsed,
+        defaultCap,
+        visibleThreads,
+        hiddenCount,
+      };
+    });
+
+    const archived = threads.filter((t) => {
+      if (!t.archived) return false;
+      if (!q) return true;
+      return (
+        t.title.toLowerCase().includes(q) ||
+        (t.branch || "").toLowerCase().includes(q) ||
+        (t.project_name || "").toLowerCase().includes(q)
+      );
+    });
+
+    const activeArchivedSelected = archived.some((t) => t.id === activeThreadId);
+    const showArchived = archivedOpen || (!!q && archived.length > 0) || activeArchivedSelected;
+
+    const ids: string[] = [];
+    for (const g of groups) {
+      for (const t of g.visibleThreads) ids.push(t.id);
+    }
+    if (showArchived) {
+      for (const t of archived) ids.push(t.id);
+    }
+
+    return {
+      projectGroups: groups,
+      archivedThreads: archived,
+      showArchivedList: showArchived,
+      visibleThreadIds: ids,
+    };
+  }, [projects, threads, q, collapsedProjects, expandedProjects, activeThreadId, archivedOpen]);
+
+  const selectedIdSet = useMemo(() => new Set(selection.selectedIds), [selection.selectedIds]);
+  const bulkSummary = useMemo(
+    () => summarizeSelectedThreads(selection.selectedIds, threads),
+    [selection.selectedIds, threads],
+  );
+  const selectedThreads = useMemo(() => {
+    const byId = new Map(threads.map((t) => [t.id, t]));
+    return selection.selectedIds
+      .map((id) => byId.get(id))
+      .filter((t): t is Thread => Boolean(t));
+  }, [selection.selectedIds, threads]);
+  const isMultiSelect = bulkSummary.count > 0;
+
+  useEffect(() => {
+    if (prevActiveThreadIdRef.current !== activeThreadId) {
+      prevActiveThreadIdRef.current = activeThreadId;
+      setSelection({
+        selectedIds: [],
+        anchorId: activeThreadId,
+        focusId: activeThreadId,
+      });
+    }
+  }, [activeThreadId]);
+
+  useEffect(() => {
+    setSelection((prev) => pruneThreadSelection(prev, visibleThreadIds));
+  }, [visibleThreadIds]);
+
+  useEffect(() => {
+    if (menu?.kind === "multi" && bulkSummary.count === 0) {
+      setMenu(null);
+    }
+  }, [menu, bulkSummary.count]);
+
+  useEffect(() => {
+    if (!isMultiSelect) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (menu || projMenu || editingId) return;
+      if (document.querySelector(".modal-backdrop")) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
+      ) {
+        return;
+      }
+      clearSelection();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [isMultiSelect, menu, projMenu, editingId, clearSelection]);
+
+  const setRowRef = useCallback((threadId: string) => {
+    return (node: HTMLDivElement | null) => {
+      if (node) {
+        rowRefs.current.set(threadId, node);
+      } else {
+        rowRefs.current.delete(threadId);
+      }
+    };
+  }, []);
+
+  async function runBulkPin() {
+    if (!bulkSummary.canPin || bulkBusy) return;
+    const ids = [...bulkSummary.activeIds];
+    const nextPinned = bulkSummary.nextPinnedState;
+    setMenu(null);
+    setBulkBusy(true);
+    try {
+      await onBulkPinThreads(ids, nextPinned);
+      clearSelection();
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  async function runBulkArchive(archived: boolean) {
+    const ids = archived ? [...bulkSummary.activeIds] : [...bulkSummary.archivedIds];
+    if (ids.length === 0 || bulkBusy) return;
+    setMenu(null);
+    setBulkBusy(true);
+    try {
+      await onBulkArchiveThreads(ids, archived);
+      clearSelection();
+    } finally {
+      setBulkBusy(false);
+    }
+  }
+
+  function requestBulkDelete() {
+    if (selectedThreads.length === 0 || bulkBusy) return;
+    setMenu(null);
+    onBulkDeleteThreads(selectedThreads);
+  }
+
+  function handleThreadMouseDown(e: ReactMouseEvent<HTMLDivElement>, isEditing: boolean) {
+    if (!isEditing && (e.shiftKey || e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+    }
+  }
+
+  function handleThreadClick(t: Thread, e: ReactMouseEvent<HTMLDivElement>, isEditing: boolean) {
+    if (isEditing) return;
+    setMenu(null);
+    setProjMenu(null);
+    const toggleKey = isToggleModifier(e, isMac);
+    const { nextState, openThread } = applyThreadClick(
+      selection,
+      t.id,
+      visibleThreadIds,
+      activeThreadId,
+      { shiftKey: e.shiftKey, toggleKey },
     );
-  });
-  const activeArchivedSelected = archivedThreads.some((t) => t.id === activeThreadId);
-  const showArchivedList = archivedOpen || (!!q && archivedThreads.length > 0) || activeArchivedSelected;
+    setSelection(nextState);
+    if (e.shiftKey || toggleKey) {
+      e.currentTarget.dataset.pointerFocus = "true";
+      e.currentTarget.focus({ preventScroll: true });
+    }
+    if (openThread) {
+      onSelectThread(t.id);
+    }
+  }
+
+  function handleThreadContextMenu(t: Thread, e: ReactMouseEvent<HTMLDivElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    setProjMenu(null);
+    if (selectedIdSet.has(t.id) && bulkSummary.count > 1) {
+      setMenu({ kind: "multi", x: e.clientX, y: e.clientY });
+      return;
+    }
+    if (isMultiSelect) {
+      setSelection({ selectedIds: [], anchorId: t.id, focusId: t.id });
+    }
+    setMenu({ kind: "single", thread: t, x: e.clientX, y: e.clientY });
+  }
+
+  function handleThreadKeyDown(t: Thread, e: ReactKeyboardEvent<HTMLDivElement>, isEditing: boolean) {
+    if (isEditing) return;
+    delete e.currentTarget.dataset.pointerFocus;
+    const toggleKey = isToggleModifier(e, isMac);
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const baseState =
+        selection.focusId === t.id
+          ? selection
+          : {
+              ...selection,
+              focusId: t.id,
+              anchorId: selection.selectedIds.length > 0 ? selection.anchorId : t.id,
+            };
+      const { nextState, focusId } = applyThreadArrowKey(
+        baseState,
+        e.key === "ArrowDown" ? 1 : -1,
+        e.shiftKey,
+        visibleThreadIds,
+        activeThreadId,
+      );
+      setSelection(nextState);
+      if (focusId) {
+        const el = rowRefs.current.get(focusId);
+        el?.focus();
+        el?.scrollIntoView({ block: "nearest" });
+      }
+      return;
+    }
+    if (toggleKey && e.key.toLowerCase() === "a") {
+      e.preventDefault();
+      setSelection(selectAllVisibleThreads(visibleThreadIds, activeThreadId));
+      return;
+    }
+    if ((e.key === "Backspace" || e.key === "Delete") && isMultiSelect) {
+      e.preventDefault();
+      requestBulkDelete();
+      return;
+    }
+    if (e.key === "Escape" && isMultiSelect) {
+      e.preventDefault();
+      clearSelection();
+      return;
+    }
+    if (e.key === " " && (e.shiftKey || toggleKey)) {
+      e.preventDefault();
+      const { nextState } = applyThreadClick(
+        selection,
+        t.id,
+        visibleThreadIds,
+        activeThreadId,
+        { shiftKey: e.shiftKey, toggleKey },
+      );
+      setSelection(nextState);
+      return;
+    }
+    if (e.key === "Enter") {
+      setSelection({ selectedIds: [], anchorId: t.id, focusId: t.id });
+      onSelectThread(t.id);
+    }
+  }
   const activeDailySpend = cloudStatus?.signed_in
     ? Number(cloudStatus.org?.spend?.org_daily_usd ?? todaySpend)
     : todaySpend;
@@ -222,7 +513,7 @@ export function Sidebar({
 
   return (
     <aside
-      className="sidebar"
+      className={`sidebar ${isMultiSelect ? "is-multi-select" : ""}`}
       data-slot="sidebar"
       onContextMenu={(e) => {
         if ((e.target as HTMLElement).tagName !== "INPUT") e.preventDefault();
@@ -282,7 +573,83 @@ export function Sidebar({
         )}
       </div>
 
-      <div className="sidebar-scroll">
+      {isMultiSelect && (
+        <div className="sb-select-bar" role="toolbar" aria-label="Selected threads actions">
+          <span className="sb-select-count">{bulkSummary.count} selected</span>
+          <div className="sb-select-actions">
+            {bulkSummary.canPin && (
+              <button
+                type="button"
+                className="sb-select-btn"
+                disabled={bulkBusy}
+                onClick={() => void runBulkPin()}
+                title={
+                  bulkSummary.nextPinnedState
+                    ? `Pin ${bulkSummary.activeIds.length} ${bulkSummary.activeIds.length === 1 ? "thread" : "threads"} to top`
+                    : `Unpin ${bulkSummary.activeIds.length} ${bulkSummary.activeIds.length === 1 ? "thread" : "threads"}`
+                }
+                aria-label={bulkSummary.nextPinnedState ? "Pin selected threads" : "Unpin selected threads"}
+              >
+                {bulkSummary.nextPinnedState ? <Pin size={13} /> : <PinOff size={13} />}
+              </button>
+            )}
+            {bulkSummary.canArchive && (
+              <button
+                type="button"
+                className="sb-select-btn"
+                disabled={bulkBusy}
+                onClick={() => void runBulkArchive(true)}
+                title={`Archive ${bulkSummary.activeIds.length} ${bulkSummary.activeIds.length === 1 ? "thread" : "threads"}`}
+                aria-label="Archive selected threads"
+              >
+                <Archive size={13} />
+              </button>
+            )}
+            {bulkSummary.canRestore && (
+              <button
+                type="button"
+                className="sb-select-btn"
+                disabled={bulkBusy}
+                onClick={() => void runBulkArchive(false)}
+                title={`Restore ${bulkSummary.archivedIds.length} ${bulkSummary.archivedIds.length === 1 ? "thread" : "threads"} from archive`}
+                aria-label="Restore selected threads from archive"
+              >
+                <ArchiveRestore size={13} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="sb-select-btn is-danger"
+              disabled={bulkBusy}
+              onClick={requestBulkDelete}
+              title={`Delete ${bulkSummary.count} ${bulkSummary.count === 1 ? "thread" : "threads"} permanently`}
+              aria-label="Delete selected threads permanently"
+            >
+              <Trash2 size={13} />
+            </button>
+            <span className="sb-select-sep" aria-hidden="true" />
+            <button
+              type="button"
+              className="sb-select-btn"
+              disabled={bulkBusy}
+              onClick={clearSelection}
+              title="Clear selection (Esc)"
+              aria-label="Clear selection"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div
+        className="sidebar-scroll"
+        onClick={(e) => {
+          if (e.target === e.currentTarget && isMultiSelect && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+            clearSelection();
+          }
+        }}
+      >
         {projects.length === 0 && loading ? (
           <div className="sb-skeleton" aria-busy="true" aria-label="Loading sessions">
             <div className="boot-skel-bar sb-skel-head" />
@@ -303,32 +670,7 @@ export function Sidebar({
           </div>
         ) : (
           <>
-            {projects.map((proj) => {
-              const projThreads = threads
-                .filter((t) => {
-                  if (t.project_id !== proj.id || t.archived) return false;
-                  if (!q) return true;
-                  return (
-                    t.title.toLowerCase().includes(q) ||
-                    (t.branch || "").toLowerCase().includes(q) ||
-                    proj.name.toLowerCase().includes(q)
-                  );
-                })
-                .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
-
-              const isCollapsed = !q && !!collapsedProjects[proj.id];
-              const pinnedCount = projThreads.filter((t) => t.pinned).length;
-              const defaultCap = Math.max(DEFAULT_VISIBLE_THREADS, pinnedCount);
-              const activeIdx = projThreads.findIndex((t) => t.id === activeThreadId);
-              const showAll =
-                !!q ||
-                !!expandedProjects[proj.id] ||
-                (activeIdx >= defaultCap);
-              const visibleThreads = showAll
-                ? projThreads
-                : projThreads.slice(0, defaultCap);
-              const hiddenCount = projThreads.length - visibleThreads.length;
-
+            {projectGroups.map(({ proj, projThreads, isCollapsed, defaultCap, visibleThreads, hiddenCount }) => {
               const roFolders = proj.readonly_folders || [];
               const roOpen = roPanelProjId === proj.id;
               const behind = proj.behind || 0;
@@ -478,6 +820,8 @@ export function Sidebar({
                               ? Math.max(0, Math.ceil((nextTimer.wake_at_ms - Date.now()) / 60000))
                               : 0;
                             const isEditing = editingId === t.id;
+                            const isActive = t.id === activeThreadId;
+                            const isSelected = selectedIdSet.has(t.id);
                             const costVal = t.cost_usd || 0;
                             const rowTip = `${t.title}\n${t.branch || "local"} · $${costVal.toFixed(3)}`;
 
@@ -513,6 +857,7 @@ export function Sidebar({
                                       key={idx}
                                       className={`thread-title ${parsed.form === "wrap" ? "is-wrap" : ""}`}
                                       onDoubleClick={(e) => {
+                                        if (e.shiftKey || e.metaKey || e.ctrlKey) return;
                                         e.stopPropagation();
                                         startRename(t);
                                       }}
@@ -532,7 +877,7 @@ export function Sidebar({
                                   ) : null;
                                 case "cost":
                                   if (isEditing || costVal <= 0) return null;
-                                  if (isSingleLine && t.status === "waiting" && nextTimer) return null;
+                                  if (isSingleLine && (isSelected || (t.status === "waiting" && nextTimer))) return null;
                                   return (
                                     <span
                                       key={idx}
@@ -607,31 +952,38 @@ export function Sidebar({
                               <div
                                 key={t.id}
                                 data-thread-item=""
-                                className={`thread-row ${hasMultiLine ? "is-multiline" : ""} ${t.id === activeThreadId ? "is-active" : ""}`}
+                                ref={setRowRef(t.id)}
+                                className={`thread-row ${hasMultiLine ? "is-multiline" : ""} ${isActive ? "is-active" : ""} ${isSelected ? "is-selected" : ""}`}
                                 title={rowTip}
-                                onClick={() => !isEditing && onSelectThread(t.id)}
-                                onContextMenu={(e) => {
-                                  e.preventDefault();
-                                  e.stopPropagation();
-                                  setProjMenu(null);
-                                  setMenu({ thread: t, x: e.clientX, y: e.clientY });
+                                onMouseDown={(e) => handleThreadMouseDown(e, isEditing)}
+                                onClick={(e) => handleThreadClick(t, e, isEditing)}
+                                onBlur={(e) => {
+                                  delete e.currentTarget.dataset.pointerFocus;
                                 }}
+                                onContextMenu={(e) => handleThreadContextMenu(t, e)}
                                 role="button"
                                 tabIndex={0}
-                                onKeyDown={(e) => {
-                                  if (!isEditing && e.key === "Enter") onSelectThread(t.id);
-                                }}
+                                aria-selected={isSelected || (!isMultiSelect && isActive)}
+                                onKeyDown={(e) => handleThreadKeyDown(t, e, isEditing)}
                               >
                                 {hasMultiLine ? (
                                   <div className="thread-row-lines">
                                     {lineKeys.map((lk) => (
                                       <div key={lk} className={`thread-row-line is-${lk}`}>
                                         {effLayout[lk].map((raw, idx) => renderItem(raw, idx, false))}
+                                        {lk === "top" && !isEditing && isSelected && (
+                                          <Check size={12} className="thread-select-check" aria-hidden="true" />
+                                        )}
                                       </div>
                                     ))}
                                   </div>
                                 ) : (
-                                  effLayout.top.map((raw, idx) => renderItem(raw, idx, true))
+                                  <>
+                                    {effLayout.top.map((raw, idx) => renderItem(raw, idx, true))}
+                                    {!isEditing && isSelected && (
+                                      <Check size={12} className="thread-select-check" aria-hidden="true" />
+                                    )}
+                                  </>
                                 )}
                               </div>
                             );
@@ -690,29 +1042,36 @@ export function Sidebar({
                 </div>
                 {showArchivedList && (
                   <div className="thread-list">
-                    {archivedThreads.map((t) => (
-                      <div
-                        key={t.id}
-                        className={`thread-row is-archived ${t.id === activeThreadId ? "is-active" : ""}`}
-                        title={`${t.title}\n${t.project_name} · Archived`}
-                        role="button"
-                        tabIndex={0}
-                        onClick={() => onSelectThread(t.id)}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          setProjMenu(null);
-                          setMenu({ thread: t, x: e.clientX, y: e.clientY });
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") onSelectThread(t.id);
-                        }}
-                      >
-                        <Archive size={12} className="thread-arch-icon" />
-                        <span className="thread-title">{t.title}</span>
-                        <span className="thread-trailing is-hover">{t.project_name}</span>
-                      </div>
-                    ))}
+                    {archivedThreads.map((t) => {
+                      const isActive = t.id === activeThreadId;
+                      const isSelected = selectedIdSet.has(t.id);
+                      return (
+                        <div
+                          key={t.id}
+                          ref={setRowRef(t.id)}
+                          className={`thread-row is-archived ${isActive ? "is-active" : ""} ${isSelected ? "is-selected" : ""}`}
+                          title={`${t.title}\n${t.project_name} · Archived`}
+                          role="button"
+                          tabIndex={0}
+                          aria-selected={isSelected || (!isMultiSelect && isActive)}
+                          onMouseDown={(e) => handleThreadMouseDown(e, false)}
+                          onClick={(e) => handleThreadClick(t, e, false)}
+                          onBlur={(e) => {
+                            delete e.currentTarget.dataset.pointerFocus;
+                          }}
+                          onContextMenu={(e) => handleThreadContextMenu(t, e)}
+                          onKeyDown={(e) => handleThreadKeyDown(t, e, false)}
+                        >
+                          <Archive size={12} className="thread-arch-icon" />
+                          <span className="thread-title">{t.title}</span>
+                          {isSelected ? (
+                            <Check size={12} className="thread-select-check" aria-hidden="true" />
+                          ) : (
+                            <span className="thread-trailing is-hover">{t.project_name}</span>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -745,8 +1104,16 @@ export function Sidebar({
                     title={`${agent.name} · ${agent.repo} (${agent.status})`}
                     role="button"
                     tabIndex={0}
-                    onClick={() => onSelectCloudAgent(agent.slug)}
-                    onKeyDown={(e) => e.key === "Enter" && onSelectCloudAgent(agent.slug)}
+                    onClick={() => {
+                      clearSelection();
+                      onSelectCloudAgent(agent.slug);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        clearSelection();
+                        onSelectCloudAgent(agent.slug);
+                      }
+                    }}
                   >
                     <span className={`status-dot ${dotCls}`} />
                     <span className="thread-title">{agent.name}</span>
@@ -812,7 +1179,7 @@ export function Sidebar({
         )}
       </div>
 
-      {menu && (
+      {menu && menu.kind === "single" && (
         <div
           ref={menuRef}
           className="ctx-menu"
@@ -877,6 +1244,89 @@ export function Sidebar({
           >
             <Trash2 size={14} />
             <span>Delete permanently</span>
+          </button>
+        </div>
+      )}
+
+      {menu && menu.kind === "multi" && bulkSummary.count > 0 && (
+        <div
+          ref={menuRef}
+          className="ctx-menu"
+          style={{
+            left: Math.min(menu.x, window.innerWidth - 230),
+            top: Math.min(menu.y, window.innerHeight - 250),
+          }}
+          role="menu"
+        >
+          <div className="ctx-menu-head">
+            {bulkSummary.count} {bulkSummary.count === 1 ? "thread" : "threads"} selected
+          </div>
+          {bulkSummary.canPin && (
+            <button
+              type="button"
+              className="ctx-menu-item"
+              disabled={bulkBusy}
+              onClick={() => void runBulkPin()}
+            >
+              {bulkSummary.nextPinnedState ? <Pin size={14} /> : <PinOff size={14} />}
+              <span>
+                {bulkSummary.nextPinnedState
+                  ? `Pin ${bulkSummary.activeIds.length} to top`
+                  : `Unpin ${bulkSummary.activeIds.length}`}
+              </span>
+            </button>
+          )}
+          {bulkSummary.canArchive && (
+            <button
+              type="button"
+              className="ctx-menu-item"
+              disabled={bulkBusy}
+              onClick={() => void runBulkArchive(true)}
+            >
+              <Archive size={14} />
+              <span>
+                Archive {bulkSummary.activeIds.length}{" "}
+                {bulkSummary.activeIds.length === 1 ? "thread" : "threads"}
+              </span>
+            </button>
+          )}
+          {bulkSummary.canRestore && (
+            <button
+              type="button"
+              className="ctx-menu-item"
+              disabled={bulkBusy}
+              onClick={() => void runBulkArchive(false)}
+            >
+              <ArchiveRestore size={14} />
+              <span>
+                Restore {bulkSummary.archivedIds.length} from archive
+              </span>
+            </button>
+          )}
+          <div className="ctx-menu-sep" />
+          <button
+            type="button"
+            className="ctx-menu-item is-danger"
+            disabled={bulkBusy}
+            onClick={requestBulkDelete}
+          >
+            <Trash2 size={14} />
+            <span>
+              Delete {bulkSummary.count}{" "}
+              {bulkSummary.count === 1 ? "thread" : "threads"} permanently
+            </span>
+          </button>
+          <div className="ctx-menu-sep" />
+          <button
+            type="button"
+            className="ctx-menu-item"
+            onClick={() => {
+              setMenu(null);
+              clearSelection();
+            }}
+          >
+            <X size={14} />
+            <span>Clear selection</span>
           </button>
         </div>
       )}

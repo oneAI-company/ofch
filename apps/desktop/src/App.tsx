@@ -175,6 +175,8 @@ export default function App() {
   const [addFolderOpen, setAddFolderOpen] = useState(false);
   const [folderPathInput, setFolderPathInput] = useState("");
   const [pendingDeleteProject, setPendingDeleteProject] = useState<{ project: Project; threadCount: number } | null>(null);
+  const [pendingDeleteThreads, setPendingDeleteThreads] = useState<Thread[] | null>(null);
+  const [deletingThreads, setDeletingThreads] = useState(false);
   const [toast, setToast] = useState("");
   const [selectedTurn, setSelectedTurn] = useState<number | null>(null);
   const [turnPickerOpenSignal, setTurnPickerOpenSignal] = useState(0);
@@ -1091,6 +1093,105 @@ export default function App() {
       return;
     }
     setPendingDeleteProject({ project: proj, threadCount });
+  }
+
+  useEffect(() => {
+    if (!pendingDeleteThreads || deletingThreads) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setPendingDeleteThreads(null);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [pendingDeleteThreads, deletingThreads]);
+
+  async function handleBulkPinThreads(threadIds: string[], pinned: boolean) {
+    if (threadIds.length === 0) return;
+    const results = await Promise.allSettled(
+      threadIds.map((id) => api.patchThread(id, { pinned })),
+    );
+    const succeeded = results.filter((r) => r.status === "fulfilled").length;
+    const failed = results.length - succeeded;
+    const next = await api.listThreads().catch(() => null);
+    if (next) setThreads(next);
+    const curActive = activeIdRef.current;
+    if (curActive && threadIds.includes(curActive)) {
+      await refreshActiveDetails(curActive);
+    }
+    if (succeeded > 0) {
+      const noun = succeeded === 1 ? "thread" : "threads";
+      const base = pinned ? `Pinned ${succeeded} ${noun} to top` : `Unpinned ${succeeded} ${noun}`;
+      notify(failed > 0 ? `${base} (${failed} failed)` : base);
+    } else if (failed > 0) {
+      notify("Failed updating selected threads");
+    }
+  }
+
+  async function handleBulkArchiveThreads(threadIds: string[], archived: boolean) {
+    if (threadIds.length === 0) return;
+    const results = await Promise.allSettled(
+      threadIds.map((id) => api.patchThread(id, { archived })),
+    );
+    const succeededIds = new Set<string>();
+    results.forEach((r, idx) => {
+      if (r.status === "fulfilled") succeededIds.add(threadIds[idx]);
+    });
+    const succeeded = succeededIds.size;
+    const failed = results.length - succeeded;
+    const next = await api.listThreads().catch(() => null);
+    if (next) setThreads(next);
+    const curActive = activeIdRef.current;
+    if (archived && curActive && succeededIds.has(curActive)) {
+      const nextActive = (next || []).find((t) => !t.archived && !succeededIds.has(t.id));
+      if (nextActive) {
+        await openThread(nextActive.id);
+      } else {
+        closeThread();
+      }
+    } else if (curActive && succeededIds.has(curActive)) {
+      await refreshActiveDetails(curActive);
+    }
+    if (succeeded > 0) {
+      const noun = succeeded === 1 ? "thread" : "threads";
+      const base = archived
+        ? `Archived ${succeeded} ${noun} (${succeeded === 1 ? "session" : "sessions"} preserved)`
+        : `Restored ${succeeded} ${noun} from archive`;
+      notify(failed > 0 ? `${base} (${failed} failed)` : base);
+    } else if (failed > 0) {
+      notify(archived ? "Failed archiving selected threads" : "Failed restoring selected threads");
+    }
+  }
+
+  async function finishBulkDeleteThreads(targets: Thread[]) {
+    if (targets.length === 0 || deletingThreads) return;
+    setDeletingThreads(true);
+    try {
+      const ids = targets.map((t) => t.id);
+      const results = await Promise.allSettled(ids.map((id) => api.deleteThread(id)));
+      const deletedIds = new Set<string>();
+      results.forEach((r, idx) => {
+        if (r.status === "fulfilled") deletedIds.add(ids[idx]);
+      });
+      const succeeded = deletedIds.size;
+      const failed = results.length - succeeded;
+      setPendingDeleteThreads(null);
+      const next = await api.listThreads().catch(() => null);
+      if (next) setThreads(next);
+      const curActive = activeIdRef.current;
+      if (curActive && deletedIds.has(curActive)) {
+        closeThread();
+        setLiveActivity(null);
+        const nextActive = (next || []).find((t) => !t.archived) || (next || [])[0];
+        if (nextActive) await openThread(nextActive.id);
+      }
+      if (succeeded > 0) {
+        const noun = succeeded === 1 ? "thread" : "threads";
+        notify(failed > 0 ? `Deleted ${succeeded} ${noun} (${failed} failed)` : `Deleted ${succeeded} ${noun}`);
+      } else if (failed > 0) {
+        notify("Failed deleting selected threads");
+      }
+    } finally {
+      setDeletingThreads(false);
+    }
   }
 
   async function handleAddThreadFolder(pathStr?: string, access: "ro" | "rw" = "rw") {
@@ -2852,6 +2953,9 @@ export default function App() {
                 if (nextActive) await openThread(nextActive.id);
               }
             }}
+            onBulkPinThreads={handleBulkPinThreads}
+            onBulkArchiveThreads={handleBulkArchiveThreads}
+            onBulkDeleteThreads={(selected) => setPendingDeleteThreads(selected)}
             onOpenCloudLogin={openSignInScreen}
             onPromoteProject={(proj) => {
               if (!cloudStatus?.signed_in) {
@@ -4261,6 +4365,80 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {pendingDeleteThreads && pendingDeleteThreads.length > 0 && (() => {
+        const count = pendingDeleteThreads.length;
+        const runningCount = pendingDeleteThreads.filter((t) => t.status === "running").length;
+        const preview = pendingDeleteThreads.slice(0, 5);
+        const remaining = count - preview.length;
+        return (
+          <div
+            className="modal-backdrop"
+            onClick={(e) => !deletingThreads && e.target === e.currentTarget && setPendingDeleteThreads(null)}
+          >
+            <div
+              className="modal-card"
+              style={{ maxWidth: 450 }}
+              role="dialog"
+              aria-modal="true"
+              aria-label={`Delete ${count} ${count === 1 ? "thread" : "threads"} permanently`}
+            >
+              <h2 style={{ margin: 0, fontFamily: "var(--font-serif)", fontWeight: 400, fontSize: 25 }}>
+                Delete {count} {count === 1 ? "thread" : "threads"} permanently?
+              </h2>
+              <p style={{ margin: 0, fontSize: 13.5, color: "var(--ink-muted)", lineHeight: 1.55 }}>
+                This permanently removes{" "}
+                <strong>
+                  {count} selected {count === 1 ? "thread" : "threads"}
+                </strong>{" "}
+                and {count === 1 ? "its" : "their"} local session history. Your project files are never modified or
+                deleted.
+                {runningCount > 0 && (
+                  <>
+                    {" "}
+                    <strong style={{ color: "var(--accent-error)" }}>
+                      {runningCount} running {runningCount === 1 ? "task" : "tasks"} will be stopped.
+                    </strong>
+                  </>
+                )}
+              </p>
+              <div className="bulk-del-list">
+                {preview.map((t) => (
+                  <div key={t.id} className="bulk-del-item">
+                    <span className="bulk-del-title">{t.title}</span>
+                    <span className="bulk-del-proj">{t.project_name}</span>
+                  </div>
+                ))}
+                {remaining > 0 && (
+                  <div className="bulk-del-more">
+                    + {remaining} more {remaining === 1 ? "thread" : "threads"}
+                  </div>
+                )}
+              </div>
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+                <button
+                  type="button"
+                  className="ghost-btn"
+                  disabled={deletingThreads}
+                  onClick={() => setPendingDeleteThreads(null)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="danger-btn"
+                  disabled={deletingThreads}
+                  onClick={() => void finishBulkDeleteThreads(pendingDeleteThreads)}
+                >
+                  {deletingThreads
+                    ? "Deleting…"
+                    : `Delete ${count} ${count === 1 ? "thread" : "threads"}`}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {settingsOpen && settings && (
         <SettingsModal
