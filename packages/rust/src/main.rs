@@ -2519,6 +2519,144 @@ fn main() {
     }
 }
 
+/// Standalone `ofch theme` CLI subcommand (`show`, `list`, `set <id>`, `clear-css [id]`, `guide`).
+/// Syncs directly with Desktop via `~/.one-ai-company-ofch/settings.json` and `themes/*.json`.
+fn cmd_theme_subcommand(args: &[String], current_theme: &Theme) -> i32 {
+    let c = stdout_color();
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("show");
+    match sub {
+        "show" | "list" => {
+            let active = ofch_core::themes::read_shared_active_theme()
+                .unwrap_or_else(|| current_theme.id.clone());
+            let dir = ofch_core::themes::default_themes_dir();
+            println!(
+                "{} Active theme: {}  {}",
+                accent("●", current_theme, c),
+                bold(&active, c),
+                dim(&format!("({})", dir.display()), c)
+            );
+            println!();
+            for t in all_themes() {
+                let mark = if t.id == active { accent("✓", &t, c) } else { " ".into() };
+                println!(
+                    "  {mark} {:<20} {} {}",
+                    bold(&t.id, c),
+                    t.name,
+                    dim(&format!("— {}", t.desc), c)
+                );
+            }
+            0
+        }
+        "set" => {
+            let Some(wanted) = args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+                eprintln!("Usage: ofch theme set <theme-id>");
+                return 2;
+            };
+            if !has_theme(wanted) {
+                eprintln!(
+                    "Unknown theme `{wanted}`. Run `ofch theme list` to see available presets and custom themes."
+                );
+                return 1;
+            }
+            let picked = find_theme(wanted);
+            save_config_key("theme", Value::String(picked.id.clone()));
+            ofch_core::themes::write_shared_active_theme(&picked.id);
+            println!(
+                "{} Theme set to {} ({})",
+                accent("✓", &picked, c),
+                bold(&picked.id, c),
+                picked.name
+            );
+            0
+        }
+        "clear-css" => {
+            let target = args
+                .get(1)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(ofch_core::themes::read_shared_active_theme)
+                .unwrap_or_else(|| current_theme.id.clone());
+            let dir = ofch_core::themes::default_themes_dir();
+            match ofch_core::themes::clear_theme_css_in_dir(&dir, &target) {
+                Ok(true) => {
+                    println!("{} Cleared custom CSS from `{target}`.", accent("✓", current_theme, c));
+                    0
+                }
+                Ok(false) => {
+                    println!("{}", dim(&format!("No custom theme file found for `{target}`."), c));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("ofch theme clear-css failed: {e}");
+                    1
+                }
+            }
+        }
+        "reset" => {
+            save_config_key("theme", Value::String("light".into()));
+            ofch_core::themes::write_shared_active_theme("light");
+            let path = ofch_core::themes::shared_settings_path();
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&raw) {
+                    obj.insert("theme".into(), Value::String("light".into()));
+                    obj.insert("appearance_mode".into(), Value::String("light".into()));
+                    obj.insert("theme_light".into(), Value::String("light".into()));
+                    obj.insert("theme_dark".into(), Value::String("dark".into()));
+                    obj.insert("font_sans".into(), Value::String("jakarta".into()));
+                    obj.insert("font_mono".into(), Value::String("ibm-plex".into()));
+                    obj.insert("font_composer".into(), Value::String(String::new()));
+                    obj.insert("font_size_ui".into(), json!(ofch_core::customization::DEFAULT_UI_FONT_SIZE));
+                    obj.insert("font_size_code".into(), json!(ofch_core::customization::DEFAULT_CODE_FONT_SIZE));
+                    obj.insert("font_size_composer".into(), json!(ofch_core::customization::DEFAULT_COMPOSER_FONT_SIZE));
+                    obj.insert("ui_density".into(), Value::String("default".into()));
+                    obj.insert("chat_width".into(), Value::String("comfortable".into()));
+                    obj.insert("sidebar_row_layout".into(), ofch_core::customization::default_sidebar_row_layout());
+                    obj.insert("sidebar_width".into(), json!(0));
+                    obj.insert("inspector_width".into(), json!(0));
+                    obj.insert("terminal_height".into(), json!(0));
+                    obj.insert("terminal_position".into(), Value::String("bottom".into()));
+                    obj.insert("diff_layout".into(), Value::String("unified".into()));
+                    obj.insert("diff_color_scheme".into(), Value::String("standard".into()));
+                    obj.insert("diff_ignore_whitespace".into(), json!(false));
+                    obj.insert("diff_default_expanded".into(), json!(true));
+                    obj.insert("auto_open_inspector".into(), json!(false));
+                    if let Ok(body) = serde_json::to_string_pretty(&Value::Object(obj)) {
+                        let tmp = path.with_extension("json.reset.tmp");
+                        if std::fs::write(&tmp, format!("{body}\n")).is_ok() {
+                            let _ = std::fs::rename(&tmp, &path);
+                        }
+                    }
+                }
+            }
+            let light = find_theme("light");
+            println!(
+                "{} Reset appearance, fonts, and sidebar layout to OFCH defaults (custom theme files kept).",
+                accent("✓", &light, c)
+            );
+            0
+        }
+        "guide" => {
+            let dir = ofch_core::themes::default_themes_dir();
+            println!("{}", ofch_core::customization::build_customize_guide(&dir.to_string_lossy()));
+            0
+        }
+        "-h" | "--help" | "help" => {
+            println!("Usage: ofch theme <show|list|set <id>|clear-css [id]|reset|guide>");
+            println!();
+            println!("  show, list        Show active theme and all preset/custom themes");
+            println!("  set <id>          Switch theme across CLI and Desktop (e.g. `ofch theme set light`)");
+            println!("  clear-css [id]    Remove custom CSS from a custom theme (panic recovery)");
+            println!("  reset             Reset theme, fonts, density, width & sidebar rows to OFCH defaults");
+            println!("  guide             Print custom theme JSON, CSS selector, and sidebar layout guide");
+            0
+        }
+        other => {
+            eprintln!("Unknown `ofch theme` subcommand `{other}`. Try `ofch theme --help`.");
+            2
+        }
+    }
+}
+
 /// Returns the exit code.
 fn run_cli(args: Vec<String>) -> i32 {
     let saved_cfg = load_config();
@@ -2528,6 +2666,10 @@ fn run_cli(args: Vec<String>) -> i32 {
 
     if args.first().map(|s| s.as_str()) == Some("mcp") {
         return tier3::cmd_mcp(&args[1..], &theme);
+    }
+
+    if args.first().map(|s| s.as_str()) == Some("theme") {
+        return cmd_theme_subcommand(&args[1..], &theme);
     }
 
     if let Some(first) = args.first().map(|s| s.as_str()) {

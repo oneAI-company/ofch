@@ -1279,3 +1279,55 @@ fn continue_ignores_crafted_session_with_path_traversal_id() {
     assert_eq!(fs::read_to_string(&victim).unwrap(), r#"{"keep":true}"#);
     assert!(s.requests().is_empty());
 }
+
+#[test]
+fn theme_subcommand_switches_syncs_and_recovers_custom_css() {
+    let s = Setup::new(vec![answer("Done.")]);
+
+    // 1. `ofch theme list` lists built-in themes
+    let list_out = s.run(&["theme", "list"]);
+    assert!(list_out.status.success(), "{}", text(&list_out.stderr));
+    assert!(text(&list_out.stdout).contains("dracula"));
+
+    // 2. `ofch theme set dracula` updates shared settings.json
+    let set_out = s.run(&["theme", "set", "dracula"]);
+    assert!(set_out.status.success(), "{}", text(&set_out.stderr));
+    let shared: Value =
+        serde_json::from_str(&fs::read_to_string(s.dir.join("data/settings.json")).unwrap()).unwrap();
+    assert_eq!(shared["theme"], json!("dracula"));
+
+    // 3. `ofch theme clear-css` strips custom CSS from a drop-in theme file
+    let themes_dir = s.dir.join("data/themes");
+    fs::create_dir_all(&themes_dir).unwrap();
+    fs::write(
+        themes_dir.join("custom-neon.json"),
+        json!({
+            "id": "custom-neon",
+            "name": "Custom Neon",
+            "mode": "dark",
+            "canvas": "#10141e",
+            "accent": "#7aa2f7",
+            "css": "[data-slot=\"sidebar\"] { display: none; }"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let clear_out = s.run(&["theme", "clear-css", "custom-neon"]);
+    assert!(clear_out.status.success(), "{}", text(&clear_out.stderr));
+    let after: Value =
+        serde_json::from_str(&fs::read_to_string(themes_dir.join("custom-neon.json")).unwrap()).unwrap();
+    assert!(after.get("css").is_none(), "expected css removed: {after}");
+
+    // 4. `ofch theme guide` outputs stable data-* hooks
+    let guide_out = s.run(&["theme", "guide"]);
+    assert!(guide_out.status.success());
+    assert!(text(&guide_out.stdout).contains("[data-slot=\"sidebar\"]"));
+
+    // 5. `ofch theme reset` restores stock light theme while preserving custom theme files
+    let reset_out = s.run(&["theme", "reset"]);
+    assert!(reset_out.status.success(), "{}", text(&reset_out.stderr));
+    let reset_shared: Value =
+        serde_json::from_str(&fs::read_to_string(s.dir.join("data/settings.json")).unwrap()).unwrap();
+    assert_eq!(reset_shared["theme"], json!("light"));
+    assert!(themes_dir.join("custom-neon.json").is_file());
+}
