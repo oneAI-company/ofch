@@ -8,8 +8,27 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_ARTIFACT_READ_BYTES: usize = 4 * 1024 * 1024;
+const RACY_MTIME_GUARD: Duration = Duration::from_secs(2);
+
+/// Returns `(size, mtime_ns_str, is_racy_clean)` for regular non-symlink files so unchanged
+/// artifacts older than `RACY_MTIME_GUARD` skip re-reading and re-hashing on every thread click.
+fn artifact_stat_fingerprint(path: &Path) -> Option<(u64, String, bool)> {
+    let smeta = fs::symlink_metadata(path).ok()?;
+    if smeta.file_type().is_symlink() || !smeta.file_type().is_file() {
+        return None;
+    }
+    let modified = smeta.modified().ok()?;
+    let dur = modified.duration_since(UNIX_EPOCH).ok()?;
+    let mtime_ns = format!("{}.{:09}", dur.as_secs(), dur.subsec_nanos());
+    let is_racy_clean = SystemTime::now()
+        .duration_since(modified)
+        .map(|age| age >= RACY_MTIME_GUARD)
+        .unwrap_or(false);
+    Some((smeta.len(), mtime_ns, is_racy_clean))
+}
 
 pub fn artifacts_dir_for(session_dir: &Path) -> PathBuf {
     let base = fs::canonicalize(session_dir).unwrap_or_else(|_| session_dir.to_path_buf());
@@ -136,6 +155,19 @@ pub fn sync_artifacts(session_dir: &Path) -> (Vec<Value>, Vec<Value>) {
         let rel = rel_path.to_string_lossy().replace('\\', "/");
         seen.insert(rel.clone());
 
+        let stat_fp = artifact_stat_fingerprint(&file_path);
+        if let Some((f_size, ref f_mtime_ns, true)) = stat_fp {
+            if let Some(existing) = meta_map.get(&rel) {
+                let same_size = existing.get("size").and_then(|v| v.as_u64()) == Some(f_size);
+                let same_mtime = existing.get("mtime_ns").and_then(|v| v.as_str()) == Some(f_mtime_ns.as_str());
+                let has_version = existing.get("current_version").and_then(|v| v.as_u64()).unwrap_or(0) > 0;
+                let has_sha = existing.get("sha256").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false);
+                if same_size && same_mtime && has_version && has_sha {
+                    continue;
+                }
+            }
+        }
+
         let Ok(raw_bytes) = read_inside(&art_dir, &file_path) else { continue };
         let size = raw_bytes.len() as u64;
         let digest = hex::encode(Sha256::digest(&raw_bytes));
@@ -182,6 +214,9 @@ pub fn sync_artifacts(session_dir: &Path) -> (Vec<Value>, Vec<Value>) {
             rec["current_version"] = json!(next_v);
             rec["sha256"] = Value::String(digest);
             rec["size"] = json!(size);
+            if let Some((_, ref f_mtime_ns, _)) = stat_fp {
+                rec["mtime_ns"] = Value::String(f_mtime_ns.clone());
+            }
             rec["versions"] = Value::Array(versions);
             rec["updated_at"] = Value::String(now.clone());
             dirty = true;
@@ -192,6 +227,13 @@ pub fn sync_artifacts(session_dir: &Path) -> (Vec<Value>, Vec<Value>) {
                 "size": size,
                 "updated_at": now,
             }));
+        } else if let Some((_, ref f_mtime_ns, _)) = stat_fp {
+            if rec.get("mtime_ns").and_then(|v| v.as_str()) != Some(f_mtime_ns.as_str()) {
+                rec["mtime_ns"] = Value::String(f_mtime_ns.clone());
+                if fs::symlink_metadata(&mpath).map(|m| !m.file_type().is_symlink()).unwrap_or(true) {
+                    dirty = true;
+                }
+            }
         }
     }
 

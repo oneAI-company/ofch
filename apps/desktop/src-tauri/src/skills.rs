@@ -5,29 +5,45 @@ use ofch_core::skills::{
     discover_personal_skills_under_labeled, discover_skills_under_labeled, DiscoveredSkill,
     MAX_DISCOVERED_SKILLS,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 const BUILTIN_ARTIFACTS_SKILL: &str = include_str!("../resources/skills/artifacts/SKILL.md");
 const BUILTIN_BROWSER_SKILL: &str = include_str!("../resources/skills/browser-control/SKILL.md");
 const BUILTIN_TIMERS_SKILL: &str = include_str!("../resources/skills/timers/SKILL.md");
 const BUILTIN_CUSTOMIZE_SKILL: &str = include_str!("../resources/skills/customize-ofch/SKILL.md");
 
+static MATERIALIZED_DIRS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
 pub fn ensure_builtin_skills_materialized(data_dir: &Path) {
     let root = data_dir.join("builtin_skills");
-    let art_dir = root.join("artifacts");
-    let brw_dir = root.join("browser-control");
-    let tmr_dir = root.join("timers");
-    let cus_dir = root.join("customize-ofch");
-    let _ = fs::create_dir_all(&art_dir);
-    let _ = fs::create_dir_all(&brw_dir);
-    let _ = fs::create_dir_all(&tmr_dir);
-    let _ = fs::create_dir_all(&cus_dir);
-    let _ = fs::write(art_dir.join("SKILL.md"), BUILTIN_ARTIFACTS_SKILL);
-    let _ = fs::write(brw_dir.join("SKILL.md"), BUILTIN_BROWSER_SKILL);
-    let _ = fs::write(tmr_dir.join("SKILL.md"), BUILTIN_TIMERS_SKILL);
-    let _ = fs::write(cus_dir.join("SKILL.md"), BUILTIN_CUSTOMIZE_SKILL);
+    let targets = [
+        (root.join("artifacts"), BUILTIN_ARTIFACTS_SKILL),
+        (root.join("browser-control"), BUILTIN_BROWSER_SKILL),
+        (root.join("timers"), BUILTIN_TIMERS_SKILL),
+        (root.join("customize-ofch"), BUILTIN_CUSTOMIZE_SKILL),
+    ];
+    let cache = MATERIALIZED_DIRS.get_or_init(|| Mutex::new(HashSet::new()));
+    let already_done = cache
+        .lock()
+        .ok()
+        .map(|g| g.contains(data_dir))
+        .unwrap_or(false);
+    if already_done && targets.iter().all(|(dir, _)| dir.join("SKILL.md").is_file()) {
+        return;
+    }
+    for (dir, content) in &targets {
+        let _ = fs::create_dir_all(dir);
+        let file_path = dir.join("SKILL.md");
+        if fs::read(&file_path).ok().as_deref() != Some(content.as_bytes()) {
+            let _ = fs::write(&file_path, content);
+        }
+    }
+    if let Ok(mut g) = cache.lock() {
+        g.insert(data_dir.to_path_buf());
+    }
 }
 
 fn scope_display_rank(scope: &str) -> u8 {
