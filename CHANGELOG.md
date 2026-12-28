@@ -2,6 +2,12 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.9.0
+
+- Invoke skills with /skill and $skill in CLI and Desktop
+- Live slash and dollar picker for project & personal skills
+- Load invoked skills on turn one and browse with /skills
+
 ## 0.8.1
 
 - Cleaner chat view without the large duplicate title bar
