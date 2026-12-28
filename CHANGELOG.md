@@ -2,6 +2,12 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.8.0
+
+- Sync sessions live between CLI, Desktop, and Phone
+- Resume Desktop worktree threads directly from the CLI
+- Prevent concurrent CLI and Desktop edits on one thread
+
 ## 0.7.2
 
 - Fix misaligned CLI banner and menus on broken terminals
