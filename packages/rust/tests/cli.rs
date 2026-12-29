@@ -1691,3 +1691,18 @@ fn slash_and_dollar_skills_list_and_expand_end_to_end() {
     assert!(!passive.iter().any(|x| x["name"].as_str() == Some("release")), "{passive:?}");
     assert!(passive.iter().any(|x| x["name"].as_str() == Some("personal-tip")), "{passive:?}");
 }
+
+#[test]
+fn tool_result_meter_omits_spend_while_human_hud_keeps_it() {
+    let mut call_step = calls(&[bash("echo ok")]);
+    call_step["input_tokens"] = json!(12_500);
+    call_step["cached_tokens"] = json!(10_000);
+    call_step["cost_usd"] = json!(0.042);
+    let s = Setup::new(vec![call_step, answer("Done.")]);
+    let out = s.run(&["exec", "go"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let tool_out = &answers(&s.requests()[1])[0].2;
+    assert!(tool_out.contains("[turn 1 | ctx 12.5k (80% cached) | "), "{tool_out}");
+    assert!(!tool_out.contains('$'), "model-facing tool meter must not expose spend: {tool_out}");
+    assert!(text(&out.stderr).contains("$0.0420"), "human HUD should still show spend: {}", text(&out.stderr));
+}

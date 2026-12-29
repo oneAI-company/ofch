@@ -336,10 +336,13 @@ def truncate_middle(text: str, max_chars: int = MAX_OUTPUT_CHARS) -> str:
     return f"{text[:head]}\n\n... [{omitted} chars omitted] ...\n\n{text[-tail:]}"
 
 
-def run_bash(command: str, cwd: Path, timeout_s: int = 60) -> tuple[int, str]:
+DEFAULT_BASH_TIMEOUT_S = 150
+
+
+def run_bash(command: str, cwd: Path, timeout_s: int = DEFAULT_BASH_TIMEOUT_S) -> tuple[int, str]:
     if not command.strip():
         return 2, "Empty command: nothing was run"
-    tout = max(5, min(300, int(timeout_s or 60)))
+    tout = max(5, min(300, int(timeout_s or DEFAULT_BASH_TIMEOUT_S)))
     proc = subprocess.Popen(
         ["bash", "-lc", command],
         cwd=str(cwd),
@@ -588,6 +591,7 @@ def cmd_run(prompt: str, *, model: str, effort: str, workspace: str, max_turns: 
         cache_pct = round(100 * cached_tok / in_tok) if in_tok else 0
         elapsed = int(round(time.monotonic() - t0))
         hud = f"[ofch turn {turn} | {step.get('thinking_level') or effort} | ctx {in_tok / 1000:.1f}k ({cache_pct}% cached) | ${spent_usd:.4f} | {elapsed}s]"
+        model_meter = f"[turn {turn} | ctx {in_tok / 1000:.1f}k ({cache_pct}% cached) | {elapsed}s]"
         print(hud, file=sys.stderr)
 
         model_content = step.get("raw_model_content") or {"role": "model", "parts": [{"text": str(step.get("text") or "")}]}
@@ -622,9 +626,9 @@ def cmd_run(prompt: str, *, model: str, effort: str, workspace: str, max_turns: 
                     fn_responses.append(tool_answer(name, 1, "Command skipped by user confirmation."))
                     continue
                 confirm = confirm and choice != "all"
-                rc, out = run_bash(cmd, cwd, int(args.get("timeout_seconds") or 60))
+                rc, out = run_bash(cmd, cwd, int(args.get("timeout_seconds") or DEFAULT_BASH_TIMEOUT_S))
                 last_tool = {"tool": "bash", "command": cmd, "exit_code": rc, "output": out[-2000:]}
-                fn_responses.append(tool_answer(name, rc, f"{out}\n{hud}"))
+                fn_responses.append(tool_answer(name, rc, f"{out}\n{model_meter}"))
             elif name == "view_image":
                 fn_responses.append(tool_answer(name, 1, "This client cannot show images."))
             else:

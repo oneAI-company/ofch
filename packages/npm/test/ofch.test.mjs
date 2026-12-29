@@ -680,3 +680,19 @@ test("security: bash scrubs env secrets, redacts output secrets, safe git ignore
   assert.ok(!src.includes('spawn("cmd"') && !src.includes('cmd = "cmd"'), "must not invoke cmd /c start on Windows");
   assert.ok(src.includes("url.dll,FileProtocolHandler"), "Windows openBrowser should use rundll32 url.dll,FileProtocolHandler");
 });
+
+test("model-facing tool meter omits spend while human HUD keeps it and default timeout is 150s", async (t) => {
+  const src = fs.readFileSync(CLIENT, "utf8");
+  assert.match(src, /const DEFAULT_BASH_TIMEOUT_S = 150;/);
+
+  const s = await setup(t, [
+    step([bash("echo ok")], undefined, { input_tokens: 12500, cached_tokens: 10000, cost_usd: 0.042 }),
+    answer("Done."),
+  ]);
+  const out = await s.run(["exec", "--trust", "go"]);
+  assert.equal(out.code, 0, out.stderr);
+  const sentOutput = answers(s.requests[1])[0][2];
+  assert.match(sentOutput, /\[turn 1 \| ctx 12\.5k \(80% cached\) \| \d+s\]/);
+  assert.ok(!sentOutput.includes("$"), `model-facing meter must not include spend: ${sentOutput}`);
+  assert.match(out.stderr, /\$0\.0420/, `human HUD should keep spend: ${out.stderr}`);
+});

@@ -376,7 +376,12 @@ fn truncate_middle(text: &str, max_chars: usize) -> String {
     format!("{h}\n\n... [{omitted} chars omitted] ...\n\n{t}")
 }
 
-const DEFAULT_BASH_TIMEOUT_S: u64 = 60;
+const DEFAULT_BASH_TIMEOUT_S: u64 = 150;
+
+/// Neutral model-facing tool-result meter (no `$spent` or savings noise that can bias reasoning).
+fn format_model_meter(turn: usize, in_tok: u64, cache_pct: u64, elapsed: u64) -> String {
+    format!("[turn {turn} | ctx {:.1}k ({cache_pct}% cached) | {elapsed}s]", in_tok as f64 / 1000.0)
+}
 
 /// Read a pipe into a shared buffer. After `detached` is set the data is drained but dropped, so a
 /// background process keeps running without filling memory.
@@ -1832,6 +1837,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
             format!("${:.4}", state.spent_usd)
         };
         let plain_hud = format!("[ofch turn {turn} | {t_lvl} | ctx {:.1}k ({cache_pct}% cached) | +${:.4} (total ${:.4}){sav_plain} | {elapsed}s]", in_tok as f64 / 1000.0, step_cost, state.spent_usd);
+        let model_meter = format_model_meter(turn, in_tok, cache_pct, elapsed);
         let pretty_hud = format!(
             "  {ts_prefix}{} {} {} {} {} {} {} {}{} {}",
             dim("─", ec),
@@ -2076,7 +2082,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                     "output": ui_out,
                     "truncated": ui_trunc,
                 }));
-                let mut fr_resp = json!({ "exit_code": code, "output": format!("{output}\n{plain_hud}") });
+                let mut fr_resp = json!({ "exit_code": code, "output": format!("{output}\n{model_meter}") });
                 if let Some(lp) = log_path {
                     fr_resp["log_path"] = json!(lp);
                 }
@@ -2112,7 +2118,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                     "output": note,
                     "truncated": false,
                 }));
-                let mut response = json!({ "name": name, "response": { "exit_code": code, "output": format!("{note}\n{plain_hud}") } });
+                let mut response = json!({ "name": name, "response": { "exit_code": code, "output": format!("{note}\n{model_meter}") } });
                 if let Some(parts) = image {
                     response["parts"] = parts;
                 }
@@ -3887,5 +3893,13 @@ mod tests {
         // Path tokens like `/usr/bin` must not open the slash menu
         assert!(cli_suggestions("/usr/bin", &[], &[], &skills).is_empty());
         assert!(cli_suggestions("check /etc/hosts", &[], &[], &skills).is_empty());
+    }
+
+    #[test]
+    fn default_bash_timeout_is_150s_and_model_meter_omits_spend() {
+        assert_eq!(DEFAULT_BASH_TIMEOUT_S, 150);
+        let meter = format_model_meter(3, 12_500, 88, 14);
+        assert_eq!(meter, "[turn 3 | ctx 12.5k (88% cached) | 14s]");
+        assert!(!meter.contains('$'));
     }
 }
