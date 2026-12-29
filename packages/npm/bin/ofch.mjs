@@ -15,7 +15,7 @@ import readline from "node:readline";
 import { spawn, spawnSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 
-const VERSION = "0.10.2";
+const VERSION = "0.10.3";
 const DEFAULT_API_URL = "https://ofch.oneai.company";
 const DEFAULT_MODEL = "gemini-4-neon";
 const DEFAULT_MAX_TURNS = 40;
@@ -1061,9 +1061,11 @@ function killProcessTree(pid) {
   }
 }
 
+const DEFAULT_BASH_TIMEOUT_S = 150;
+
 /** Runs a command. It is killed after the timeout, or when `signal` is aborted. */
 function runBash(command, cwd, timeoutSec, signal) {
-  const timeout = Math.max(5, Math.min(300, Number(timeoutSec) || 60));
+  const timeout = Math.max(5, Math.min(300, Number(timeoutSec) || DEFAULT_BASH_TIMEOUT_S));
   // The command may ask something in the terminal, for example for a password. So do not take the keys away from it.
   const readsKeys = process.stdin.readableFlowing;
   process.stdin.pause();
@@ -1966,6 +1968,7 @@ async function runTurns(prompt, opts, state, signal) {
 
     const savingsTag = formatSavingsCompact(state.spentUsd, sess.org);
     const plainHud = `[ofch turn ${turn} | ${step.thinking_level || effort} | ctx ${(inTok / 1000).toFixed(1)}k (${cachePct}% cached) | $${state.spentUsd.toFixed(4)}${savingsTag ? ` (${savingsTag})` : ""} | ${elapsed}s]`;
+    const modelMeter = `[turn ${turn} | ctx ${(inTok / 1000).toFixed(1)}k (${cachePct}% cached) | ${elapsed}s]`;
     const prettyHud = `  ${dim("─", USE_ERR_COLOR)} ${dim(`turn ${turn}`, USE_ERR_COLOR)} ${dim("·", USE_ERR_COLOR)} ${cyan(step.thinking_level || effort, USE_ERR_COLOR)} ${dim("·", USE_ERR_COLOR)} ${dim(`${(inTok / 1000).toFixed(1)}k ctx (${cachePct}% cached)`, USE_ERR_COLOR)} ${dim("·", USE_ERR_COLOR)} ${accent(`$${state.spentUsd.toFixed(4)}`, USE_ERR_COLOR)}${savingsTag ? ` ${accent(`(${savingsTag})`, USE_ERR_COLOR)}` : ""} ${dim(`· ${elapsed}s`, USE_ERR_COLOR)}`;
 
     if (jsonMode) {
@@ -2051,7 +2054,7 @@ async function runTurns(prompt, opts, state, signal) {
           printToolOutputPreview(output, exitCode);
         }
         lastTool = { tool: "bash", command: cmd, exit_code: exitCode, output: output.slice(-2000) };
-        fnResponses.push(toolAnswer("bash", exitCode, `${output}\n${plainHud}`));
+        fnResponses.push(toolAnswer("bash", exitCode, `${output}\n${modelMeter}`));
       } else {
         fnResponses.push(name === "view_image" ? toolAnswer(name, 1, "This client cannot show images.") : toolAnswer(name, 0, "ok"));
       }

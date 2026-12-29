@@ -852,6 +852,8 @@ pub fn exec_bash_scrubbed(
     (rc, out, truncated)
 }
 
+const DEFAULT_BASH_TIMEOUT_S: u64 = 150;
+
 pub fn exec_bash_scrubbed_logged(
     command: &str,
     workspace_dir: &Path,
@@ -2249,6 +2251,7 @@ pub async fn run_thin_turn_loop(
         let elapsed_s = t0.elapsed().as_secs();
         let cap_lbl = if max_cost_usd > 0.0 { format!("/${max_cost_usd:.2}") } else { String::new() };
         let meter = format!("[turn {turn_num} | ctx {}k tok ({cache_pct:.0}% cached) | ${run_cost:.3}{cap_lbl} | {elapsed_s}s]", in_tok / 1000);
+        let model_meter = format!("[turn {turn_num} | ctx {:.1}k ({cache_pct:.0}% cached) | {elapsed_s}s]", in_tok as f64 / 1000.0);
 
         let mut resp_text = step_res.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let safety_notice = step_res.get("safety_notice").and_then(|v| v.as_str()).unwrap_or("");
@@ -2365,7 +2368,7 @@ pub async fn run_thin_turn_loop(
                     "steps": steps,
                 }));
                 let ack = if tool_calls.len() == 1 {
-                    format!("ok\n{meter}")
+                    format!("ok\n{model_meter}")
                 } else {
                     "ok".to_string()
                 };
@@ -2399,7 +2402,7 @@ pub async fn run_thin_turn_loop(
                 emit(json!({ "type": "tool_end", "turn": turn_num, "tool": tool_entry }));
                 let mut fr_obj = json!({
                     "name": "view_image",
-                    "response": { "exit_code": rc, "output": format!("{out_str}\n{meter}") },
+                    "response": { "exit_code": rc, "output": format!("{out_str}\n{model_meter}") },
                 });
                 if let (Some(m), Some(b)) = (mime, b64) {
                     if rc == 0 {
@@ -2411,7 +2414,7 @@ pub async fn run_thin_turn_loop(
             } else {
                 let cmd_str = args.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 let summary: String = args.get("summary").and_then(|v| v.as_str()).unwrap_or("").trim().chars().take(100).collect();
-                let tout = args.get("timeout_seconds").and_then(|v| v.as_u64()).unwrap_or(60);
+                let tout = args.get("timeout_seconds").and_then(|v| v.as_u64()).unwrap_or(DEFAULT_BASH_TIMEOUT_S);
                 for s in &skills {
                     if cmd_str.contains(&s.name) && (cmd_str.contains("SKILL.md") || cmd_str.contains(&s.path)) {
                         skills_loaded.insert(s.name.clone());
@@ -2468,7 +2471,7 @@ pub async fn run_thin_turn_loop(
                 };
 
                 let dur = format!("{:.1}s", t_tool.elapsed().as_secs_f64());
-                let mut llm_out = format!("{out_str}\n{meter}");
+                let mut llm_out = format!("{out_str}\n{model_meter}");
                 if !trust_now {
                     if let Some((blocked_path, reason)) = detect_sandbox_credential_denial(&cmd_str, rc, &out_str) {
                         let approval = json!({

@@ -2,6 +2,11 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.10.3
+
+- Raise default command timeout from 60s to 150s
+- Keep spend and savings in your HUD, not tool output
+
 ## 0.10.2
 
 - Make clicking between Desktop threads feel instant

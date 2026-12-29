@@ -362,3 +362,19 @@ def test_env_scrubbing_secret_redaction_and_atomic_private_writes(ofch: Setup, t
         with pytest.raises(OSError):
             write_private_file_atomic(link, '{"evil":true}\n')
         assert victim.read_text() == "KEEP"
+
+
+def test_model_meter_omits_spend_and_default_timeout_is_150(ofch: Setup) -> None:
+    from ofch.cli import DEFAULT_BASH_TIMEOUT_S
+
+    assert DEFAULT_BASH_TIMEOUT_S == 150
+    ofch.steps = [
+        step([bash("echo ok")], input_tokens=12500, cached_tokens=10000, cost_usd=0.042),
+        answer("Done."),
+    ]
+    code, _, err = ofch.run("--trust", "go")
+    assert code == 0, err
+    sent_out = ofch.answers(1)[0][2]
+    assert "[turn 1 | ctx 12.5k (80% cached) | " in sent_out
+    assert "$" not in sent_out, f"model-facing meter must not include spend: {sent_out}"
+    assert "$0.0420" in err, f"human HUD should keep spend: {err}"
