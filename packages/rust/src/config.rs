@@ -863,23 +863,26 @@ pub(crate) fn human_model_label(model_id: &str, provider: &str, display_name: &s
 
 pub(crate) fn model_sort_key(model_id: &str) -> (u8, i32, String) {
     let full = model_id.to_lowercase();
+    if let Some(auto_rank) = ofch_core::provider::auto_model_sort_rank(&full) {
+        return (auto_rank, 0, full);
+    }
     let low = full.strip_prefix("vertex/").unwrap_or(&full).to_string();
     let family_rank = if low.starts_with("claude-opus") {
-        0
-    } else if low.starts_with("claude-sonnet") {
-        1
-    } else if low.starts_with("gemini-4-neon") {
-        2
-    } else if low.starts_with("gemini-4") || low.starts_with("gemini-helium") {
-        3
-    } else if low.starts_with("gemini-") {
         4
-    } else if low.starts_with("gpt-") || low.starts_with("o3") || low.starts_with("o4") || low.starts_with("codex") {
+    } else if low.starts_with("claude-sonnet") {
         5
-    } else if low.starts_with("claude-") {
+    } else if low.starts_with("gemini-4-neon") {
         6
-    } else {
+    } else if low.starts_with("gemini-4") || low.starts_with("gemini-helium") {
         7
+    } else if low.starts_with("gemini-") {
+        8
+    } else if low.starts_with("gpt-") || low.starts_with("o3") || low.starts_with("o4") || low.starts_with("codex") {
+        9
+    } else if low.starts_with("claude-") {
+        10
+    } else {
+        11
     };
     let mut ver: i32 = 0;
     for part in low.split(['-', '_']) {
@@ -1376,9 +1379,44 @@ pub fn discover_local_byok_models() -> Vec<DiscoveredModel> {
         )
     });
 
+    let has_ant = !ant.is_empty();
+    let has_oai = !oai.is_empty();
+    let has_vtx_claude = vtx.iter().any(|m| m.id.starts_with("vertex/claude-"));
+    let has_gem_or_vtx_gemini = !gem.is_empty() || vtx.iter().any(|m| !m.id.starts_with("vertex/claude-"));
+
+    let mut auto_models: Vec<DiscoveredModel> = Vec::new();
+    let push_auto = |out: &mut Vec<DiscoveredModel>, id: &str| {
+        if let Some(spec) = ofch_core::provider::auto_model_spec(id) {
+            out.push(DiscoveredModel {
+                id: spec.id.to_string(),
+                label: spec.label.to_string(),
+                provider: spec.provider.to_string(),
+            });
+        }
+    };
+    if has_ant {
+        push_auto(&mut auto_models, ofch_core::provider::AUTO_MODEL_CLAUDE);
+    }
+    if has_vtx_claude {
+        push_auto(&mut auto_models, ofch_core::provider::AUTO_MODEL_VERTEX_CLAUDE);
+    }
+    if has_gem_or_vtx_gemini {
+        push_auto(&mut auto_models, ofch_core::provider::AUTO_MODEL_GEMINI);
+    }
+    if has_oai {
+        push_auto(&mut auto_models, ofch_core::provider::AUTO_MODEL_OPENAI);
+    }
+
     let mut seen = HashSet::new();
     let mut combined: Vec<DiscoveredModel> = Vec::new();
-    for item in ant.into_iter().chain(oai).chain(vtx).chain(gem).chain(bdr) {
+    for item in auto_models
+        .into_iter()
+        .chain(ant)
+        .chain(oai)
+        .chain(vtx)
+        .chain(gem)
+        .chain(bdr)
+    {
         if seen.insert(item.id.clone()) {
             combined.push(item);
         }

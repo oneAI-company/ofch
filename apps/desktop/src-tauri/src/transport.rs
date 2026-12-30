@@ -471,6 +471,13 @@ impl CloudClient {
             message: format!("One AI Cloud connection error: {e}"),
         })?;
         let status = resp.status().as_u16();
+        let resolved_model_hdr = resp
+            .headers()
+            .get("x-oneai-resolved-model")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         let text = resp.text().await.unwrap_or_default();
         if status >= 400 {
             let detail = serde_json::from_str::<Value>(&text)
@@ -482,10 +489,16 @@ impl CloudClient {
                 message: format!("One AI Cloud HTTP {status}: {detail}"),
             });
         }
-        serde_json::from_str(&text).map_err(|e| CloudApiError {
+        let mut parsed: Value = serde_json::from_str(&text).map_err(|e| CloudApiError {
             status: 502,
             message: format!("Invalid JSON from One AI Cloud: {e}"),
-        })
+        })?;
+        if let Some(rm) = resolved_model_hdr {
+            if let Some(obj) = parsed.as_object_mut() {
+                obj.entry("resolved_model".to_string()).or_insert_with(|| Value::String(rm));
+            }
+        }
+        Ok(parsed)
     }
 
     pub async fn request_json(
@@ -644,16 +657,52 @@ impl CloudClient {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty());
 
-        self.request_json_signed(
-            &base_url,
-            "POST",
-            "/api/v1/agent/step",
-            Some(token),
-            session_signing_key,
-            Some(payload),
-            if extra_headers.is_empty() { None } else { Some(extra_headers) },
-        )
-        .await
+        let res = self
+            .request_json_signed(
+                &base_url,
+                "POST",
+                "/api/v1/agent/step",
+                Some(token),
+                session_signing_key,
+                Some(payload),
+                if extra_headers.is_empty() { None } else { Some(extra_headers.clone()) },
+            )
+            .await;
+
+        match res {
+            Ok(v) => Ok(v),
+            Err(err)
+                if ofch_core::provider::is_legacy_auto_model_rejection(err.status, model_id, &err.message) =>
+            {
+                let req_eff = payload
+                    .get("requested_effort")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("auto");
+                let resolved = ofch_core::provider::resolve_direct_byok_model(model_id, req_eff);
+                let mut fb_payload = payload.clone();
+                if let Some(obj) = fb_payload.as_object_mut() {
+                    obj.insert("model".into(), Value::String(resolved.model.clone()));
+                    obj.insert("requested_effort".into(), Value::String(resolved.effort));
+                }
+                let mut out = self
+                    .request_json_signed(
+                        &base_url,
+                        "POST",
+                        "/api/v1/agent/step",
+                        Some(token),
+                        session_signing_key,
+                        Some(&fb_payload),
+                        if extra_headers.is_empty() { None } else { Some(extra_headers) },
+                    )
+                    .await?;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.entry("resolved_model".to_string())
+                        .or_insert_with(|| Value::String(resolved.model));
+                }
+                Ok(out)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     pub async fn device_start(&self, cloud_url: &str) -> Result<Value, CloudApiError> {
@@ -1304,24 +1353,27 @@ pub(crate) fn human_model_label(model_id: &str, provider: &str, display_name: &s
 
 fn model_sort_key(model_id: &str) -> (u8, i32, String) {
     let full = model_id.to_lowercase();
+    if let Some(auto_rank) = ofch_core::provider::auto_model_sort_rank(&full) {
+        return (auto_rank, 0, full);
+    }
     let low = full.strip_prefix("vertex/").unwrap_or(&full).to_string();
-    // Group order: flagship frontier models first, descending by major/minor version
+    // Group order: virtual auto aliases (0..=3), then flagship frontier models descending by version
     let family_rank = if low.starts_with("claude-opus") {
-        0
-    } else if low.starts_with("claude-sonnet") {
-        1
-    } else if low.starts_with("gemini-4-neon") {
-        2
-    } else if low.starts_with("gemini-4") || low.starts_with("gemini-helium") {
-        3
-    } else if low.starts_with("gemini-") {
         4
-    } else if low.starts_with("gpt-") || low.starts_with("o3") || low.starts_with("o4") || low.starts_with("codex") {
+    } else if low.starts_with("claude-sonnet") {
         5
-    } else if low.starts_with("claude-") {
+    } else if low.starts_with("gemini-4-neon") {
         6
-    } else {
+    } else if low.starts_with("gemini-4") || low.starts_with("gemini-helium") {
         7
+    } else if low.starts_with("gemini-") {
+        8
+    } else if low.starts_with("gpt-") || low.starts_with("o3") || low.starts_with("o4") || low.starts_with("codex") {
+        9
+    } else if low.starts_with("claude-") {
+        10
+    } else {
+        11
     };
     // Extract first numeric version (e.g. `4` from `gemini-4-neon`, `31` from `gemini-3.1`, `25` from `2.5`)
     let mut ver: i32 = 0;
@@ -1820,9 +1872,49 @@ pub(crate) async fn discover_local_byok_models_with_cache_hint(
         },
     );
 
+    let has_ant = !ant.is_empty();
+    let has_oai = !oai.is_empty();
+    let has_vtx_claude = vtx
+        .iter()
+        .any(|m| m.get("id").and_then(|v| v.as_str()).unwrap_or("").starts_with("vertex/claude-"));
+    let has_gem_or_vtx_gemini = !gem.is_empty()
+        || vtx
+            .iter()
+            .any(|m| !m.get("id").and_then(|v| v.as_str()).unwrap_or("").starts_with("vertex/claude-"));
+
+    let mut auto_entries: Vec<Value> = Vec::new();
+    let push_auto = |entries: &mut Vec<Value>, id: &str| {
+        if let Some(spec) = ofch_core::provider::auto_model_spec(id) {
+            entries.push(json!({
+                "id": spec.id,
+                "label": spec.label,
+                "provider": spec.provider,
+            }));
+        }
+    };
+    if has_ant {
+        push_auto(&mut auto_entries, ofch_core::provider::AUTO_MODEL_CLAUDE);
+    }
+    if has_vtx_claude {
+        push_auto(&mut auto_entries, ofch_core::provider::AUTO_MODEL_VERTEX_CLAUDE);
+    }
+    if has_gem_or_vtx_gemini {
+        push_auto(&mut auto_entries, ofch_core::provider::AUTO_MODEL_GEMINI);
+    }
+    if has_oai {
+        push_auto(&mut auto_entries, ofch_core::provider::AUTO_MODEL_OPENAI);
+    }
+
     let mut seen = std::collections::HashSet::new();
     let mut combined: Vec<Value> = Vec::new();
-    for item in ant.into_iter().chain(oai).chain(vtx).chain(gem).chain(bdr) {
+    for item in auto_entries
+        .into_iter()
+        .chain(ant)
+        .chain(oai)
+        .chain(vtx)
+        .chain(gem)
+        .chain(bdr)
+    {
         if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
             if seen.insert(id.to_string()) {
                 combined.push(item);
@@ -2208,5 +2300,18 @@ mod tests {
             build_ws_tls_connector("ws://127.0.0.1:8787/ws/remote/host"),
             tokio_tungstenite::Connector::Plain
         ));
+    }
+
+    #[test]
+    fn test_auto_models_sort_first_and_catalog_includes_all_three() {
+        assert!(model_sort_key("claude-auto") < model_sort_key("claude-opus-5-6"));
+        assert!(model_sort_key("vertex/claude-auto") < model_sort_key("claude-opus-5-6"));
+        assert!(model_sort_key("gemini-auto") < model_sort_key("gemini-4-neon"));
+        assert!(model_sort_key("openai-auto") < model_sort_key("gpt-5.5"));
+
+        let cat = crate::models::model_catalog();
+        let ids: Vec<&str> = cat.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(&ids[..3], &["claude-auto", "gemini-auto", "openai-auto"]);
+        assert_eq!(crate::models::DEFAULT_FALLBACK_MODEL, "claude-auto");
     }
 }

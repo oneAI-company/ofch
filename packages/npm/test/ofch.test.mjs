@@ -681,18 +681,24 @@ test("security: bash scrubs env secrets, redacts output secrets, safe git ignore
   assert.ok(src.includes("url.dll,FileProtocolHandler"), "Windows openBrowser should use rundll32 url.dll,FileProtocolHandler");
 });
 
-test("model-facing tool meter omits spend while human HUD keeps it and default timeout is 150s", async (t) => {
+test("model-facing tool meter omits spend while human HUD keeps it and timeout is 150s default / 235s max", async (t) => {
   const src = fs.readFileSync(CLIENT, "utf8");
   assert.match(src, /const DEFAULT_BASH_TIMEOUT_S = 150;/);
+  assert.match(src, /const MAX_BASH_TIMEOUT_S = 235;/);
+  assert.match(src, /id:\s*"claude-auto"/);
+  assert.match(src, /id:\s*"gemini-auto"/);
+  assert.match(src, /id:\s*"openai-auto"/);
 
   const s = await setup(t, [
-    step([bash("echo ok")], undefined, { input_tokens: 12500, cached_tokens: 10000, cost_usd: 0.042 }),
+    step([bash("echo ok")], undefined, { input_tokens: 12500, cached_tokens: 10000, cost_usd: 0.042, model_id: "claude-sonnet-5-6", thinking_level: "high" }),
     answer("Done."),
   ]);
-  const out = await s.run(["exec", "--trust", "go"]);
+  const out = await s.run(["exec", "--trust", "-m", "claude-auto", "go"]);
   assert.equal(out.code, 0, out.stderr);
+  assert.equal(s.requests[0].model, "claude-auto");
   const sentOutput = answers(s.requests[1])[0][2];
   assert.match(sentOutput, /\[turn 1 \| ctx 12\.5k \(80% cached\) \| \d+s\]/);
   assert.ok(!sentOutput.includes("$"), `model-facing meter must not include spend: ${sentOutput}`);
   assert.match(out.stderr, /\$0\.0420/, `human HUD should keep spend: ${out.stderr}`);
+  assert.match(out.stderr, /claude-sonnet-5-6/, `human HUD should show resolved model: ${out.stderr}`);
 });

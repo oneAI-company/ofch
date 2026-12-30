@@ -364,17 +364,31 @@ def test_env_scrubbing_secret_redaction_and_atomic_private_writes(ofch: Setup, t
         assert victim.read_text() == "KEEP"
 
 
-def test_model_meter_omits_spend_and_default_timeout_is_150(ofch: Setup) -> None:
-    from ofch.cli import DEFAULT_BASH_TIMEOUT_S
+def test_model_meter_omits_spend_and_timeout_is_150_default_235_max(ofch: Setup, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ofch.cli import DEFAULT_BASH_TIMEOUT_S, MAX_BASH_TIMEOUT_S, resolve_byok_headers, resolve_direct_byok_model
 
     assert DEFAULT_BASH_TIMEOUT_S == 150
+    assert MAX_BASH_TIMEOUT_S == 235
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-oai-test")
+    assert resolve_byok_headers("claude-auto")["X-OneAI-BYOK-Provider"] == "anthropic"
+    assert resolve_byok_headers("openai-auto")["X-OneAI-BYOK-Provider"] == "openai"
+    assert resolve_byok_headers("vertex/claude-auto") == {}
+    assert resolve_byok_headers("gemini-auto") == {}
+    assert resolve_direct_byok_model("claude-auto", "auto") == ("claude-sonnet-5-6", "low")
+    assert resolve_direct_byok_model("claude-auto", "high") == ("claude-sonnet-5-6", "high")
+    assert resolve_direct_byok_model("gemini-auto", "auto") == ("gemini-4-neon", "auto")
+    assert resolve_direct_byok_model("openai-auto", "medium") == ("gpt-5.5", "medium")
+
     ofch.steps = [
-        step([bash("echo ok")], input_tokens=12500, cached_tokens=10000, cost_usd=0.042),
+        step([bash("echo ok")], input_tokens=12500, cached_tokens=10000, cost_usd=0.042, model_id="claude-sonnet-5-6", thinking_level="high"),
         answer("Done."),
     ]
-    code, _, err = ofch.run("--trust", "go")
+    code, _, err = ofch.run("--trust", "-m", "claude-auto", "go")
     assert code == 0, err
     sent_out = ofch.answers(1)[0][2]
     assert "[turn 1 | ctx 12.5k (80% cached) | " in sent_out
     assert "$" not in sent_out, f"model-facing meter must not include spend: {sent_out}"
     assert "$0.0420" in err, f"human HUD should keep spend: {err}"
+    assert "claude-sonnet-5-6" in err, f"human HUD should show resolved model: {err}"

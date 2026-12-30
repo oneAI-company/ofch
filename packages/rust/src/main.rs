@@ -161,7 +161,26 @@ struct ModelItem {
 
 fn fallback_models() -> Vec<ModelItem> {
     vec![
+        ModelItem {
+            id: ofch_core::provider::AUTO_MODEL_CLAUDE.into(),
+            label: "Claude Auto — Smart routing (Sonnet 5.6 low/high)".into(),
+            provider: "anthropic".into(),
+        },
+        ModelItem {
+            id: ofch_core::provider::AUTO_MODEL_GEMINI.into(),
+            label: "Gemini Auto — Smart routing (Gemini 4 Neon / Helium)".into(),
+            provider: "vertex".into(),
+        },
+        ModelItem {
+            id: ofch_core::provider::AUTO_MODEL_OPENAI.into(),
+            label: "OpenAI Auto — Smart routing (GPT-5.5 / mini)".into(),
+            provider: "openai".into(),
+        },
+        ModelItem { id: "claude-sonnet-5-6".into(), label: "Claude Sonnet 5.6".into(), provider: "anthropic".into() },
+        ModelItem { id: "claude-opus-5-6".into(), label: "Claude Opus 5.6".into(), provider: "anthropic".into() },
+        ModelItem { id: "claude-opus-5-5".into(), label: "Claude Opus 5.5".into(), provider: "anthropic".into() },
         ModelItem { id: "gemini-4-neon".into(), label: "Gemini 4 Neon".into(), provider: "vertex".into() },
+        ModelItem { id: "gpt-5.5".into(), label: "GPT-5.5".into(), provider: "openai".into() },
         ModelItem { id: "gemini-2.5-pro".into(), label: "Gemini 2.5 Pro".into(), provider: "vertex".into() },
         ModelItem { id: "claude-sonnet-4-6".into(), label: "Claude Sonnet 4.6".into(), provider: "anthropic".into() },
         ModelItem { id: "claude-opus-4-6".into(), label: "Claude Opus 4.6".into(), provider: "anthropic".into() },
@@ -377,6 +396,7 @@ fn truncate_middle(text: &str, max_chars: usize) -> String {
 }
 
 const DEFAULT_BASH_TIMEOUT_S: u64 = 150;
+const MAX_BASH_TIMEOUT_S: u64 = 235;
 
 /// Neutral model-facing tool-result meter (no `$spent` or savings noise that can bias reasoning).
 fn format_model_meter(turn: usize, in_tok: u64, cache_pct: u64, elapsed: u64) -> String {
@@ -470,7 +490,7 @@ fn wait_for_ctrl_c(status: &process::ExitStatus, cancel: &AtomicBool) {
 
 fn run_bash(command: &str, cwd: &Path, timeout_s: Option<f64>, cancel: &AtomicBool, wrap: &[String], trust: bool, mut mcp: Option<McpDoor>) -> (i32, String, Option<String>) {
     let timeout_s = match timeout_s {
-        Some(t) if t > 0.0 => t.clamp(5.0, 300.0) as u64,
+        Some(t) if t > 0.0 => t.clamp(5.0, MAX_BASH_TIMEOUT_S as f64) as u64,
         _ => DEFAULT_BASH_TIMEOUT_S,
     };
     if cancel.load(Ordering::Relaxed) {
@@ -1693,9 +1713,16 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
             "max_cost_usd": opts.max_cost,
             "use_org_managed": byok.is_empty(),
         });
-        let body = serde_json::to_vec(&payload).expect("serialize payload");
-
-        let resp = loop {
+        let mut active_req_model = opts.model.clone();
+        let mut active_req_effort = opts.effort.clone();
+        let mut retried_auto_fallback = false;
+        let (resp, fallback_resolved_model) = loop {
+            let mut req_payload = payload.clone();
+            if let Some(obj) = req_payload.as_object_mut() {
+                obj.insert("model".into(), Value::String(active_req_model.clone()));
+                obj.insert("requested_effort".into(), Value::String(active_req_effort.clone()));
+            }
+            let body = serde_json::to_vec(&req_payload).expect("serialize payload");
             let mut req = client
                 .post(format!("{base}{req_path}"))
                 .header("Content-Type", "application/json")
@@ -1713,7 +1740,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
             }
 
             let spin_msg = if turn == 1 {
-                format!("Thinking {}…", dim(&format!("({})", opts.model), ec))
+                format!("Thinking {}…", dim(&format!("({})", active_req_model), ec))
             } else {
                 format!("Continuing {}…", dim(&format!("(turn {turn})"), ec))
             };
@@ -1751,7 +1778,29 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                     }
                     continue;
                 }
-                Ok(r) => break r,
+                Ok(r) if r.status().as_u16() == 400 && !retried_auto_fallback && ofch_core::provider::is_auto_model_alias(&active_req_model) => {
+                    let code = r.status().as_u16();
+                    let err_raw = r.text().unwrap_or_default();
+                    let err_text = extract_http_error_detail(&err_raw);
+                    if ofch_core::provider::is_legacy_auto_model_rejection(code, &active_req_model, &err_text) {
+                        let resolved = ofch_core::provider::resolve_direct_byok_model(&active_req_model, &active_req_effort);
+                        active_req_model = resolved.model;
+                        active_req_effort = resolved.effort;
+                        retried_auto_fallback = true;
+                        continue;
+                    }
+                    save_state_ex(state, opts, "error", false);
+                    if opts.json_mode {
+                        emit_json(json!({ "type": "error", "status": code, "message": err_text }));
+                    } else {
+                        eprintln!("{} OFCH API error (HTTP {code}): {err_text}", red("✗", ec));
+                    }
+                    return Outcome::Failed;
+                }
+                Ok(r) => {
+                    let fb = if retried_auto_fallback { Some(active_req_model.clone()) } else { None };
+                    break (r, fb);
+                }
                 Err(err) => {
                     save_state_ex(state, opts, "error", false);
                     if opts.json_mode {
@@ -1763,6 +1812,14 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
                 }
             }
         };
+
+        let resolved_hdr = resp
+            .headers()
+            .get("x-oneai-resolved-model")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
 
         if !resp.status().is_success() {
             save_state_ex(state, opts, "error", false);
@@ -1825,6 +1882,22 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         state.last_cache_pct = cache_pct;
 
         let t_lvl = step["thinking_level"].as_str().unwrap_or(&opts.effort);
+        let resolved_model = step["resolved_model"]
+            .as_str()
+            .or_else(|| step["model_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or(resolved_hdr)
+            .or(fallback_resolved_model);
+        let model_tag_plain = match resolved_model.as_deref() {
+            Some(rm) if rm != opts.model => format!("{rm} | "),
+            _ => String::new(),
+        };
+        let model_tag_pretty = match resolved_model.as_deref() {
+            Some(rm) if rm != opts.model => format!("{} {} ", dim(rm, ec), dim("·", ec)),
+            _ => String::new(),
+        };
         let thoughts_txt = step["thoughts"].as_str().unwrap_or("");
         let sav_tag = format_savings_compact(state.spent_usd, sess.get("org"));
         let sav_plain = if sav_tag.is_empty() { String::new() } else { format!(" ({sav_tag})") };
@@ -1836,10 +1909,10 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
         } else {
             format!("${:.4}", state.spent_usd)
         };
-        let plain_hud = format!("[ofch turn {turn} | {t_lvl} | ctx {:.1}k ({cache_pct}% cached) | +${:.4} (total ${:.4}){sav_plain} | {elapsed}s]", in_tok as f64 / 1000.0, step_cost, state.spent_usd);
+        let plain_hud = format!("[ofch turn {turn} | {model_tag_plain}{t_lvl} | ctx {:.1}k ({cache_pct}% cached) | +${:.4} (total ${:.4}){sav_plain} | {elapsed}s]", in_tok as f64 / 1000.0, step_cost, state.spent_usd);
         let model_meter = format_model_meter(turn, in_tok, cache_pct, elapsed);
         let pretty_hud = format!(
-            "  {ts_prefix}{} {} {} {} {} {} {} {}{} {}",
+            "  {ts_prefix}{} {} {} {model_tag_pretty}{} {} {} {} {}{} {}",
             dim("─", ec),
             dim(&format!("turn {turn}"), ec),
             dim("·", ec),
@@ -1856,6 +1929,8 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
             emit_json(json!({
                 "type": "turn",
                 "turn": turn,
+                "model": opts.model,
+                "resolved_model": resolved_model,
                 "thinking_level": t_lvl,
                 "input_tokens": in_tok,
                 "cached_tokens": cached_tok,
@@ -1890,6 +1965,7 @@ fn run_turn_loop_inner(prompt: &str, opts: &mut RunOpts, state: &mut SessionStat
             "kind": "turn",
             "turn": state.total_turns,
             "model": opts.model,
+            "resolved_model": resolved_model,
             "thinking_level": t_lvl,
             "thoughts": thoughts_txt,
             "text": txt,
@@ -3896,10 +3972,18 @@ mod tests {
     }
 
     #[test]
-    fn default_bash_timeout_is_150s_and_model_meter_omits_spend() {
+    fn default_bash_timeout_is_150s_max_is_235s_and_model_meter_omits_spend() {
         assert_eq!(DEFAULT_BASH_TIMEOUT_S, 150);
+        assert_eq!(MAX_BASH_TIMEOUT_S, 235);
         let meter = format_model_meter(3, 12_500, 88, 14);
         assert_eq!(meter, "[turn 3 | ctx 12.5k (88% cached) | 14s]");
         assert!(!meter.contains('$'));
+
+        let fb = fallback_models();
+        let ids: Vec<&str> = fb.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(&ids[..3], &["claude-auto", "gemini-auto", "openai-auto"]);
+        assert!(model_sort_key("claude-auto") < model_sort_key("claude-opus-5-6"));
+        assert!(model_sort_key("gemini-auto") < model_sort_key("gemini-4-neon"));
+        assert!(model_sort_key("openai-auto") < model_sort_key("gpt-5.5"));
     }
 }

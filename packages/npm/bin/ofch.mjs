@@ -15,7 +15,7 @@ import readline from "node:readline";
 import { spawn, spawnSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 
-const VERSION = "0.10.3";
+const VERSION = "0.10.4";
 const DEFAULT_API_URL = "https://ofch.oneai.company";
 const DEFAULT_MODEL = "gemini-4-neon";
 const DEFAULT_MAX_TURNS = 40;
@@ -1062,10 +1062,11 @@ function killProcessTree(pid) {
 }
 
 const DEFAULT_BASH_TIMEOUT_S = 150;
+const MAX_BASH_TIMEOUT_S = 235;
 
 /** Runs a command. It is killed after the timeout, or when `signal` is aborted. */
 function runBash(command, cwd, timeoutSec, signal) {
-  const timeout = Math.max(5, Math.min(300, Number(timeoutSec) || DEFAULT_BASH_TIMEOUT_S));
+  const timeout = Math.max(5, Math.min(MAX_BASH_TIMEOUT_S, Number(timeoutSec) || DEFAULT_BASH_TIMEOUT_S));
   // The command may ask something in the terminal, for example for a password. So do not take the keys away from it.
   const readsKeys = process.stdin.readableFlowing;
   process.stdin.pause();
@@ -1303,10 +1304,27 @@ function providerForModel(model) {
   if (m.startsWith("claude-") || m.includes("opus") || m.includes("sonnet") || m.includes("haiku")) {
     return "anthropic";
   }
-  if (m.startsWith("gpt-") || m.startsWith("o3") || m.startsWith("o4")) {
+  if (m.startsWith("openai-") || m.startsWith("gpt-") || m.startsWith("o3") || m.startsWith("o4")) {
     return "openai";
   }
   return "vertex";
+}
+
+const AUTO_DIRECT_FALLBACK = {
+  "claude-auto": { model: "claude-sonnet-5-6", defaultEffort: "low" },
+  "vertex/claude-auto": { model: "vertex/claude-sonnet-5-6", defaultEffort: "low" },
+  "gemini-auto": { model: "gemini-4-neon", defaultEffort: "auto" },
+  "openai-auto": { model: "gpt-5.5", defaultEffort: "auto" },
+};
+
+function resolveDirectByokModel(model, effort) {
+  const spec = AUTO_DIRECT_FALLBACK[String(model || "").trim().toLowerCase()];
+  if (!spec) return null;
+  const eff = String(effort || "auto").trim().toLowerCase() || "auto";
+  return {
+    model: spec.model,
+    effort: eff === "auto" ? spec.defaultEffort : eff,
+  };
 }
 
 function resolveByokHeaders(model, org = null) {
@@ -1924,9 +1942,25 @@ async function runTurns(prompt, opts, state, signal) {
     );
     let res;
     let reply;
+    let fallbackResolvedModel = "";
     try {
       res = await fetch(`${base}${reqPath}`, { method: "POST", headers, body: bodyBuf, redirect: "error", signal });
       reply = await res.text();
+      const autoFb = res.status === 400 ? resolveDirectByokModel(model, effort) : null;
+      if (autoFb && /invalid model|unknown model|unsupported model|model_not_found|claude-auto|gemini-auto|openai-auto/i.test(reply)) {
+        const fbPayload = { ...payload, model: autoFb.model, requested_effort: autoFb.effort };
+        const fbBuf = Buffer.from(JSON.stringify(fbPayload), "utf8");
+        const fbHeaders = { ...headers };
+        if (sess.signing_key) {
+          const sig2 = signRequest("POST", reqPath, fbBuf, sess.signing_key);
+          fbHeaders["X-OneAI-Timestamp"] = sig2.timestamp;
+          fbHeaders["X-OneAI-Nonce"] = sig2.nonce;
+          fbHeaders["X-OneAI-Signature"] = sig2.signature;
+        }
+        res = await fetch(`${base}${reqPath}`, { method: "POST", headers: fbHeaders, body: fbBuf, redirect: "error", signal });
+        reply = await res.text();
+        fallbackResolvedModel = autoFb.model;
+      }
     } catch (err) {
       spin.stop();
       if (signal.aborted) return "cancelled";
@@ -1949,6 +1983,7 @@ async function runTurns(prompt, opts, state, signal) {
       return "failed";
     }
     const step = JSON.parse(reply);
+    const resolvedModel = String(step.resolved_model || step.model_id || res.headers.get("x-oneai-resolved-model") || fallbackResolvedModel || "").trim();
     if (step.turn_state && typeof step.turn_state === "object") {
       state.turnState = step.turn_state;
     }
@@ -1967,14 +2002,18 @@ async function runTurns(prompt, opts, state, signal) {
     state.lastCachePct = cachePct;
 
     const savingsTag = formatSavingsCompact(state.spentUsd, sess.org);
-    const plainHud = `[ofch turn ${turn} | ${step.thinking_level || effort} | ctx ${(inTok / 1000).toFixed(1)}k (${cachePct}% cached) | $${state.spentUsd.toFixed(4)}${savingsTag ? ` (${savingsTag})` : ""} | ${elapsed}s]`;
+    const modelTagPlain = resolvedModel && resolvedModel !== model ? `${resolvedModel} | ` : "";
+    const modelTagPretty = resolvedModel && resolvedModel !== model ? `${dim(resolvedModel, USE_ERR_COLOR)} ${dim("·", USE_ERR_COLOR)} ` : "";
+    const plainHud = `[ofch turn ${turn} | ${modelTagPlain}${step.thinking_level || effort} | ctx ${(inTok / 1000).toFixed(1)}k (${cachePct}% cached) | $${state.spentUsd.toFixed(4)}${savingsTag ? ` (${savingsTag})` : ""} | ${elapsed}s]`;
     const modelMeter = `[turn ${turn} | ctx ${(inTok / 1000).toFixed(1)}k (${cachePct}% cached) | ${elapsed}s]`;
-    const prettyHud = `  ${dim("─", USE_ERR_COLOR)} ${dim(`turn ${turn}`, USE_ERR_COLOR)} ${dim("·", USE_ERR_COLOR)} ${cyan(step.thinking_level || effort, USE_ERR_COLOR)} ${dim("·", USE_ERR_COLOR)} ${dim(`${(inTok / 1000).toFixed(1)}k ctx (${cachePct}% cached)`, USE_ERR_COLOR)} ${dim("·", USE_ERR_COLOR)} ${accent(`$${state.spentUsd.toFixed(4)}`, USE_ERR_COLOR)}${savingsTag ? ` ${accent(`(${savingsTag})`, USE_ERR_COLOR)}` : ""} ${dim(`· ${elapsed}s`, USE_ERR_COLOR)}`;
+    const prettyHud = `  ${dim("─", USE_ERR_COLOR)} ${dim(`turn ${turn}`, USE_ERR_COLOR)} ${dim("·", USE_ERR_COLOR)} ${modelTagPretty}${cyan(step.thinking_level || effort, USE_ERR_COLOR)} ${dim("·", USE_ERR_COLOR)} ${dim(`${(inTok / 1000).toFixed(1)}k ctx (${cachePct}% cached)`, USE_ERR_COLOR)} ${dim("·", USE_ERR_COLOR)} ${accent(`$${state.spentUsd.toFixed(4)}`, USE_ERR_COLOR)}${savingsTag ? ` ${accent(`(${savingsTag})`, USE_ERR_COLOR)}` : ""} ${dim(`· ${elapsed}s`, USE_ERR_COLOR)}`;
 
     if (jsonMode) {
       emitJson({
         type: "turn",
         turn,
+        model,
+        resolved_model: resolvedModel || null,
         thinking_level: step.thinking_level || effort,
         input_tokens: inTok,
         cached_tokens: cachedTok,
@@ -2390,7 +2429,14 @@ function effortOptions() {
 }
 
 const FALLBACK_MODELS = [
+  { id: "claude-auto", label: "Claude Auto — Smart routing (Sonnet 5.6 low/high)", provider: "anthropic" },
+  { id: "gemini-auto", label: "Gemini Auto — Smart routing (Gemini 4 Neon / Helium)", provider: "vertex" },
+  { id: "openai-auto", label: "OpenAI Auto — Smart routing (GPT-5.5 / mini)", provider: "openai" },
+  { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", provider: "anthropic" },
+  { id: "claude-opus-5-6", label: "Claude Opus 5.6", provider: "anthropic" },
+  { id: "claude-opus-5-5", label: "Claude Opus 5.5", provider: "anthropic" },
   { id: "gemini-4-neon", label: "Gemini 4 Neon", provider: "vertex" },
+  { id: "gpt-5.5", label: "GPT-5.5", provider: "openai" },
   { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", provider: "vertex" },
   { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", provider: "anthropic" },
   { id: "claude-opus-4-6", label: "Claude Opus 4.6", provider: "anthropic" },

@@ -177,7 +177,11 @@ const TurnHistoryRow = memo(function TurnHistoryRow({
               </svg>
             </span>
             <strong>T{turnNo}</strong>
-            <span>{item.model || fallbackModel}</span>
+            <span>
+              {item.resolved_model && item.resolved_model !== (item.model || fallbackModel)
+                ? `${item.model || fallbackModel} → ${item.resolved_model}`
+                : item.model || fallbackModel}
+            </span>
             {item.thinking_level ? (
               <span style={{ color: "var(--ink-soft)" }}>· {item.thinking_level}</span>
             ) : null}

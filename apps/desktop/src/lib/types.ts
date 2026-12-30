@@ -501,6 +501,7 @@ export interface HistoryItem {
   files?: HistoryFile[];
   turn?: number;
   model?: string;
+  resolved_model?: string;
   thinking_level?: string;
   thoughts?: string;
   tools?: ToolRecord[];

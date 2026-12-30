@@ -853,6 +853,7 @@ pub fn exec_bash_scrubbed(
 }
 
 const DEFAULT_BASH_TIMEOUT_S: u64 = 150;
+const MAX_BASH_TIMEOUT_S: u64 = 235;
 
 pub fn exec_bash_scrubbed_logged(
     command: &str,
@@ -871,7 +872,7 @@ pub fn exec_bash_scrubbed_logged(
     if command.trim().is_empty() {
         return (2, "[error: empty bash command]".into(), false, None);
     }
-    let timeout = timeout_seconds.clamp(5, 300);
+    let timeout = timeout_seconds.clamp(5, MAX_BASH_TIMEOUT_S);
     if let Some(p) = home_dir.parent() {
         let _ = fs::create_dir_all(p);
     }
@@ -2268,10 +2269,19 @@ pub async fn run_thin_turn_loop(
             .cloned()
             .unwrap_or_else(|| json!({ "role": "model", "parts": [{ "text": resp_text }] }));
 
+        let resolved_model = step_res
+            .get("resolved_model")
+            .or_else(|| step_res.get("model_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+
         let mut turn_record = json!({
             "kind": "turn",
             "turn": turn_num,
             "model": model_id,
+            "resolved_model": resolved_model,
             "thinking_level": turn_level,
             "thoughts": thoughts,
             "text": resp_text,
