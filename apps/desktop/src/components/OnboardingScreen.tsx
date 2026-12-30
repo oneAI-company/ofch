@@ -207,28 +207,31 @@ export function OnboardingScreen({
 
   async function handleSaveLocalProvider() {
     setProviderError("");
-    const patch: Partial<DeskSettings> = { cloud_use_managed_llm: false };
+    const patch: Partial<DeskSettings> = {
+      cloud_use_managed_llm: false,
+      default_effort: "auto",
+    };
     if (providerTab === "anthropic") {
       if (!apiKey.trim()) {
         setProviderError("Enter your Anthropic API key (sk-ant-…).");
         return;
       }
       patch.anthropic_api_key = apiKey.trim();
-      patch.default_model = "claude-sonnet-4-6";
+      patch.default_model = "claude-auto";
     } else if (providerTab === "openai") {
       if (!apiKey.trim()) {
         setProviderError("Enter your OpenAI API key (sk-…).");
         return;
       }
       patch.openai_api_key = apiKey.trim();
-      patch.default_model = "gpt-5.2";
+      patch.default_model = "openai-auto";
     } else if (providerTab === "gemini") {
       if (!apiKey.trim()) {
         setProviderError("Enter your Gemini AI Studio API key (AIza…).");
         return;
       }
       patch.gemini_api_key = apiKey.trim();
-      patch.default_model = "gemini-2.5-pro";
+      patch.default_model = "gemini-auto";
     } else if (providerTab === "bedrock") {
       if (!apiKey.trim()) {
         setProviderError("Enter your Amazon Bedrock API key.");
@@ -244,6 +247,7 @@ export function OnboardingScreen({
       }
       patch.vertex_project = vertexProject.trim();
       patch.vertex_location = vertexLocation.trim() || "global";
+      patch.default_model = "gemini-auto";
     }
 
     setSaving(true);

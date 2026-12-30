@@ -337,12 +337,13 @@ def truncate_middle(text: str, max_chars: int = MAX_OUTPUT_CHARS) -> str:
 
 
 DEFAULT_BASH_TIMEOUT_S = 150
+MAX_BASH_TIMEOUT_S = 235
 
 
 def run_bash(command: str, cwd: Path, timeout_s: int = DEFAULT_BASH_TIMEOUT_S) -> tuple[int, str]:
     if not command.strip():
         return 2, "Empty command: nothing was run"
-    tout = max(5, min(300, int(timeout_s or DEFAULT_BASH_TIMEOUT_S)))
+    tout = max(5, min(MAX_BASH_TIMEOUT_S, int(timeout_s or DEFAULT_BASH_TIMEOUT_S)))
     proc = subprocess.Popen(
         ["bash", "-lc", command],
         cwd=str(cwd),
@@ -447,14 +448,32 @@ def calls_to_answer(model_content: dict[str, Any], allowed: list[dict[str, Any]]
     return calls or [(call, True) for call in allowed]
 
 
+AUTO_DIRECT_FALLBACK: dict[str, tuple[str, str]] = {
+    "claude-auto": ("claude-sonnet-5-6", "low"),
+    "vertex/claude-auto": ("vertex/claude-sonnet-5-6", "low"),
+    "gemini-auto": ("gemini-4-neon", "auto"),
+    "openai-auto": ("gpt-5.5", "auto"),
+}
+
+
+def resolve_direct_byok_model(model: str, effort: str = "auto") -> tuple[str, str] | None:
+    spec = AUTO_DIRECT_FALLBACK.get((model or "").strip().lower())
+    if not spec:
+        return None
+    eff = (effort or "auto").strip().lower() or "auto"
+    return spec[0], (spec[1] if eff == "auto" else eff)
+
+
 def resolve_byok_headers(model: str) -> dict[str, str]:
-    m = model.lower()
-    if any(k in m for k in ("claude", "opus", "sonnet", "haiku")) and os.environ.get("ANTHROPIC_API_KEY"):
+    m = (model or "").strip().lower()
+    if m.startswith("vertex/"):
+        return {}
+    if (m.startswith("claude-") or any(k in m for k in ("opus", "sonnet", "haiku"))) and os.environ.get("ANTHROPIC_API_KEY"):
         return {
             "X-OneAI-BYOK-Provider": "anthropic",
             "X-OneAI-BYOK-Key": os.environ["ANTHROPIC_API_KEY"].strip(),
         }
-    if m.startswith("gpt") and os.environ.get("OPENAI_API_KEY"):
+    if (m.startswith("openai-") or m.startswith("gpt") or m.startswith("o3") or m.startswith("o4")) and os.environ.get("OPENAI_API_KEY"):
         return {
             "X-OneAI-BYOK-Provider": "openai",
             "X-OneAI-BYOK-Key": os.environ["OPENAI_API_KEY"].strip(),
@@ -566,13 +585,37 @@ def cmd_run(prompt: str, *, model: str, effort: str, workspace: str, max_turns: 
             headers.update(sign_request("POST", req_path, body, str(sess["signing_key"])))
 
         req = urllib.request.Request(f"{base}{req_path}", data=body, headers=headers, method="POST")
+        resolved_hdr = ""
+        fallback_resolved = ""
         try:
             with _NO_REDIRECT_OPENER.open(req, timeout=360) as resp:
+                resolved_hdr = str(resp.headers.get("X-OneAI-Resolved-Model") or "").strip()
                 step = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:400]
-            print(f"OFCH API error (HTTP {exc.code}): {detail}", file=sys.stderr)
-            return 1
+            auto_fb = resolve_direct_byok_model(model, effort) if exc.code == 400 else None
+            low_det = detail.lower()
+            if auto_fb and any(
+                k in low_det for k in ("invalid model", "unknown model", "unsupported model", "model_not_found", model.lower())
+            ):
+                fb_payload = {**payload, "model": auto_fb[0], "requested_effort": auto_fb[1]}
+                fb_body = json.dumps(fb_payload).encode("utf-8")
+                fb_headers = dict(headers)
+                if sess.get("signing_key"):
+                    fb_headers.update(sign_request("POST", req_path, fb_body, str(sess["signing_key"])))
+                fb_req = urllib.request.Request(f"{base}{req_path}", data=fb_body, headers=fb_headers, method="POST")
+                try:
+                    with _NO_REDIRECT_OPENER.open(fb_req, timeout=360) as resp:
+                        resolved_hdr = str(resp.headers.get("X-OneAI-Resolved-Model") or "").strip()
+                        step = json.loads(resp.read().decode("utf-8"))
+                    fallback_resolved = auto_fb[0]
+                except urllib.error.HTTPError as exc2:
+                    detail2 = exc2.read().decode("utf-8", errors="replace")[:400]
+                    print(f"OFCH API error (HTTP {exc2.code}): {detail2}", file=sys.stderr)
+                    return 1
+            else:
+                print(f"OFCH API error (HTTP {exc.code}): {detail}", file=sys.stderr)
+                return 1
         except OSError as exc:  # URLError, timeouts and dropped connections
             print(f"Request failed ({base}{req_path}): {getattr(exc, 'reason', exc)}", file=sys.stderr)
             return 1
@@ -590,7 +633,9 @@ def cmd_run(prompt: str, *, model: str, effort: str, workspace: str, max_turns: 
         cached_tok = int(step.get("cached_tokens") or 0)
         cache_pct = round(100 * cached_tok / in_tok) if in_tok else 0
         elapsed = int(round(time.monotonic() - t0))
-        hud = f"[ofch turn {turn} | {step.get('thinking_level') or effort} | ctx {in_tok / 1000:.1f}k ({cache_pct}% cached) | ${spent_usd:.4f} | {elapsed}s]"
+        resolved_model = str(step.get("resolved_model") or step.get("model_id") or resolved_hdr or fallback_resolved or "").strip()
+        model_tag = f"{resolved_model} | " if (resolved_model and resolved_model != model) else ""
+        hud = f"[ofch turn {turn} | {model_tag}{step.get('thinking_level') or effort} | ctx {in_tok / 1000:.1f}k ({cache_pct}% cached) | ${spent_usd:.4f} | {elapsed}s]"
         model_meter = f"[turn {turn} | ctx {in_tok / 1000:.1f}k ({cache_pct}% cached) | {elapsed}s]"
         print(hud, file=sys.stderr)
 

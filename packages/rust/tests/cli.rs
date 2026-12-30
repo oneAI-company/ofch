@@ -1706,3 +1706,119 @@ fn tool_result_meter_omits_spend_while_human_hud_keeps_it() {
     assert!(!tool_out.contains('$'), "model-facing tool meter must not expose spend: {tool_out}");
     assert!(text(&out.stderr).contains("$0.0420"), "human HUD should still show spend: {}", text(&out.stderr));
 }
+
+#[test]
+fn auto_model_aliases_hud_byok_and_legacy_400_fallback() {
+    // 1. claude-auto forwards alias to One AI Cloud and renders resolved model_id in HUD & --json
+    let mut ans = answer("Solved cleanly.");
+    ans["model_id"] = json!("claude-sonnet-5-6");
+    ans["thinking_level"] = json!("high");
+    let s = Setup::new(vec![ans]);
+    let out = s.run(&["exec", "--json", "-m", "claude-auto", "fix bug"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(s.requests()[0]["model"], "claude-auto");
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains(r#""model":"claude-auto""#), "{stdout}");
+    assert!(stdout.contains(r#""resolved_model":"claude-sonnet-5-6""#), "{stdout}");
+
+    // 2. Human HUD shows resolved model when backend resolves claude-auto -> claude-sonnet-5-6
+    let mut ans2 = answer("All green.");
+    ans2["model_id"] = json!("claude-sonnet-5-6");
+    ans2["thinking_level"] = json!("low");
+    let s2 = Setup::new(vec![ans2]);
+    let out2 = s2.run(&["exec", "-m", "claude-auto", "check status"]);
+    assert!(out2.status.success(), "{}", text(&out2.stderr));
+    assert!(
+        text(&out2.stderr).contains("claude-sonnet-5-6"),
+        "HUD should display resolved model: {}",
+        text(&out2.stderr)
+    );
+
+    // 3. openai-auto routes BYOK header with X-OneAI-BYOK-Provider: openai
+    let (base_oai, seen_oai) = spawn_custom_server(|req_line, _, _| {
+        if req_line.starts_with("POST /api/v1/agent/step") {
+            ("200 OK".into(), "application/json".into(), serde_json::to_string(&answer("Done.")).unwrap())
+        } else {
+            ("200 OK".into(), "application/json".into(), r#"{"models":[]}"#.into())
+        }
+    });
+    let s_oai = Setup::new(vec![]);
+    let mut cmd_oai = s_oai.ofch(&["exec", "-m", "openai-auto", "hello"]);
+    cmd_oai.env("OFCH_API_URL", &base_oai).env("OPENAI_API_KEY", "sk-test-openai-key");
+    let out_oai = cmd_oai.output().unwrap();
+    assert!(out_oai.status.success(), "{}", text(&out_oai.stderr));
+    let oai_reqs = seen_oai.lock().unwrap();
+    let step_hdrs = &oai_reqs
+        .iter()
+        .find(|(line, _, _)| line.starts_with("POST /api/v1/agent/step"))
+        .expect("step call")
+        .1;
+    assert!(
+        step_hdrs.iter().any(|h| h.eq_ignore_ascii_case("x-oneai-byok-provider: openai")),
+        "expected openai BYOK provider header: {step_hdrs:?}"
+    );
+    assert!(
+        step_hdrs.iter().any(|h| h.eq_ignore_ascii_case("x-oneai-byok-key: sk-test-openai-key")),
+        "expected openai BYOK key header: {step_hdrs:?}"
+    );
+    drop(oai_reqs);
+
+    // 4. Legacy server returning HTTP 400 invalid model for claude-auto falls back to claude-sonnet-5-6 (low)
+    let (base_fb, seen_fb) = spawn_custom_server(|req_line, _, body| {
+        if req_line.starts_with("POST /api/v1/agent/step") {
+            let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+            if v["model"].as_str() == Some("claude-auto") {
+                return (
+                    "400 Bad Request".into(),
+                    "application/json".into(),
+                    r#"{"detail":"invalid model: claude-auto"}"#.into(),
+                );
+            }
+            return (
+                "200 OK".into(),
+                "application/json".into(),
+                serde_json::to_string(&answer("Recovered via fallback.")).unwrap(),
+            );
+        }
+        ("200 OK".into(), "application/json".into(), r#"{"models":[]}"#.into())
+    });
+    let s_fb = Setup::new(vec![]);
+    let mut cmd_fb = s_fb.ofch(&["exec", "-m", "claude-auto", "hello"]);
+    cmd_fb.env("OFCH_API_URL", &base_fb);
+    let out_fb = cmd_fb.output().unwrap();
+    assert!(out_fb.status.success(), "{}", text(&out_fb.stderr));
+    let fb_bodies: Vec<Value> = seen_fb
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(line, _, _)| line.starts_with("POST /api/v1/agent/step"))
+        .map(|(_, _, b)| serde_json::from_str(b).unwrap())
+        .collect();
+    assert_eq!(fb_bodies.len(), 2);
+    assert_eq!(fb_bodies[0]["model"], "claude-auto");
+    assert_eq!(fb_bodies[1]["model"], "claude-sonnet-5-6");
+    assert_eq!(fb_bodies[1]["requested_effort"], "low");
+
+    // 5. HTTP 403 policy block on claude-auto MUST stay fail-closed (no fallback retry!)
+    let (base_403, seen_403) = spawn_custom_server(|req_line, _, _| {
+        if req_line.starts_with("POST /api/v1/agent/step") {
+            return (
+                "403 Forbidden".into(),
+                "application/json".into(),
+                r#"{"detail":"Model claude-auto is not in org allowed_models"}"#.into(),
+            );
+        }
+        ("200 OK".into(), "application/json".into(), r#"{"models":[]}"#.into())
+    });
+    let mut cmd_403 = s_fb.ofch(&["exec", "-m", "claude-auto", "hello"]);
+    cmd_403.env("OFCH_API_URL", &base_403);
+    let out_403 = cmd_403.output().unwrap();
+    assert!(!out_403.status.success());
+    let n_403 = seen_403
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(line, _, _)| line.starts_with("POST /api/v1/agent/step"))
+        .count();
+    assert_eq!(n_403, 1);
+}

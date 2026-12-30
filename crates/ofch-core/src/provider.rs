@@ -7,6 +7,126 @@ pub const DEFAULT_RELAY_URL: &str = "https://relay.oneai.company";
 pub const DEFAULT_CC_MULT: f64 = 2.28;
 pub const DEFAULT_AG_MULT: f64 = 4.72;
 
+pub const AUTO_MODEL_CLAUDE: &str = "claude-auto";
+pub const AUTO_MODEL_VERTEX_CLAUDE: &str = "vertex/claude-auto";
+pub const AUTO_MODEL_GEMINI: &str = "gemini-auto";
+pub const AUTO_MODEL_OPENAI: &str = "openai-auto";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoModelSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub provider: &'static str,
+    pub fallback_model: &'static str,
+    pub default_byok_effort: &'static str,
+    pub max_tokens: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDirectModel {
+    pub model: String,
+    pub effort: String,
+    pub max_tokens: Option<u32>,
+    pub was_auto_alias: bool,
+}
+
+pub const AUTO_MODEL_SPECS: &[AutoModelSpec] = &[
+    AutoModelSpec {
+        id: AUTO_MODEL_CLAUDE,
+        label: "Claude Auto — Smart routing (Sonnet 5.6 low/high)",
+        provider: "anthropic",
+        fallback_model: "claude-sonnet-5-6",
+        default_byok_effort: "low",
+        max_tokens: 64_000,
+    },
+    AutoModelSpec {
+        id: AUTO_MODEL_VERTEX_CLAUDE,
+        label: "Claude Auto (Vertex) — Smart routing (Sonnet 5.6 low/high)",
+        provider: "vertex",
+        fallback_model: "vertex/claude-sonnet-5-6",
+        default_byok_effort: "low",
+        max_tokens: 64_000,
+    },
+    AutoModelSpec {
+        id: AUTO_MODEL_GEMINI,
+        label: "Gemini Auto — Smart routing (Gemini 4 Neon / Helium)",
+        provider: "vertex",
+        fallback_model: "gemini-4-neon",
+        default_byok_effort: "auto",
+        max_tokens: 64_000,
+    },
+    AutoModelSpec {
+        id: AUTO_MODEL_OPENAI,
+        label: "OpenAI Auto — Smart routing (GPT-5.5 / mini)",
+        provider: "openai",
+        fallback_model: "gpt-5.5",
+        default_byok_effort: "auto",
+        max_tokens: 64_000,
+    },
+];
+
+pub fn auto_model_spec(model: &str) -> Option<&'static AutoModelSpec> {
+    let low = model.trim().to_ascii_lowercase();
+    AUTO_MODEL_SPECS.iter().find(|s| s.id == low)
+}
+
+pub fn is_auto_model_alias(model: &str) -> bool {
+    auto_model_spec(model).is_some()
+}
+
+pub fn auto_model_sort_rank(model: &str) -> Option<u8> {
+    match model.trim().to_ascii_lowercase().as_str() {
+        AUTO_MODEL_CLAUDE => Some(0),
+        AUTO_MODEL_VERTEX_CLAUDE => Some(1),
+        AUTO_MODEL_GEMINI => Some(2),
+        AUTO_MODEL_OPENAI => Some(3),
+        _ => None,
+    }
+}
+
+/// Resolve a virtual `*-auto` model alias to a concrete provider model for direct BYOK calls
+/// or legacy backends that do not yet recognize virtual auto aliases.
+/// Honors explicit effort overrides (`low`, `medium`, `high`, `xhigh`, `max`).
+pub fn resolve_direct_byok_model(model: &str, requested_effort: &str) -> ResolvedDirectModel {
+    let req_eff = requested_effort.trim().to_ascii_lowercase();
+    let eff = if req_eff.is_empty() { "auto".to_string() } else { req_eff };
+    if let Some(spec) = auto_model_spec(model) {
+        let resolved_eff = if eff == "auto" {
+            spec.default_byok_effort.to_string()
+        } else {
+            eff
+        };
+        ResolvedDirectModel {
+            model: spec.fallback_model.to_string(),
+            effort: resolved_eff,
+            max_tokens: Some(spec.max_tokens),
+            was_auto_alias: true,
+        }
+    } else {
+        ResolvedDirectModel {
+            model: model.trim().to_string(),
+            effort: eff,
+            max_tokens: None,
+            was_auto_alias: false,
+        }
+    }
+}
+
+/// True ONLY when an HTTP 400 error indicates a legacy upstream rejected an unknown virtual `*-auto` alias
+/// (never triggers on HTTP 403 policy / `allowed_models` blocks).
+pub fn is_legacy_auto_model_rejection(status: u16, model: &str, detail: &str) -> bool {
+    if status != 400 || !is_auto_model_alias(model) {
+        return false;
+    }
+    let low = detail.to_ascii_lowercase();
+    low.contains("invalid model")
+        || low.contains("unknown model")
+        || low.contains("unsupported model")
+        || low.contains("model_not_found")
+        || (low.contains("model") && low.contains("not found"))
+        || low.contains(&model.trim().to_ascii_lowercase())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OrgProviderSummary {
     /// Active provider IDs: `"vertex"`, `"bedrock"`, `"anthropic"`, `"openai"`, `"gemini"`.
@@ -152,7 +272,7 @@ pub fn provider_for_model(model: &str) -> &'static str {
         "bedrock"
     } else if m.starts_with("claude-") || m.contains("opus") || m.contains("sonnet") || m.contains("haiku") {
         "anthropic"
-    } else if m.starts_with("gpt-") || m.starts_with("o3") || m.starts_with("o4") {
+    } else if m.starts_with("openai-") || m.starts_with("gpt-") || m.starts_with("o3") || m.starts_with("o4") {
         "openai"
     } else {
         "vertex"
@@ -308,5 +428,53 @@ mod tests {
         assert_eq!(summary.labels, vec!["Vertex AI (corp-prod)", "OpenAI"]);
         assert!(!summary.has_keyless);
         assert_eq!(summary.vertex_wif_project, None);
+    }
+
+    #[test]
+    fn auto_model_aliases_provider_and_direct_byok_resolution() {
+        assert_eq!(provider_for_model("claude-auto"), "anthropic");
+        assert_eq!(provider_for_model("vertex/claude-auto"), "vertex");
+        assert_eq!(provider_for_model("gemini-auto"), "vertex");
+        assert_eq!(provider_for_model("openai-auto"), "openai");
+        assert_eq!(provider_for_model("anthropic.claude-sonnet-4-6-v1:0"), "bedrock");
+
+        assert!(is_auto_model_alias("claude-auto"));
+        assert!(is_auto_model_alias("CLAUDE-AUTO"));
+        assert!(is_auto_model_alias("vertex/claude-auto"));
+        assert!(is_auto_model_alias("gemini-auto"));
+        assert!(is_auto_model_alias("openai-auto"));
+        assert!(!is_auto_model_alias("claude-sonnet-5-6"));
+
+        let c_auto = resolve_direct_byok_model("claude-auto", "auto");
+        assert_eq!(c_auto.model, "claude-sonnet-5-6");
+        assert_eq!(c_auto.effort, "low");
+        assert_eq!(c_auto.max_tokens, Some(64_000));
+        assert!(c_auto.was_auto_alias);
+
+        let c_high = resolve_direct_byok_model("claude-auto", "high");
+        assert_eq!(c_high.model, "claude-sonnet-5-6");
+        assert_eq!(c_high.effort, "high");
+
+        let g_auto = resolve_direct_byok_model("gemini-auto", "auto");
+        assert_eq!(g_auto.model, "gemini-4-neon");
+        assert_eq!(g_auto.effort, "auto");
+
+        let o_auto = resolve_direct_byok_model("openai-auto", "medium");
+        assert_eq!(o_auto.model, "gpt-5.5");
+        assert_eq!(o_auto.effort, "medium");
+
+        let pinned = resolve_direct_byok_model("claude-opus-5-5", "auto");
+        assert_eq!(pinned.model, "claude-opus-5-5");
+        assert!(!pinned.was_auto_alias);
+
+        assert!(is_legacy_auto_model_rejection(400, "claude-auto", "invalid model: claude-auto"));
+        assert!(!is_legacy_auto_model_rejection(403, "claude-auto", "model claude-auto not allowed by org policy"));
+        assert!(!is_legacy_auto_model_rejection(400, "claude-sonnet-5-6", "invalid model"));
+
+        assert_eq!(auto_model_sort_rank("claude-auto"), Some(0));
+        assert_eq!(auto_model_sort_rank("vertex/claude-auto"), Some(1));
+        assert_eq!(auto_model_sort_rank("gemini-auto"), Some(2));
+        assert_eq!(auto_model_sort_rank("openai-auto"), Some(3));
+        assert_eq!(auto_model_sort_rank("claude-opus-5-6"), None);
     }
 }
