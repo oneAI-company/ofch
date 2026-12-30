@@ -2,6 +2,13 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.10.4
+
+- Add Claude Auto, Gemini Auto, and OpenAI Auto models
+- Default new provider setups to Auto models in Desktop
+- Show resolved model names in CLI and Desktop turn headers
+- Cap bash command timeouts at 235s with 150s default
+
 ## 0.10.3
 
 - Raise default command timeout from 60s to 150s
