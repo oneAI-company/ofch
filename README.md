@@ -333,6 +333,14 @@ Developers live in their tools—so OFCH lets you tune everything from quick col
 | **What it saves** | Automatic cost optimization, live **Harness Tax Receipt** | Full **−56% (Claude Opus 5.5)** / **−79% (Gemini 4)** reduction + 11-language local auto-checks |
 | **Privacy** | Strict Zero Prompt Retention · Pure BYOK | Strict Zero Prompt Retention · Pure BYOK |
 
+**Automated Gateway Setup Skill (CLIs & Backend Apps):**
+
+```bash
+npx skills add oneAI-company/ofch --skill oneai-gateway
+```
+
+Works with Claude Code, Codex CLI, Antigravity CLI, Cursor, and OFCH — detects installed CLIs or app SDKs (Google GenAI / Vertex AI, Google ADK, Anthropic, OpenAI, LangChain, Vercel AI SDK, PydanticAI), wires base URLs, direct fallback, and optional keyless Vertex WIF / AWS Bedrock OIDC, then runs a `$0` verification check. Also hosted at [`oneai.company/skills/oneai-gateway/SKILL.md`](https://oneai.company/skills/oneai-gateway/SKILL.md).
+
 ---
 
 ## Monorepo Architecture
@@ -348,6 +356,8 @@ ofch/
 ├── apps/
 │   ├── desktop/            # macOS Tauri v2 + React Desktop App (`OFCH.app`)
 │   └── mobile/             # Flutter iOS & Android Companion App + Hands-Free Voice Director
+├── skills/
+│   └── oneai-gateway/      # Public Agent Skill (`npx skills add oneAI-company/ofch --skill oneai-gateway`)
 └── scripts/
     ├── install.sh          # One-line POSIX CLI installer
     └── demo/               # Isolated reproducible demo workspace & Retina screenshot kit
