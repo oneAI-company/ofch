@@ -1,7 +1,7 @@
 {
   "name": "@oneai-company/ofch",
   "version": "0.10.4",
-  "description": "OFCH - thin CLI for One AI Company's lean server-side agent harness",
+  "description": "OFCH CLI by One AI Company: cut Claude & Gemini coding API bills 48-79% with Pure BYOK, 0% token markup, and One AI Company Gateway",
   "keywords": [
     "ai",
     "agent",
@@ -9,7 +9,15 @@
     "cli",
     "coding-agent",
     "llm",
-    "tokenomics",
+    "llm-gateway",
+    "claude-code",
+    "codex",
+    "cursor",
+    "anthropic",
+    "openai",
+    "vertex-ai",
+    "bedrock",
+    "byok",
     "oneai"
   ],
   "homepage": "https://oneai.company/harness",
