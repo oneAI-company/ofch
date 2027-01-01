@@ -2,9 +2,9 @@
 name = "ofch"
 version = "0.10.4"
 edition = "2021"
-description = "OFCH - thin CLI for One AI Company's lean server-side agent harness"
+description = "OFCH CLI by One AI Company: cut Claude & Gemini coding API bills 48-79% with Pure BYOK, 0% token markup, and One AI Company Gateway"
 license = "MIT"
-homepage = "https://oneai.company/harness.html"
+homepage = "https://oneai.company/harness"
 repository = "https://github.com/oneAI-company/ofch"
 readme = "README.md"
 keywords = ["ai", "agent", "harness", "cli", "llm"]

@@ -4,7 +4,7 @@ version = "0.10.4"
 edition = "2021"
 description = "Shared Rust core for OFCH CLI and OFCH Desktop (diagnostics, signing, provider & savings math)"
 license = "MIT"
-homepage = "https://oneai.company/harness.html"
+homepage = "https://oneai.company/harness"
 repository = "https://github.com/oneAI-company/ofch"
 
 [dependencies]

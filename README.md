@@ -2,18 +2,21 @@
 
 # OFCH (`ofch`)
 
-**Cut your AI coding bill by 56% on Claude Opus 5.5 and 79% on Gemini 4.**<br/>
-Open-source MIT clients (macOS Desktop, 2.8 MB Rust CLI & Mobile) powered by One AI Company's hosted optimization engine (**from $49.99/seat/mo · Pure BYOK · Zero Token Markup · Zero Prompt Retention**).
+**Cut AI coding API bills by 48–64% on Claude and 79% on Gemini, and cut production AI app API bills by 27–58%.**<br/>
+Open-source MIT clients (macOS Desktop, 2.8 MB Rust CLI, and Mobile) plus [One AI Company Gateway](https://oneai.company/gateway) (**Pure BYOK · 0% Token Markup · Zero Prompt Retention**).
 
 <p>
   <a href="https://github.com/oneAI-company/ofch/releases/latest">
     <img src="https://img.shields.io/github/v/release/oneAI-company/ofch?style=flat-square&color=154236&label=release" alt="Latest Release" />
   </a>
-  <a href="https://oneai.company/harness.html#pricing">
-    <img src="https://img.shields.io/badge/Plan-From%20%2449.99%2Fseat%2Fmo%20(Pure%20BYOK)-154236?style=flat-square" alt="Plan from $49.99/seat/mo Pure BYOK" />
+  <a href="https://oneai.company/pricing">
+    <img src="https://img.shields.io/badge/Pricing-0%25%20Token%20Markup%20(Pure%20BYOK)-154236?style=flat-square" alt="Pricing 0% Token Markup Pure BYOK" />
   </a>
-  <a href="https://oneai.company/benchmark.html">
-    <img src="https://img.shields.io/badge/Terminal--Bench%202.1-%E2%88%9256%25%20Claude%20%7C%20%E2%88%9279%25%20Gemini-154236?style=flat-square" alt="Terminal-Bench 2.1" />
+  <a href="https://oneai.company/gateway">
+    <img src="https://img.shields.io/badge/Gateway-27--58%25%20Lower%20App%20Bills-154236?style=flat-square" alt="One AI Company Gateway 27-58% Lower App Bills" />
+  </a>
+  <a href="https://oneai.company/benchmark">
+    <img src="https://img.shields.io/badge/Benchmarks-48--64%25%20Claude%20%7C%2079%25%20Gemini-154236?style=flat-square" alt="Coding Benchmarks 48-64% Claude and 79% Gemini" />
   </a>
   <a href="#install">
     <img src="https://img.shields.io/badge/macOS-Notarized%20DMG-141917?style=flat-square&logo=apple&logoColor=white" alt="macOS Notarized DMG" />
@@ -28,9 +31,13 @@ Open-source MIT clients (macOS Desktop, 2.8 MB Rust CLI & Mobile) powered by One
   &nbsp;·&nbsp;
   <a href="#install"><strong>Install Rust CLI</strong></a>
   &nbsp;·&nbsp;
-  <a href="https://ofch.oneai.company"><strong>Open Cloud Console</strong></a>
+  <a href="https://oneai.company/gateway"><strong>One AI Company Gateway</strong></a>
   &nbsp;·&nbsp;
-  <a href="https://oneai.company/benchmark.html"><strong>89-Task Benchmark</strong></a>
+  <a href="https://oneai.company/pricing"><strong>Pricing</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://oneai.company/benchmark"><strong>Benchmarks</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://ofch.oneai.company"><strong>Cloud Console</strong></a>
 </p>
 
 <br/>
@@ -43,42 +50,72 @@ Open-source MIT clients (macOS Desktop, 2.8 MB Rust CLI & Mobile) powered by One
 
 ## Why OFCH Exists
 
-**85–95% of an engineering team's AI coding bill is input tokens** — bloated system prompts, oversized tool schemas, and redundant file re-reads sent on every single turn.
+**85–95% of an engineering team's AI coding bill is input tokens:** bloated system prompts, oversized tool schemas, and redundant file re-reads sent on every single turn.
 
-OFCH pairs **One AI Company's server-side optimization kernel** with lightweight open-source Rust clients:
-- **Server-side optimization kernel (`ofch.oneai.company`):** Drives the core 56–79% cost reduction with automatic server-side cost optimization and strict Zero Prompt Retention.
+OFCH pairs **One AI Company's hosted optimization engine** with lightweight open-source Rust clients and [One AI Company Gateway](https://oneai.company/gateway):
+- **Hosted optimization engine (`ofch.oneai.company`):** Drives **48–64%** lower coding bills on Claude, **79%** lower coding bills on Gemini, and **27–58%** lower production app API bills (`12–52%` faster median responses) with strict Zero Prompt Retention.
 - **11-language zero-token local checks** (`Rust`, `TypeScript`, `Python`, `Go`, `Java`, `Swift`, `Kotlin`, `C/C++`, `Ruby`, `PHP`, `Shell`) catch syntax & type errors on your machine before wasting an LLM turn.
-- **Isolated Git worktrees + macOS Seatbelt** let you run multiple parallel coding threads safely without colliding branches or leaking raw API keys into agent shells.
+- **Isolated Git worktrees + macOS Seatbelt / Linux Bubblewrap** let you run multiple parallel coding threads safely without colliding branches or leaking raw API keys into agent shells.
 - **Live per-turn cost & savings HUD** shows your real token spend and verified savings vs Claude Code and Antigravity on every single turn.
-- **Pure BYOK (zero token markup):** Plug in your own Anthropic, OpenAI, Gemini, Vertex AI, or AWS Bedrock keys.
+- **Pure BYOK (0% token markup):** Connect your own Anthropic API, OpenAI API, Google Vertex AI (keyless WIF), Gemini API, AWS Bedrock (keyless IAM OIDC), or upstream LiteLLM account.
 
 ---
 
-## Verified Terminal-Bench 2.1 Results (Full 89-Task Suite)
+## Verified Benchmarks (Coding & Production Apps)
 
-Measured on identical frontier models across all 89 official Terminal-Bench 2.1 tasks ([full interactive report →](https://oneai.company/benchmark.html)):
+### Coding Agents (Terminal-Bench 2.1 & SWE-bench Pro V2)
 
-| Comparison | Cost Reduction | Token Reduction | Median Speed |
+Measured on identical frontier models across public coding suites ([full interactive report →](https://oneai.company/benchmark)):
+
+| Comparison | Cost Reduction | Solve Rate / Tokens | Speed |
 | :--- | :--- | :--- | :--- |
-| **OFCH vs Claude Code** *(Claude Opus 5.5)* | **−56%** *(2.28× cheaper)* | **−80%** *(5.0× leaner)* | Faster Turn-1 *(15.1× smaller prompt)* |
-| **OFCH vs Antigravity CLI** *(Gemini 4)* | **−79%** *(4.72× cheaper)* | **−85%** *(6.6× leaner)* | **2.7× faster median** *(17.0× smaller prompt)* |
+| **OFCH vs Claude Code** *(Claude Auto, SWE-bench Pro V2)* | **−48%** | **94.1% solved** *(96.0% exec)* | Max Solve ties **96.1%** for **−31%** less |
+| **OFCH vs Claude Code** *(Claude Eco, SWE-bench Pro V2)* | **−64%** | Leanest Claude profile | Same model, 0% markup |
+| **OFCH vs Claude Code** *(89-task Terminal-Bench 2.1)* | **−56%** *(2.28× cheaper)* | **−80% tokens** *(5.0× leaner)* | Faster Turn-1 *(15.1× smaller prompt)* |
+| **OFCH vs Antigravity CLI** *(Gemini, 89-task Terminal-Bench 2.1)* | **−79%** *(4.72× cheaper)* | **−85% tokens** *(6.6× leaner)* | **2.7× faster median** *(17.0× smaller prompt)* |
+
+### Production AI Apps (App-Bench v1)
+
+Measured on **50 open, zero-PII production tasks** across 5 workloads (RAG & grounded Q&A, 5-turn support chat, structured JSON extraction, document drafting, and function calling / SQL; 492 live alternating A/B calls) with **zero prompt edits** and **0% token markup** ([App-Bench v1 breakdown →](https://oneai.company/gateway#proof)):
+
+- **27–58% lower net LLM API bills** across production workloads
+- **12–52% faster median response times** on identical models
 
 ---
 
 ## Pricing & How It Works
 
-**Cut coding-agent token bills by 56–79% — volume seat pricing pays for itself on Day 1** (breaking even at `$89–$125/mo` of Claude spend or `$63–$89/mo` of Gemini spend per engineer, with **zero token markup**).
+**Pure BYOK with 0% token markup and Zero Prompt Retention.** You pay Anthropic, OpenAI, Google Vertex AI, Gemini API, or AWS Bedrock directly at your own negotiated rates and keep your cloud credits ([full pricing & FAQ →](https://oneai.company/pricing)).
 
-| Seats | Price / seat / mo | Volume discount |
+### 1. One AI Company Gateway: Production App Plans
+
+For backend services and agent SDKs (`Google ADK`, `Vertex AI`, `Anthropic SDK`, `OpenAI SDK`, `AWS Bedrock`, `LangChain`, `Vercel AI SDK`, `PydanticAI`, `LiteLLM`). Priced by monthly request volume with no per-user seats required ([explore Gateway →](https://oneai.company/gateway)):
+
+| Plan | Monthly Price | Included Requests | Extra Requests |
+| :--- | :--- | :--- | :--- |
+| **Starter** | **$49 / mo** | 25,000 reqs/mo | $1.50 / 1k extra |
+| **Pro** *(Popular)* | **$149 / mo** | 100,000 reqs/mo | $1.25 / 1k extra |
+| **Scale** | **$499 / mo** | 500,000 reqs/mo | $0.90 / 1k extra |
+
+Pays for itself from ~$125/mo (Starter), ~$375/mo (Pro), or ~$1,250/mo (Scale) in LLM spend.
+
+### 2. OFCH Harness: Developer Seat Plans
+
+For API-billed engineering teams using the MIT-licensed macOS Desktop app, native Rust CLI, Mobile companion, or Developer CLI Gateway keys (`Claude Code`, `OpenAI Codex CLI`, `Antigravity CLI`, `Cursor`, `Cline`, `Aider`). Every seat workspace also includes **25,000 App Gateway requests/mo** ([explore Harness →](https://oneai.company/harness)):
+
+| Team Size | Price / seat / mo | Volume Discount |
 | :--- | :--- | :--- |
-| **1–4** | **$69.99** | Base rate |
-| **5–24** | **$61.99** | 11% off |
-| **25–99** | **$56.99** | 19% off |
-| **100+** | **$49.99** | 29% off |
+| **1–4 seats** | **$69.99** | Base rate |
+| **5–24 seats** | **$61.99** | 11% off |
+| **25–99 seats** | **$56.99** | 19% off |
+| **100+ seats** | **$49.99** | 29% off |
+| **Enterprise (Suits & SSO)** | **Custom** | SAML/OIDC SSO, private GCP/AWS VPC, annual invoicing |
 
-- **Open-Source Clients (MIT):** Everything running on your machine — macOS Desktop, Native Rust CLI, Mobile companion, and 11-language local auto-checks — is open source in this repo.
-- **Hosted Optimization Engine (`$49.99–$69.99/seat/mo`):** Automatic server-side cost optimization, the zero-secret BYOK vault, and the drop-in Gateway proxy run on [ofch.oneai.company](https://ofch.oneai.company) with **strict Zero Prompt Retention**.
-- **Pure BYOK:** Connect your own Anthropic, OpenAI, Gemini, Vertex AI, or AWS Bedrock keys and pay providers directly. [Calculate your net savings →](https://oneai.company/harness.html#pricing)
+Pays for itself from ~$80–$125/mo in coding API spend per engineer. Self-serve plans are month-to-month via Stripe with automatic seat proration and 1-click cancellation.
+
+- **Open-Source Clients (MIT):** Everything running on your machine (macOS Desktop, Native Rust CLI, Mobile companion, and 11-language local auto-checks) is open source in this repo.
+- **API-Billed Accounts Only:** One AI Company works with usage-based API accounts (Anthropic, OpenAI, Vertex AI, Gemini API, AWS Bedrock). Flat-rate consumer OAuth plans (Claude Pro/Max, ChatGPT Plus/Pro) do not support custom API base URLs.
+- **Compare & Guides:** [Pricing & FAQ](https://oneai.company/pricing) · [One AI Company Gateway](https://oneai.company/gateway) · [Claude Code Cost Guide](https://oneai.company/guides/claude-code) · [vs LiteLLM](https://oneai.company/vs/litellm) · [vs OpenRouter](https://oneai.company/vs/openrouter) · [vs Extra Headroom & Condense](https://oneai.company/alternatives/extra-headroom-and-condense)
 
 ---
 
@@ -135,12 +172,12 @@ Before a tool creates, changes or deletes something, you are asked. Tools that t
     <td width="50%">
       <img src="docs/screenshots/cli-workbench.webp" alt="Native Rust OFCH CLI with halftone emblem, 11-language auto-check diagnostics, and live savings HUD" width="100%" />
       <br/>
-      <strong>Native Rust CLI</strong> — 2.8 MB single binary, 17ms cold start, 11-language zero-token local checks, Markdown tables, and live per-turn savings HUD.
+      <strong>Native Rust CLI:</strong> 2.8 MB single binary, 17ms cold start, 11-language zero-token local checks, Markdown tables, and live per-turn savings HUD.
     </td>
     <td width="50%">
       <img src="docs/screenshots/desktop-onboarding.webp" alt="OFCH Desktop split-screen onboarding with GitHub, Google, Enterprise SSO, and Pure BYOK setup" width="100%" />
       <br/>
-      <strong>Zero-Secret BYOK Onboarding</strong> — Sign in via GitHub, Google, or Corporate OIDC SSO. Provider keys live in your org vault, never inside agent shells.
+      <strong>Zero-Secret BYOK Onboarding:</strong> Sign in via GitHub, Google, or Corporate OIDC SSO. Provider keys live in your org vault, never inside agent shells.
     </td>
   </tr>
 </table>
@@ -149,79 +186,79 @@ Before a tool creates, changes or deletes something, you are asked. Tools that t
 
 ## Customize
 
-Developers live in their tools—so OFCH lets you tune everything from quick color palettes to Open VSX VS Code themes, installed local fonts, custom CSS, sidebar rows, keyboard shortcuts, and per-repo worktree hooks, while staying one click away from **Reset to Default** ([full customization guide →](https://oneai.company/guides/customize-ofch)).
+Developers live in their tools, so OFCH lets you tune everything from quick color palettes to Open VSX VS Code themes, installed local fonts, custom CSS, sidebar rows, keyboard shortcuts, and per-repo worktree hooks, while staying one click away from **Reset to Default** ([full customization guide →](https://oneai.company/guides/customize-ofch)).
 
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/screenshots/themes/theme-light.webp" alt="OFCH Light theme — signature Alabaster Linen and Botanical Pine" width="100%" />
+      <img src="docs/screenshots/themes/theme-light.webp" alt="OFCH Light theme: signature Alabaster Linen and Botanical Pine" width="100%" />
       <br/>
-      <strong>OFCH Light</strong> <em>(Signature)</em> — Warm Alabaster Linen &amp; Botanical Pine
+      <strong>OFCH Light</strong> <em>(Signature)</em>: Warm Alabaster Linen &amp; Botanical Pine
     </td>
     <td width="50%">
-      <img src="docs/screenshots/themes/theme-dark.webp" alt="OFCH Dark theme — signature Deep Pine Slate and Sage Mint" width="100%" />
+      <img src="docs/screenshots/themes/theme-dark.webp" alt="OFCH Dark theme: signature Deep Pine Slate and Sage Mint" width="100%" />
       <br/>
-      <strong>OFCH Dark</strong> <em>(Signature)</em> — Deep Pine Slate &amp; Sage Mint
+      <strong>OFCH Dark</strong> <em>(Signature)</em>: Deep Pine Slate &amp; Sage Mint
     </td>
   </tr>
   <tr>
     <td width="50%">
       <img src="docs/screenshots/themes/theme-dracula.webp" alt="Dracula theme in OFCH Desktop" width="100%" />
       <br/>
-      <strong>Dracula</strong> — Iconic midnight charcoal &amp; vibrant violet
+      <strong>Dracula</strong>: Iconic midnight charcoal &amp; vibrant violet
     </td>
     <td width="50%">
       <img src="docs/screenshots/themes/theme-catppuccin-mocha.webp" alt="Catppuccin Mocha theme in OFCH Desktop" width="100%" />
       <br/>
-      <strong>Catppuccin Mocha</strong> — Soothing pastel mocha &amp; lavender mauve
+      <strong>Catppuccin Mocha</strong>: Soothing pastel mocha &amp; lavender mauve
     </td>
   </tr>
   <tr>
     <td width="50%">
       <img src="docs/screenshots/themes/theme-one-dark-pro.webp" alt="One Dark Pro theme in OFCH Desktop" width="100%" />
       <br/>
-      <strong>One Dark Pro</strong> — Atom &amp; VS Code charcoal &amp; electric blue
+      <strong>One Dark Pro</strong>: Atom &amp; VS Code charcoal &amp; electric blue
     </td>
     <td width="50%">
       <img src="docs/screenshots/themes/theme-tokyo-night.webp" alt="Tokyo Night theme in OFCH Desktop" width="100%" />
       <br/>
-      <strong>Tokyo Night</strong> — Deep Tokyo indigo &amp; crisp periwinkle
+      <strong>Tokyo Night</strong>: Deep Tokyo indigo &amp; crisp periwinkle
     </td>
   </tr>
   <tr>
     <td width="50%">
       <img src="docs/screenshots/themes/theme-gruvbox-dark.webp" alt="Gruvbox Dark theme in OFCH Desktop" width="100%" />
       <br/>
-      <strong>Gruvbox Dark</strong> — Retro roasted umber &amp; warm ochre gold
+      <strong>Gruvbox Dark</strong>: Retro roasted umber &amp; warm ochre gold
     </td>
     <td width="50%">
       <img src="docs/screenshots/themes/theme-nord-frost.webp" alt="Nord theme in OFCH Desktop" width="100%" />
       <br/>
-      <strong>Nord</strong> — Arctic polar slate &amp; glacier frost blue
+      <strong>Nord</strong>: Arctic polar slate &amp; glacier frost blue
     </td>
   </tr>
   <tr>
     <td width="50%">
       <img src="docs/screenshots/themes/theme-rose-pine.webp" alt="Rosé Pine theme in OFCH Desktop" width="100%" />
       <br/>
-      <strong>Rosé Pine</strong> — Velvet plum charcoal &amp; dusty rose
+      <strong>Rosé Pine</strong>: Velvet plum charcoal &amp; dusty rose
     </td>
     <td width="50%">
       <img src="docs/screenshots/themes/theme-solarized-linen.webp" alt="Solarized Light theme in OFCH Desktop" width="100%" />
       <br/>
-      <strong>Solarized Light</strong> — Classic warm cream &amp; ocean cyan
+      <strong>Solarized Light</strong>: Classic warm cream &amp; ocean cyan
     </td>
   </tr>
   <tr>
     <td width="50%">
       <img src="docs/screenshots/themes/theme-paper-sepia.webp" alt="Archival Sepia theme in OFCH Desktop" width="100%" />
       <br/>
-      <strong>Archival Sepia</strong> — Warm book parchment &amp; burnt sienna
+      <strong>Archival Sepia</strong>: Warm book parchment &amp; burnt sienna
     </td>
     <td width="50%">
       <img src="docs/screenshots/themes/theme-swiss-editorial.webp" alt="Swiss Editorial theme in OFCH Desktop" width="100%" />
       <br/>
-      <strong>Swiss Editorial</strong> — Crisp gallery white &amp; cobalt ink
+      <strong>Swiss Editorial</strong>: Crisp gallery white &amp; cobalt ink
     </td>
   </tr>
 </table>
@@ -231,7 +268,7 @@ Developers live in their tools—so OFCH lets you tune everything from quick col
 | Layer | What You Can Tune | Where / How |
 | :--- | :--- | :--- |
 | **Themes & System Auto-Follow** | 12 built-in themes, paired Light/Dark halves that track macOS appearance automatically, plus live arrow-key preview picker. | `⌘⌥A` (picker), `⌘⌥⇧A` (cycle System/Light/Dark), or **Settings (`⌘,`) → Appearance & Themes** |
-| **Open VSX & VS Code Import** | Search and 1-click install `.vsix` themes from Open VSX (SHA-256 & license verified) or import any VS Code JSON/JSONC theme—extracts both UI palette **and code syntax highlighting colors**. | **Appearance & Themes → Open VSX Themes** or **Import JSON / VS Code** |
+| **Open VSX & VS Code Import** | Search and 1-click install `.vsix` themes from Open VSX (SHA-256 & license verified) or import any VS Code JSON/JSONC theme, extracting both UI palette **and code syntax highlighting colors**. | **Appearance & Themes → Open VSX Themes** or **Import JSON / VS Code** |
 | **Any Installed Font & Layout** | Pick any font installed on your machine (Berkeley Mono, MonoLisa, JetBrains Mono, etc.) with independent sizes for **Interface (`12–20px`)**, **Code (`11–20px`)**, and **Prompt Composer (`12–22px`)**, plus **UI Density** and **Conversation Width** (*Comfortable / Wide / Full*). | **Appearance & Themes → Typography, Installed Fonts & Layout** |
 | **Sandboxed Custom CSS & Backgrounds** | Attach up to 100 KB of Custom CSS targeting guaranteed `data-*` selectors (`[data-slot="sidebar"]`, `[data-slot="composer"]`, `[data-workspace-area="conversation"]`, etc.) plus optional `<theme-id>.webp/.png/.jpg` background images via `var(--theme-background-image)`. Remote `@import`/`url()` fetches are stripped automatically. | Inside the **Theme Editor** or in `~/.one-ai-company-ofch/themes/<id>.json` |
 | **Customizable Sidebar Rows** | Arrange each thread row across **Top**, **Middle**, **Bottom**, and **Hidden** lines (`title:truncate\|wrap`, `branch:wide\|compact`, `worktree`, `model`, `cost`, `turns`, `time`, `folders`, `pin`, `timer`, `spacer`) with 1-click presets (*Minimal OFCH*, *Git Developer*, *Power Telemetry*). | **Appearance & Themes → Sidebar Thread Rows** |
@@ -287,7 +324,7 @@ Developers live in their tools—so OFCH lets you tune everything from quick col
     <strong>Quick Theme Picker (<code>⌘⌥A</code>) with Live Preview &amp; 1-Click Reset to Default</strong>
   </p>
 
-  **Minimal dotfile theme** (`~/.one-ai-company-ofch/themes/kanagawa-wave.json` — remaining 7 tokens auto-harmonize):
+  **Minimal dotfile theme** (`~/.one-ai-company-ofch/themes/kanagawa-wave.json`; remaining 7 tokens auto-harmonize):
   ```json
   {
     "name": "Kanagawa Wave",
@@ -319,19 +356,22 @@ Developers live in their tools—so OFCH lets you tune everything from quick col
   }
   ```
 
-  **Reset to Default / CSS Recovery:** Click **Reset to Default** in **Appearance & Themes**, the top-bar Palette popover, or `⌘⌥A` Quick Picker—or run `ofch theme reset` / `ofch theme clear-css` from any terminal. Your saved custom theme files in `~/.one-ai-company-ofch/themes/` are preserved.
+  **Reset to Default / CSS Recovery:** Click **Reset to Default** in **Appearance & Themes**, the top-bar Palette popover, or `⌘⌥A` Quick Picker, or run `ofch theme reset` / `ofch theme clear-css` from any terminal. Your saved custom theme files in `~/.one-ai-company-ofch/themes/` are preserved.
 </details>
 
 ---
 
-## Two Ways to Cut Token Spend (Both Included in One Seat)
+## Two Ways to Cut Token Spend
 
-| | **One AI Company Gateway** *(2-min drop-in)* | **OFCH** *(Native App & CLI)* |
+| | **[One AI Company Gateway](https://oneai.company/gateway)** *(1-line drop-in)* | **[OFCH Harness](https://oneai.company/harness)** *(Native App & CLI)* |
 | :--- | :--- | :--- |
-| **Best for** | Keeping **Claude Code, Codex CLI, Antigravity CLI, Cursor, Cline, or Aider** | Eliminating client system-prompt bloat completely |
-| **Setup** | Point `base_url` to Gateway + scoped `oneai_gw_*` key | Install macOS `.dmg`, Rust CLI, or Mobile companion |
-| **What it saves** | Automatic cost optimization, live **Harness Tax Receipt** | Full **−56% (Claude Opus 5.5)** / **−79% (Gemini 4)** reduction + 11-language local auto-checks |
-| **Privacy** | Strict Zero Prompt Retention · Pure BYOK | Strict Zero Prompt Retention · Pure BYOK |
+| **Best for** | **Production AI apps & SDKs** (`Google ADK`, `Vertex AI`, `Anthropic`, `OpenAI`, `Bedrock`, `LangChain`, `Vercel AI SDK`, `PydanticAI`, `LiteLLM`) or keeping **Claude Code, Codex CLI, Antigravity CLI, Cursor, Cline, or Aider** | Engineering teams wanting maximum coding savings with zero client prompt bloat |
+| **Setup** | Point `base_url` to Gateway + scoped `oneai_gw_*` key (optional keyless GCP WIF / AWS Bedrock OIDC) | Install macOS `.dmg`, Rust CLI, or Mobile companion |
+| **What it saves** | **27–58%** lower app API bills (`12–52%` faster median) + 4-way USD spend circuit breakers | **48–64%** lower coding bills on Claude, **79%** lower on Gemini + 11-language local auto-checks |
+| **Pricing** | App Plans from **$49/mo** (or included with Harness seats) · [see pricing →](https://oneai.company/pricing) | **$49.99–$69.99/seat/mo** (includes 25,000 App Gateway reqs/mo) · [see pricing →](https://oneai.company/pricing) |
+| **Privacy** | Strict Zero Prompt Retention · Pure BYOK · 0% token markup | Strict Zero Prompt Retention · Pure BYOK · 0% token markup |
+
+See [all integration guides (`oneai.company/guides`)](https://oneai.company/guides) for copy-paste setup with Claude Code, Codex CLI, Cursor, Google ADK, Vertex AI, AWS Bedrock, LangChain, Vercel AI SDK, and LiteLLM.
 
 **Automated Gateway Setup Skill (CLIs & Backend Apps):**
 
