@@ -39,6 +39,9 @@ pub struct Launch {
     pub path: Option<OsString>,
     /// Set when nobody waits for the answer any more
     pub stop: Arc<AtomicBool>,
+    /// Advertise SEP-1865 MCP Apps UI capability (`io.modelcontextprotocol/ui`) during `initialize`.
+    /// Enabled by GUI hosts (Desktop app) and left `false` for text-only surfaces (CLI).
+    pub ui_apps: bool,
 }
 
 pub fn config_path() -> PathBuf {
@@ -89,11 +92,32 @@ enum Connection {
 
 const MCP_VERSION: &str = "2025-06-18";
 const STDIO_TIMEOUT: Duration = Duration::from_secs(290);
+const POOL_IDLE_TTL: Duration = Duration::from_secs(600);
 
-fn initialize_params() -> Value {
+/// SEP-1865 MCP Apps extension identifier advertised in `capabilities.extensions`.
+pub const MCP_APP_EXTENSION_ID: &str = "io.modelcontextprotocol/ui";
+/// SEP-1865 MCP Apps UI resource MIME type.
+pub const MCP_APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
+/// Latest SEP-1865 MCP Apps iframe bridge protocol version (`@modelcontextprotocol/ext-apps`).
+pub const MCP_APP_PROTOCOL_VERSION: &str = "2026-01-26";
+/// Maximum HTML payload size accepted for a `ui://` resource (10 MiB per SEP-1865).
+pub const MAX_UI_RESOURCE_BYTES: usize = 10 * 1024 * 1024;
+
+fn initialize_params(ui_apps: bool) -> Value {
+    let capabilities = if ui_apps {
+        json!({
+            "extensions": {
+                MCP_APP_EXTENSION_ID: {
+                    "mimeTypes": [MCP_APP_MIME_TYPE]
+                }
+            }
+        })
+    } else {
+        json!({})
+    };
     json!({
         "protocolVersion": MCP_VERSION,
-        "capabilities": {},
+        "capabilities": capabilities,
         "clientInfo": { "name": "ofch", "version": env!("CARGO_PKG_VERSION") }
     })
 }
@@ -172,12 +196,27 @@ impl Connection {
             std::thread::spawn(move || reader.lines().map_while(Result::ok).try_for_each(|line| tx.send(line)));
             Connection::Stdio { child, stdin, lines, stop: launch.stop.clone() }
         };
-        let hello = conn.request(1, "initialize", initialize_params())?;
+        let hello = conn.request(1, "initialize", initialize_params(launch.ui_apps))?;
         if let (Connection::Http { version, .. }, Some(v)) = (&mut conn, hello["protocolVersion"].as_str()) {
             *version = v.to_string();
         }
         conn.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), None)?;
         Ok(conn)
+    }
+
+    fn set_stop(&mut self, next_stop: Arc<AtomicBool>) {
+        if let Connection::Stdio { stop, .. } = self {
+            *stop = next_stop;
+        }
+    }
+
+    fn is_alive(&mut self) -> bool {
+        match self {
+            Connection::Http { .. } => true,
+            Connection::Stdio { child, stdin, .. } => {
+                stdin.is_some() && child.try_wait().ok().flatten().is_none()
+            }
+        }
     }
 
     fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value, String> {
@@ -287,24 +326,44 @@ impl Drop for Connection {
 /// All tools of a server. Long lists come in pages.
 pub fn tools(cfg: &Value, launch: &Launch) -> Result<Vec<Value>, String> {
     let mut conn = Connection::open(cfg, launch)?;
-    let mut tools = Vec::new();
+    list_paginated(&mut conn, &mut 2, "tools/list", "tools")
+}
+
+fn list_paginated(conn: &mut Connection, next_id: &mut u64, method: &str, key: &str) -> Result<Vec<Value>, String> {
+    let mut items = Vec::new();
     let mut params = json!({});
-    for page in 0..20 {
-        let res = conn.request(2 + page, "tools/list", params)?;
-        tools.extend(res["tools"].as_array().cloned().unwrap_or_default());
+    for _ in 0..20 {
+        let id = *next_id;
+        *next_id += 1;
+        let res = conn.request(id, method, params)?;
+        items.extend(res[key].as_array().cloned().unwrap_or_default());
         match res["nextCursor"].as_str() {
-            Some(next) => params = json!({ "cursor": next }),
-            None => break,
+            Some(next) if !next.is_empty() => params = json!({ "cursor": next }),
+            _ => break,
         }
     }
-    Ok(tools)
+    Ok(items)
+}
+
+static KNOWN_TOOLS_CACHE: Mutex<Option<HashMap<String, (Instant, Vec<Value>)>>> = Mutex::new(None);
+
+fn known_tools_cache_key(cfg: &Value, ui_apps: bool) -> String {
+    format!("{}:{cfg}", ui_apps as u8)
+}
+
+/// Drops cached `tools/list` results so config edits or restarts pick up fresh schemas immediately.
+pub fn clear_known_tools_cache() {
+    if let Ok(mut guard) = KNOWN_TOOLS_CACHE.lock() {
+        if let Some(map) = guard.as_mut() {
+            map.clear();
+        }
+    }
 }
 
 /// The same, remembered for a few minutes. Every call needs to know what kind of tool it is about to run.
 pub fn known_tools(cfg: &Value, launch: &Launch) -> Result<Vec<Value>, String> {
-    static KNOWN: Mutex<Option<HashMap<String, (Instant, Vec<Value>)>>> = Mutex::new(None);
-    let key = cfg.to_string();
-    let lock = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let key = known_tools_cache_key(cfg, launch.ui_apps);
+    let lock = || KNOWN_TOOLS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, list)) = lock().as_ref().and_then(|m| m.get(&key)) {
         if at.elapsed() < Duration::from_secs(300) {
             return Ok(list.clone());
@@ -319,6 +378,609 @@ pub fn call(cfg: &Value, tool: &str, args: &Value, launch: &Launch) -> Result<Va
     Connection::open(cfg, launch)?.request(2, "tools/call", json!({ "name": tool, "arguments": args }))
 }
 
+pub fn resources(cfg: &Value, launch: &Launch) -> Result<Vec<Value>, String> {
+    let mut conn = Connection::open(cfg, launch)?;
+    list_paginated(&mut conn, &mut 2, "resources/list", "resources")
+}
+
+pub fn resource_templates(cfg: &Value, launch: &Launch) -> Result<Vec<Value>, String> {
+    let mut conn = Connection::open(cfg, launch)?;
+    list_paginated(&mut conn, &mut 2, "resources/templates/list", "resourceTemplates")
+}
+
+pub fn read_resource(cfg: &Value, uri: &str, launch: &Launch) -> Result<Value, String> {
+    Connection::open(cfg, launch)?.request(2, "resources/read", json!({ "uri": uri }))
+}
+
+pub fn prompts(cfg: &Value, launch: &Launch) -> Result<Vec<Value>, String> {
+    let mut conn = Connection::open(cfg, launch)?;
+    list_paginated(&mut conn, &mut 2, "prompts/list", "prompts")
+}
+
+// ── Persistent MCP session pool (for interactive MCP Apps & warm servers) ────
+
+struct PooledSession {
+    cfg_key: String,
+    ui_apps: bool,
+    conn: Connection,
+    next_id: u64,
+    last_used: Instant,
+}
+
+/// Reuses live MCP connections per server so interactive SEP-1865 MCP Apps (polling, mesh batching,
+/// live parameter sliders, and in-memory state) avoid cold-starting stdio subprocesses on every RPC.
+#[derive(Default)]
+pub struct SessionPool {
+    slots: Mutex<HashMap<String, Arc<Mutex<Option<PooledSession>>>>>,
+}
+
+impl SessionPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn slot(&self, server: &str) -> Arc<Mutex<Option<PooledSession>>> {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(server.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone()
+    }
+
+    fn with_session<T, F>(
+        &self,
+        server: &str,
+        cfg: &Value,
+        launch: &Launch,
+        mut op: F,
+    ) -> Result<T, String>
+    where
+        F: FnMut(&mut Connection, &mut u64) -> Result<T, String>,
+    {
+        let slot = self.slot(server);
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg_key = cfg.to_string();
+
+        // Evict stale, dead, or reconfigured sessions before attempting reuse.
+        let keep = guard.as_mut().is_some_and(|s| {
+            s.cfg_key == cfg_key
+                && s.ui_apps == launch.ui_apps
+                && s.last_used.elapsed() < POOL_IDLE_TTL
+                && s.conn.is_alive()
+        });
+        let had_existing = keep;
+        if !keep {
+            *guard = None;
+        }
+
+        if guard.is_none() {
+            let conn = Connection::open(cfg, launch)?;
+            *guard = Some(PooledSession {
+                cfg_key: cfg_key.clone(),
+                ui_apps: launch.ui_apps,
+                conn,
+                next_id: 2,
+                last_used: Instant::now(),
+            });
+        }
+
+        let res = {
+            let sess = guard.as_mut().expect("session populated");
+            sess.conn.set_stop(launch.stop.clone());
+            let r = op(&mut sess.conn, &mut sess.next_id);
+            sess.last_used = Instant::now();
+            r
+        };
+
+        match res {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                // If the caller stopped/aborted mid-call, kill & drop the child immediately.
+                if launch.stop.load(Ordering::Relaxed) {
+                    *guard = None;
+                    return Err(e);
+                }
+                // Drop dead connections; retry once transparently if we reused an older session
+                // and the failure looks like a transport drop rather than an application MCP error.
+                let is_mcp_app_err = e.starts_with("MCP error");
+                if !is_mcp_app_err {
+                    *guard = None;
+                    if had_existing {
+                        let conn = Connection::open(cfg, launch)?;
+                        *guard = Some(PooledSession {
+                            cfg_key,
+                            ui_apps: launch.ui_apps,
+                            conn,
+                            next_id: 2,
+                            last_used: Instant::now(),
+                        });
+                        let sess = guard.as_mut().expect("reconnected session");
+                        sess.conn.set_stop(launch.stop.clone());
+                        let retry = op(&mut sess.conn, &mut sess.next_id);
+                        sess.last_used = Instant::now();
+                        if retry.is_err() && launch.stop.load(Ordering::Relaxed) {
+                            *guard = None;
+                        }
+                        return retry;
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    pub fn tools(&self, server: &str, cfg: &Value, launch: &Launch) -> Result<Vec<Value>, String> {
+        let list = self.with_session(server, cfg, launch, |conn, next_id| {
+            list_paginated(conn, next_id, "tools/list", "tools")
+        })?;
+        let key = known_tools_cache_key(cfg, launch.ui_apps);
+        KNOWN_TOOLS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(key, (Instant::now(), list.clone()));
+        Ok(list)
+    }
+
+    pub fn known_tools(&self, server: &str, cfg: &Value, launch: &Launch) -> Result<Vec<Value>, String> {
+        let key = known_tools_cache_key(cfg, launch.ui_apps);
+        if let Some((at, list)) = KNOWN_TOOLS_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(&key))
+        {
+            if at.elapsed() < Duration::from_secs(300) {
+                return Ok(list.clone());
+            }
+        }
+        self.tools(server, cfg, launch)
+    }
+
+    pub fn call(&self, server: &str, cfg: &Value, tool: &str, args: &Value, launch: &Launch) -> Result<Value, String> {
+        let params = json!({ "name": tool, "arguments": args });
+        self.with_session(server, cfg, launch, |conn, next_id| {
+            let id = *next_id;
+            *next_id += 1;
+            conn.request(id, "tools/call", params.clone())
+        })
+    }
+
+    pub fn resources(&self, server: &str, cfg: &Value, launch: &Launch) -> Result<Vec<Value>, String> {
+        self.with_session(server, cfg, launch, |conn, next_id| {
+            list_paginated(conn, next_id, "resources/list", "resources")
+        })
+    }
+
+    pub fn resource_templates(&self, server: &str, cfg: &Value, launch: &Launch) -> Result<Vec<Value>, String> {
+        self.with_session(server, cfg, launch, |conn, next_id| {
+            list_paginated(conn, next_id, "resources/templates/list", "resourceTemplates")
+        })
+    }
+
+    pub fn read_resource(&self, server: &str, cfg: &Value, uri: &str, launch: &Launch) -> Result<Value, String> {
+        let params = json!({ "uri": uri });
+        self.with_session(server, cfg, launch, |conn, next_id| {
+            let id = *next_id;
+            *next_id += 1;
+            conn.request(id, "resources/read", params.clone())
+        })
+    }
+
+    pub fn prompts(&self, server: &str, cfg: &Value, launch: &Launch) -> Result<Vec<Value>, String> {
+        self.with_session(server, cfg, launch, |conn, next_id| {
+            list_paginated(conn, next_id, "prompts/list", "prompts")
+        })
+    }
+
+    /// Reads and validates a SEP-1865 `ui://` HTML resource, merging any listing-level `_meta.ui` fallback.
+    pub fn read_ui_resource(&self, server: &str, cfg: &Value, uri: &str, launch: &Launch) -> Result<UiResourceDocument, String> {
+        if !uri.starts_with("ui://") {
+            return Err(format!("Invalid MCP App resource URI `{uri}`: must start with `ui://`."));
+        }
+        let read_res = self.read_resource(server, cfg, uri, launch)?;
+        let item_has_ui_meta = read_res["contents"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("_meta"))
+            .and_then(|m| m.get("ui"))
+            .is_some();
+        let list_fallback = if item_has_ui_meta {
+            None
+        } else {
+            self.resources(server, cfg, launch)
+                .ok()
+                .and_then(|list| list.into_iter().find(|r| r["uri"].as_str() == Some(uri)))
+        };
+        parse_ui_resource_document(uri, &read_res, list_fallback.as_ref())
+    }
+
+    pub fn close_server(&self, server: &str) {
+        if let Some(slot) = self.slots.lock().unwrap_or_else(|e| e.into_inner()).remove(server) {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = None;
+            }
+        }
+    }
+
+    pub fn close_all(&self) {
+        let slots: Vec<_> = {
+            let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, s)| s).collect()
+        };
+        for slot in slots {
+            if let Ok(mut guard) = slot.lock() {
+                *guard = None;
+            }
+        }
+    }
+}
+
+impl Drop for SessionPool {
+    fn drop(&mut self) {
+        self.close_all();
+    }
+}
+
+// ── SEP-1865 MCP Apps metadata, resource parsing & strict CSP builder ────────
+
+/// Returns the `ui://` resource URI linked to a tool, supporting SEP-1865 `_meta.ui.resourceUri`,
+/// legacy `_meta["ui/resourceUri"]`, and OpenAI Apps SDK `_meta["openai/outputTemplate"]`.
+pub fn tool_ui_resource_uri(tool: &Value) -> Option<String> {
+    let meta = tool.get("_meta")?.as_object()?;
+    let uri = meta
+        .get("ui")
+        .and_then(|u| u.get("resourceUri"))
+        .and_then(|v| v.as_str())
+        .or_else(|| meta.get("ui/resourceUri").and_then(|v| v.as_str()))
+        .or_else(|| meta.get("openai/outputTemplate").and_then(|v| v.as_str()))?;
+    let trimmed = uri.trim();
+    if trimmed.starts_with("ui://") {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Returns `(visible_to_model, visible_to_app)` per SEP-1865 `_meta.ui.visibility`.
+/// Missing or empty array defaults to `(true, true)`.
+pub fn tool_visibility(tool: &Value) -> (bool, bool) {
+    let Some(arr) = tool
+        .get("_meta")
+        .and_then(|m| m.get("ui"))
+        .and_then(|u| u.get("visibility"))
+        .and_then(|v| v.as_array())
+    else {
+        return (true, true);
+    };
+    if arr.is_empty() {
+        return (true, true);
+    }
+    let model = arr.iter().any(|v| v.as_str() == Some("model"));
+    let app = arr.iter().any(|v| v.as_str() == Some("app"));
+    (model, app)
+}
+
+pub fn is_model_visible(tool: &Value) -> bool {
+    tool_visibility(tool).0
+}
+
+pub fn is_app_visible(tool: &Value) -> bool {
+    tool_visibility(tool).1
+}
+
+/// Entrypoints declared under `_meta["com.google.antigravity/ui"].entrypoints` (only valid on tools with a `ui://` URI).
+pub fn tool_entrypoints(tool: &Value) -> Vec<Value> {
+    if tool_ui_resource_uri(tool).is_none() {
+        return Vec::new();
+    }
+    tool.get("_meta")
+        .and_then(|m| m.get("com.google.antigravity/ui"))
+        .and_then(|u| u.get("entrypoints"))
+        .and_then(|e| e.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|ep| matches!(ep.get("type").and_then(|t| t.as_str()), Some("aux_pane" | "global")))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Human-friendly display title for a UI tool (entrypoint title → tool title → tool name).
+pub fn tool_entrypoint_title(tool: &Value) -> String {
+    for ep in tool_entrypoints(tool) {
+        if let Some(title) = ep.get("title").and_then(|t| t.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            return title.to_string();
+        }
+    }
+    tool.get("title")
+        .and_then(|t| t.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| tool.get("name").and_then(|n| n.as_str()))
+        .unwrap_or("MCP App")
+        .to_string()
+}
+
+/// Whether this tool declares a side-pane/global studio entrypoint (`aux_pane` / `global`).
+pub fn tool_prefers_pane(tool: &Value) -> bool {
+    !tool_entrypoints(tool).is_empty()
+}
+
+/// Parsed, validated SEP-1865 `ui://` HTML resource ready to be served in a sandboxed iframe.
+#[derive(Clone, Debug)]
+pub struct UiResourceDocument {
+    pub uri: String,
+    pub mime_type: String,
+    pub html: String,
+    pub csp_header: String,
+    pub approved_csp: Value,
+    pub permissions: Value,
+    pub prefers_border: Option<bool>,
+    pub scrollable: bool,
+    pub domain: Option<String>,
+}
+
+fn decode_base64_str(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err("Invalid base64 character in MCP UI resource blob.".into()),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn merge_meta_object(fallback: Option<&Value>, primary: Option<&Value>) -> Map<String, Value> {
+    let mut merged = fallback.and_then(|v| v.as_object()).cloned().unwrap_or_default();
+    if let Some(p) = primary.and_then(|v| v.as_object()) {
+        for (k, v) in p {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    merged
+}
+
+/// Validates and parses a SEP-1865 `resources/read` result into a `UiResourceDocument`.
+pub fn parse_ui_resource_document(
+    uri: &str,
+    read_result: &Value,
+    list_entry_fallback: Option<&Value>,
+) -> Result<UiResourceDocument, String> {
+    if !uri.starts_with("ui://") {
+        return Err(format!("Invalid MCP App URI `{uri}`: must use the `ui://` scheme."));
+    }
+    let item = read_result
+        .get("contents")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.first())
+        .ok_or_else(|| format!("MCP resource `{uri}` returned no contents."))?;
+
+    let mime_type = item
+        .get("mimeType")
+        .and_then(|v| v.as_str())
+        .or_else(|| list_entry_fallback.and_then(|f| f.get("mimeType")).and_then(|v| v.as_str()))
+        .unwrap_or(MCP_APP_MIME_TYPE)
+        .trim()
+        .to_string();
+    let mime_lower = mime_type.to_ascii_lowercase();
+    if mime_lower != "text/html" && !mime_lower.starts_with("text/html;") {
+        return Err(format!("Unsupported MCP App MIME type `{mime_type}` (expected `{MCP_APP_MIME_TYPE}`)."));
+    }
+
+    let html = if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
+        text.to_string()
+    } else if let Some(blob) = item.get("blob").and_then(|v| v.as_str()) {
+        let bytes = decode_base64_str(blob)?;
+        String::from_utf8(bytes).map_err(|_| "MCP UI resource blob is not valid UTF-8 HTML.".to_string())?
+    } else {
+        return Err(format!("MCP resource `{uri}` contained neither `text` nor `blob` HTML."));
+    };
+
+    if html.trim().is_empty() {
+        return Err(format!("MCP resource `{uri}` returned empty HTML."));
+    }
+    if html.len() > MAX_UI_RESOURCE_BYTES {
+        return Err(format!(
+            "MCP resource `{uri}` exceeds the 10 MiB limit ({} bytes).",
+            html.len()
+        ));
+    }
+
+    let fallback_meta = list_entry_fallback.and_then(|f| f.get("_meta"));
+    let item_meta = item.get("_meta").or_else(|| read_result.get("_meta"));
+    let ui_meta = Value::Object(merge_meta_object(
+        fallback_meta.and_then(|m| m.get("ui")),
+        item_meta.and_then(|m| m.get("ui")),
+    ));
+    let ag_meta = Value::Object(merge_meta_object(
+        fallback_meta.and_then(|m| m.get("com.google.antigravity/ui")),
+        item_meta.and_then(|m| m.get("com.google.antigravity/ui")),
+    ));
+
+    let (csp_header, approved_csp) = build_mcp_app_csp(ui_meta.get("csp"));
+    let permissions = sanitize_ui_permissions(ui_meta.get("permissions"));
+    let prefers_border = ui_meta.get("prefersBorder").and_then(|v| v.as_bool());
+    let scrollable = ag_meta.get("scrollable").and_then(|v| v.as_bool()).unwrap_or(true);
+    let domain = ui_meta.get("domain").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+
+    Ok(UiResourceDocument {
+        uri: uri.to_string(),
+        mime_type,
+        html,
+        csp_header,
+        approved_csp,
+        permissions,
+        prefers_border,
+        scrollable,
+        domain,
+    })
+}
+
+/// Validates a single SEP-1865 CSP origin entry (`https://cdn.example.com`, `https://*.example.com:8443`).
+/// Rejects paths, keywords, quotes, whitespace, non-http(s)/ws(s) schemes, and loopback/metadata hosts.
+fn validate_csp_origin(raw: &str, allow_ws: bool) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.len() > 256
+        || s.bytes().any(|b| b.is_ascii_control() || matches!(b, b' ' | b'\t' | b';' | b',' | b'\'' | b'"' | b'?' | b'#'))
+    {
+        return None;
+    }
+    let (scheme, rest) = s.split_once("://")?;
+    let scheme_lc = scheme.to_ascii_lowercase();
+    let scheme_ok = match scheme_lc.as_str() {
+        "https" | "http" => true,
+        "wss" | "ws" => allow_ws,
+        _ => false,
+    };
+    if !scheme_ok || rest.is_empty() || rest.contains('/') || rest.contains('@') {
+        return None;
+    }
+    let (host, port_opt) = if let Some((h, p)) = rest.rsplit_once(':') {
+        let port: u16 = p.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        (h, Some(port))
+    } else {
+        (rest, None)
+    };
+    let host_lc = host.to_ascii_lowercase();
+    let check_host = host_lc.strip_prefix("*.").unwrap_or(&host_lc);
+    if check_host.is_empty()
+        || check_host.starts_with('.')
+        || check_host.ends_with('.')
+        || check_host.contains("..")
+        || check_host.contains('*')
+        || !check_host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+    {
+        return None;
+    }
+    // Wildcards require at least a registrable domain (`*.example.com`, never `*.com`).
+    if host_lc.starts_with("*.") && !check_host.contains('.') {
+        return None;
+    }
+    // Never allow untrusted MCP Apps to reach loopback daemons or cloud metadata endpoints.
+    if check_host == "localhost"
+        || check_host.ends_with(".localhost")
+        || check_host == "0.0.0.0"
+        || check_host.starts_with("127.")
+        || check_host.starts_with("169.254.")
+        || crate::validate::is_metadata_or_internal_hostname(check_host)
+    {
+        return None;
+    }
+    if let Some(port) = port_opt {
+        Some(format!("{scheme_lc}://{host_lc}:{port}"))
+    } else {
+        Some(format!("{scheme_lc}://{host_lc}"))
+    }
+}
+
+fn collect_csp_origins(csp: Option<&Value>, key: &str, allow_ws: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(arr) = csp.and_then(|v| v.get(key)).and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for entry in arr {
+        if let Some(valid) = entry.as_str().and_then(|s| validate_csp_origin(s, allow_ws)) {
+            if !out.contains(&valid) {
+                out.push(valid);
+            }
+        }
+    }
+    out
+}
+
+/// Builds a strict HTTP `Content-Security-Policy` header and the sanitized approved-CSP JSON
+/// from SEP-1865 `_meta.ui.csp`.
+pub fn build_mcp_app_csp(csp_meta: Option<&Value>) -> (String, Value) {
+    let connect = collect_csp_origins(csp_meta, "connectDomains", true);
+    let resources = collect_csp_origins(csp_meta, "resourceDomains", false);
+    let frames = collect_csp_origins(csp_meta, "frameDomains", false);
+    let base_uri = collect_csp_origins(csp_meta, "baseUriDomains", false);
+
+    let join_extra = |base: &str, extra: &[String]| {
+        if extra.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base} {}", extra.join(" "))
+        }
+    };
+    let none_or = |list: &[String]| {
+        if list.is_empty() {
+            "'none'".to_string()
+        } else {
+            list.join(" ")
+        }
+    };
+
+    let directives = [
+        "default-src 'none'".to_string(),
+        join_extra("script-src 'unsafe-inline' 'wasm-unsafe-eval' blob: data:", &resources),
+        join_extra("worker-src blob:", &resources),
+        join_extra("style-src 'unsafe-inline' data:", &resources),
+        join_extra("img-src data: blob:", &resources),
+        join_extra("font-src data: blob:", &resources),
+        join_extra("media-src data: blob:", &resources),
+        format!("connect-src {}", none_or(&connect)),
+        format!("frame-src {}", none_or(&frames)),
+        "object-src 'none'".to_string(),
+        format!("base-uri {}", none_or(&base_uri)),
+        "form-action 'none'".to_string(),
+        "frame-ancestors 'self' tauri://localhost http://tauri.localhost https://tauri.localhost http://127.0.0.1:1420 http://localhost:1420".to_string(),
+    ];
+
+    let mut approved = Map::new();
+    if !connect.is_empty() {
+        approved.insert("connectDomains".into(), json!(connect));
+    }
+    if !resources.is_empty() {
+        approved.insert("resourceDomains".into(), json!(resources));
+    }
+    if !frames.is_empty() {
+        approved.insert("frameDomains".into(), json!(frames));
+    }
+    if !base_uri.is_empty() {
+        approved.insert("baseUriDomains".into(), json!(base_uri));
+    }
+
+    (directives.join("; "), Value::Object(approved))
+}
+
+/// Whitelists SEP-1865 sandbox permissions (`camera`, `microphone`, `geolocation`, `clipboardWrite`).
+pub fn sanitize_ui_permissions(perms_meta: Option<&Value>) -> Value {
+    let mut out = Map::new();
+    if let Some(obj) = perms_meta.and_then(|v| v.as_object()) {
+        for key in ["camera", "microphone", "geolocation", "clipboardWrite"] {
+            if obj.get(key).is_some_and(|v| v.is_object()) {
+                out.insert(key.into(), json!({}));
+            }
+        }
+    }
+    Value::Object(out)
+}
+
 /// Whether a tool can create, change or delete something. Servers mark the tools that only read. Without a mark we
 /// assume the worst, because a name such as `get_and_clear` proves nothing.
 pub fn changes_something(tool: &Value) -> bool {
@@ -330,13 +992,14 @@ const MAX_DESCRIBED_TOOLS: usize = 40;
 const MAX_NAMED_TOOLS: usize = 500;
 
 /// Exact tool names that `describe_tools` prints full `inputSchema` definitions for.
+/// Excludes app-only tools (`_meta.ui.visibility: ["app"]`).
 pub fn exact_tool_queries(tools: &[Value], queries: &[String]) -> Vec<String> {
     if queries.is_empty() {
         return Vec::new();
     }
     let matched: Vec<String> = queries
         .iter()
-        .filter(|q| tools.iter().any(|t| t["name"].as_str() == Some(q.as_str())))
+        .filter(|q| tools.iter().any(|t| is_model_visible(t) && t["name"].as_str() == Some(q.as_str())))
         .cloned()
         .collect();
     if matched.len() == queries.len() {
@@ -348,13 +1011,15 @@ pub fn exact_tool_queries(tools: &[Value], queries: &[String]) -> Vec<String> {
 
 /// The tool list as text. `queries` are tool names, which shows their parameters, or words to search for.
 /// What is printed here is paid for as tokens, so parameters only appear for the tools that were asked for.
+/// App-only tools (`_meta.ui.visibility: ["app"]`) are hidden from the model per SEP-1865.
 pub fn describe_tools(server: &str, tools: &[Value], queries: &[String], max_desc: usize) -> String {
+    let model_tools: Vec<&Value> = tools.iter().filter(|t| is_model_visible(t)).collect();
     let field = |t: &Value, k: &str| t[k].as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
     let exact_names = exact_tool_queries(tools, queries);
     if !exact_names.is_empty() {
         let exact: Vec<&Value> = exact_names
             .iter()
-            .filter_map(|q| tools.iter().find(|t| t["name"].as_str() == Some(q.as_str())))
+            .filter_map(|q| model_tools.iter().copied().find(|t| t["name"].as_str() == Some(q.as_str())))
             .collect();
         let show = |t: &&Value| {
             let schema = t.get("inputSchema").cloned().unwrap_or_else(|| json!({}));
@@ -367,9 +1032,9 @@ pub fn describe_tools(server: &str, tools: &[Value], queries: &[String], max_des
         let text = format!("{}\n{}", field(t, "name"), field(t, "description")).to_lowercase();
         words.is_empty() || words.iter().any(|w| text.contains(w))
     };
-    let hits: Vec<&Value> = tools.iter().filter(matches).collect();
+    let hits: Vec<&Value> = model_tools.iter().copied().filter(matches).collect();
     if hits.is_empty() {
-        return format!("No tool in `{server}` matches. It has {} tools.", tools.len());
+        return format!("No tool in `{server}` matches. It has {} tools.", model_tools.len());
     }
     let mut out: Vec<String> = Vec::new();
     if hits.len() > MAX_DESCRIBED_TOOLS {
@@ -476,7 +1141,7 @@ pub fn login(cfg: &Value, ui: Option<&LoginUi>) -> Result<bool, String> {
     if string_map(cfg, "headers").iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")) {
         return Err("This server has its own \"Authorization\" header in the config. Remove it to use a browser login.".into());
     }
-    let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize_params() });
+    let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": initialize_params(false) });
     let client = Client::builder()
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())
@@ -749,6 +1414,95 @@ mod tests {
         for t in ["# Title\n\nSome words: more words\nand a line", "a,b,c\n1,2,3", ""] {
             assert!(!text_kind(t).contains("YAML") || t.is_empty(), "{t}");
         }
+    }
+
+    #[test]
+    fn sep1865_tool_metadata_visibility_and_csp_are_parsed_strictly() {
+        // Tool URI extraction supports SEP-1865, legacy flat key, and OpenAI alias, rejecting non-ui://
+        assert_eq!(
+            tool_ui_resource_uri(&json!({ "_meta": { "ui": { "resourceUri": "ui://open-3d-builds/app.html" } } })).as_deref(),
+            Some("ui://open-3d-builds/app.html")
+        );
+        assert_eq!(
+            tool_ui_resource_uri(&json!({ "_meta": { "ui/resourceUri": "ui://legacy/view.html" } })).as_deref(),
+            Some("ui://legacy/view.html")
+        );
+        assert_eq!(
+            tool_ui_resource_uri(&json!({ "_meta": { "openai/outputTemplate": "ui://openai/card.html" } })).as_deref(),
+            Some("ui://openai/card.html")
+        );
+        assert!(tool_ui_resource_uri(&json!({ "_meta": { "ui": { "resourceUri": "https://evil.example/app.html" } } })).is_none());
+
+        // Visibility defaults and restrictions
+        assert_eq!(tool_visibility(&json!({ "name": "default" })), (true, true));
+        assert_eq!(tool_visibility(&json!({ "name": "empty", "_meta": { "ui": { "visibility": [] } } })), (true, true));
+        assert_eq!(tool_visibility(&json!({ "name": "app_only", "_meta": { "ui": { "visibility": ["app"] } } })), (false, true));
+        assert_eq!(tool_visibility(&json!({ "name": "model_only", "_meta": { "ui": { "visibility": ["model"] } } })), (true, false));
+
+        // describe_tools hides app-only tools from the model
+        let tools = vec![
+            json!({ "name": "open_build", "description": "Open 3D studio", "_meta": { "ui": { "resourceUri": "ui://open-3d-builds/app.html" } } }),
+            json!({ "name": "app_poll_revision", "description": "App heartbeat", "_meta": { "ui": { "visibility": ["app"] } } }),
+        ];
+        let listed = describe_tools("cad", &tools, &[], 80);
+        assert!(listed.contains("open_build"), "{listed}");
+        assert!(!listed.contains("app_poll_revision"), "app-only tool must stay hidden from model: {listed}");
+
+        // Entrypoints & title extraction
+        let ob = json!({
+            "name": "open_build",
+            "_meta": {
+                "ui": { "resourceUri": "ui://open-3d-builds/app.html" },
+                "com.google.antigravity/ui": {
+                    "entrypoints": [{ "type": "aux_pane", "title": "3D Builds" }]
+                }
+            }
+        });
+        assert!(tool_prefers_pane(&ob));
+        assert_eq!(tool_entrypoint_title(&ob), "3D Builds");
+
+        // CSP sanitizer strips unsafe/path/loopback entries and builds strict policy
+        let (csp, approved) = build_mcp_app_csp(Some(&json!({
+            "connectDomains": ["https://api.example.com", "wss://rt.example.com:8443", "http://127.0.0.1:4110", "https://bad.example/path", "'unsafe-inline'"],
+            "resourceDomains": ["https://*.cloudflare.com", "javascript:alert(1)", "https://*.com"],
+            "frameDomains": ["https://player.vimeo.com"],
+            "baseUriDomains": ["https://cdn.example.com"]
+        })));
+        assert!(csp.contains("connect-src https://api.example.com wss://rt.example.com:8443;"), "{csp}");
+        assert!(csp.contains("script-src 'unsafe-inline' 'wasm-unsafe-eval' blob: data: https://*.cloudflare.com;"), "{csp}");
+        assert!(!csp.contains("127.0.0.1:4110"), "{csp}");
+        assert!(!csp.contains("bad.example"), "{csp}");
+        assert!(!csp.contains("javascript:"), "{csp}");
+        assert_eq!(approved["connectDomains"], json!(["https://api.example.com", "wss://rt.example.com:8443"]));
+        assert_eq!(approved["resourceDomains"], json!(["https://*.cloudflare.com"]));
+
+        // UI resource parsing with list fallback & blob decoding
+        let read_res = json!({
+            "contents": [{
+                "uri": "ui://test/app.html",
+                "mimeType": "text/html;profile=mcp-app",
+                "blob": "PGh0bWw+PGJvZHk+T0s8L2JvZHk+PC9odG1sPg=="
+            }]
+        });
+        let list_fb = json!({
+            "uri": "ui://test/app.html",
+            "_meta": {
+                "ui": { "prefersBorder": false, "permissions": { "clipboardWrite": {}, "bogus": {} } },
+                "com.google.antigravity/ui": { "scrollable": false }
+            }
+        });
+        let doc = parse_ui_resource_document("ui://test/app.html", &read_res, Some(&list_fb)).unwrap();
+        assert_eq!(doc.html, "<html><body>OK</body></html>");
+        assert_eq!(doc.prefers_border, Some(false));
+        assert!(!doc.scrollable);
+        assert_eq!(doc.permissions, json!({ "clipboardWrite": {} }));
+
+        // Capability advertisement differs between CLI and Desktop GUI hosts
+        assert!(initialize_params(false)["capabilities"].as_object().unwrap().is_empty());
+        assert_eq!(
+            initialize_params(true)["capabilities"]["extensions"][MCP_APP_EXTENSION_ID]["mimeTypes"],
+            json!([MCP_APP_MIME_TYPE])
+        );
     }
 
     #[test]
