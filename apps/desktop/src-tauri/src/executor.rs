@@ -1734,6 +1734,48 @@ pub async fn run_thin_turn_loop(
     max_turns: usize,
     on_event: Arc<dyn Fn(Value) + Send + Sync>,
 ) -> Value {
+    run_thin_turn_loop_with_mcp(
+        cloud,
+        prompt,
+        workspace_dir,
+        session_dir,
+        data_dir,
+        readonly_folders,
+        writable_folders,
+        settings,
+        control,
+        thread_id,
+        daemon_url,
+        browser_token,
+        timer_token,
+        max_cost_usd,
+        max_turns,
+        on_event,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_thin_turn_loop_with_mcp(
+    cloud: &CloudClient,
+    prompt: &str,
+    workspace_dir: &Path,
+    session_dir: &Path,
+    data_dir: &Path,
+    readonly_folders: &[PathBuf],
+    writable_folders: &[Value],
+    settings: &Map<String, Value>,
+    control: &Arc<RunControl>,
+    thread_id: &str,
+    daemon_url: &str,
+    browser_token: &str,
+    timer_token: &str,
+    max_cost_usd: f64,
+    max_turns: usize,
+    on_event: Arc<dyn Fn(Value) + Send + Sync>,
+    mcp_apps: Option<Arc<crate::mcp::McpAppManager>>,
+) -> Value {
     let t0 = Instant::now();
     let ws = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
     // Reject symlinks on `session_dir` and enforce containment under `<data_dir>/sessions/`
@@ -1806,10 +1848,22 @@ pub async fn run_thin_turn_loop(
         }
     }
 
+    let turn_mcp_apps: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let mcp_host = {
-        let (data, ro, s, tid, ctl, ev) =
-            (data_dir.to_path_buf(), readonly_folders.to_vec(), sess.clone(), thread_id.to_string(), control.clone(), on_event.clone());
-        tokio::task::spawn_blocking(move || crate::mcp::start_host(&data, &ro, &s, &tid, &ctl, ev)).await.ok().flatten()
+        let (data, ro, s, tid, ctl, ev, apps, tv) = (
+            data_dir.to_path_buf(),
+            readonly_folders.to_vec(),
+            sess.clone(),
+            thread_id.to_string(),
+            control.clone(),
+            on_event.clone(),
+            mcp_apps,
+            Some(turn_mcp_apps.clone()),
+        );
+        tokio::task::spawn_blocking(move || crate::mcp::start_host(&data, &ro, &s, &tid, &ctl, ev, apps, tv))
+            .await
+            .ok()
+            .flatten()
     };
     if let Some(host) = &mcp_host {
         bash_extra_env.extend(host.vars().map(|(k, v)| (k.to_string(), v)));
@@ -2552,6 +2606,10 @@ pub async fn run_thin_turn_loop(
         if !changed_artifacts.is_empty() {
             turn_record["artifacts"] = Value::Array(changed_artifacts.clone());
             emit(json!({ "type": "artifacts_changed", "turn": turn_num, "changed": changed_artifacts }));
+        }
+        let changed_mcp_apps = std::mem::take(&mut *turn_mcp_apps.lock().unwrap_or_else(|e| e.into_inner()));
+        if !changed_mcp_apps.is_empty() {
+            turn_record["mcp_apps"] = Value::Array(changed_mcp_apps);
         }
 
         ui_history.push(turn_record.clone());

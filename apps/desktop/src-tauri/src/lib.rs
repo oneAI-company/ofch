@@ -343,6 +343,7 @@ pub fn run() {
             if let tauri::WindowEvent::Destroyed = event {
                 let h = window.state::<RuntimeHandle>();
                 h.state.browser_mgr.close_all_sync();
+                h.state.mcp_apps.close_all();
             }
         })
         .run(tauri::generate_context!())
