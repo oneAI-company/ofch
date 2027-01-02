@@ -2,6 +2,13 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.11.1
+
+- Render interactive MCP Apps in Desktop's Apps tab and chat
+- Launch MCP UI apps directly or expand them fullscreen
+- Release session turn locks cleanly between rapid runs
+- Fix concurrent login shell PATH startup wait in Desktop
+
 ## 0.11.0
 
 - Render interactive MCP Apps in Desktop's Apps tab and chat

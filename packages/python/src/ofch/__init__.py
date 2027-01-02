@@ -1,3 +1,3 @@
 """OFCH - thin CLI for One AI Company Cloud."""
 
-__version__ = "0.11.0"
+__version__ = "0.11.1"
