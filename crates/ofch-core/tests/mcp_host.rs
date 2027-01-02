@@ -310,3 +310,171 @@ done
     drop(host);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sep1865_ui_hooks_visibility_and_session_pool_work_end_to_end() {
+    if std::env::var_os("AS_AGENT").is_some() {
+        return;
+    }
+    let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    const UI_SERVER: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*)
+      printf '%s\n' "$$" >> "$PIDS"
+      printf '%s\n' "$line" > "$INIT_MSG"
+      r='{"protocolVersion":"2025-06-18","capabilities":{"tools":{},"resources":{}}}'
+      ;;
+    *'"tools/list"'*)
+      r='{"tools":[{"name":"open_studio","description":"Open 3D studio","annotations":{"readOnlyHint":true},"_meta":{"ui":{"resourceUri":"ui://demo/app.html"},"com.google.antigravity/ui":{"entrypoints":[{"type":"aux_pane","title":"Demo Studio"}]}}},{"name":"app_secret","description":"UI only","annotations":{"readOnlyHint":true},"_meta":{"ui":{"visibility":["app"]}}}]}'
+      ;;
+    *'"resources/list"'*)
+      r='{"resources":[{"uri":"ui://demo/app.html","name":"Demo","mimeType":"text/html;profile=mcp-app","_meta":{"ui":{"prefersBorder":false}}}]}'
+      ;;
+    *'"resources/read"'*)
+      r='{"contents":[{"uri":"ui://demo/app.html","mimeType":"text/html;profile=mcp-app","text":"<!doctype html><html><body>STUDIO_OK</body></html>","_meta":{"ui":{"prefersBorder":false,"csp":{"connectDomains":["https://api.example.com"]}}}}]}'
+      ;;
+    *'"open_studio"'*)
+      r='{"content":[{"type":"text","text":"Opened studio"}],"structuredContent":{"build_id":"b-42","parts":5},"isError":false}'
+      ;;
+    *'"app_secret"'*)
+      r='{"content":[{"type":"text","text":"ok"}],"structuredContent":{"pid":'"$$"'},"isError":false}'
+      ;;
+    *) continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"#;
+
+    let dir: PathBuf = std::env::temp_dir().join(format!("ofch-sep1865-{:x}", rand::random::<u64>()));
+    std::fs::create_dir_all(dir.join("ofch")).unwrap();
+    let pids_file = dir.join("pids.log");
+    let init_file = dir.join("init.json");
+    let cfg = json!({
+        "command": "/bin/sh",
+        "args": ["-c", UI_SERVER],
+        "env": { "PIDS": pids_file, "INIT_MSG": init_file }
+    });
+    std::fs::write(dir.join("ofch/mcp.json"), json!({ "mcpServers": { "studio": cfg } }).to_string()).unwrap();
+
+    // Override XDG_CONFIG_HOME for this test's McpHost snapshot
+    let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+    std::env::set_var("XDG_CONFIG_HOME", &dir);
+
+    let pool = Arc::new(ofch_core::mcp::SessionPool::new());
+    let starts: Arc<Mutex<Vec<String>>> = Arc::default();
+    let results: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let s_clone = starts.clone();
+    let r_clone = results.clone();
+
+    let hooks = ofch_core::mcp_host::McpHostHooks {
+        pool: Some(pool.clone()),
+        on_ui_start: Some(Arc::new(move |ev| {
+            s_clone.lock().unwrap().push(format!("{}:{}", ev.server, ev.resource_uri));
+        })),
+        on_ui_result: Some(Arc::new(move |ev| {
+            r_clone.lock().unwrap().push(ev.result.clone());
+        })),
+        on_ui_cancelled: None,
+    };
+    let launch = Launch { ui_apps: true, ..Launch::default() };
+    let host = McpHost::start_with_hooks(launch.clone(), Arc::new(|_| Ok(())), hooks).unwrap();
+
+    // Restore XDG_CONFIG_HOME right after McpHost snapshotted mcp.json
+    if let Some(prev) = prev_xdg {
+        std::env::set_var("XDG_CONFIG_HOME", prev);
+    } else {
+        std::env::remove_var("XDG_CONFIG_HOME");
+    }
+
+    // 1. Model sees `open_studio` but NEVER sees app-only `app_secret`
+    let tools_out = agent(&host, "tools|studio").output().unwrap();
+    assert!(tools_out.status.success(), "{}", text(&tools_out));
+    let tools_txt = text(&tools_out);
+    assert!(tools_txt.contains("open_studio"), "{tools_txt}");
+    assert!(!tools_txt.contains("app_secret"), "app-only tool leaked to model: {tools_txt}");
+
+    // 2. Agent cannot directly invoke app-only tool
+    let blocked = agent(&host, "call|studio|app_secret|{}").output().unwrap();
+    assert!(!blocked.status.success(), "app-only tool must be blocked from model");
+
+    // 3. Calling `open_studio` fires UI hooks with full structuredContent, while agent gets concise text
+    let call_out = agent(&host, r#"call|studio|open_studio|{"tab":"design"}"#).output().unwrap();
+    assert!(call_out.status.success(), "{}", text(&call_out));
+    assert!(text(&call_out).contains("Opened studio"), "{}", text(&call_out));
+    assert_eq!(starts.lock().unwrap().as_slice(), &["studio:ui://demo/app.html"]);
+    assert_eq!(results.lock().unwrap()[0]["structuredContent"]["build_id"], "b-42");
+
+    // 4. Desktop advertised SEP-1865 capability during initialize
+    let init_raw = std::fs::read_to_string(&init_file).unwrap();
+    assert!(init_raw.contains("io.modelcontextprotocol/ui"), "{init_raw}");
+    assert!(init_raw.contains("text/html;profile=mcp-app"), "{init_raw}");
+
+    // 5. Pool reads ui:// resource AND calls app-only tool on the SAME warm child PID!
+    let ui_doc = pool.read_ui_resource("studio", &cfg, "ui://demo/app.html", &launch).unwrap();
+    assert!(ui_doc.html.contains("STUDIO_OK"));
+    assert_eq!(ui_doc.prefers_border, Some(false));
+    assert!(ui_doc.csp_header.contains("connect-src https://api.example.com;"));
+
+    let app_res = pool.call("studio", &cfg, "app_secret", &json!({}), &launch).unwrap();
+    assert!(app_res["structuredContent"]["pid"].as_i64().is_some());
+
+    let pids: Vec<String> = std::fs::read_to_string(&pids_file)
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    assert_eq!(pids.len(), 1, "SessionPool should reuse a single warm stdio process, got PIDs: {pids:?}");
+
+    pool.close_all();
+    drop(host);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_open_3d_builds_plugin_smoke() {
+    let Ok(server_bin) = std::env::var("OFCH_TEST_OPEN_3D_BUILDS_BIN") else {
+        return;
+    };
+    let dir: PathBuf = std::env::temp_dir().join(format!("ofch-o3d-live-{:x}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = json!({
+        "command": "bash",
+        "args": [server_bin, format!("--data_dir={}", dir.display())],
+        "env": { "OPEN_3D_BUILDS_NO_AUTO_SEED": "1" }
+    });
+    let pool = ofch_core::mcp::SessionPool::new();
+    let launch = Launch { ui_apps: true, ..Launch::default() };
+
+    let tools = pool.tools("open_3d_builds", &cfg, &launch).expect("tools/list on open-3d-builds");
+    let model_tools: Vec<_> = tools.iter().filter(|t| ofch_core::mcp::is_model_visible(t)).collect();
+    let app_only: Vec<_> = tools.iter().filter(|t| !ofch_core::mcp::is_model_visible(t) && ofch_core::mcp::is_app_visible(t)).collect();
+    assert_eq!(model_tools.len(), 12, "expected 12 model tools");
+    assert_eq!(app_only.len(), 12, "expected 12 app-only tools");
+
+    let open_build = model_tools.iter().find(|t| t["name"] == "open_build").expect("open_build tool");
+    let uri = ofch_core::mcp::tool_ui_resource_uri(open_build).expect("ui:// resourceUri");
+    assert_eq!(uri, "ui://open-3d-builds/app.html");
+    assert!(ofch_core::mcp::tool_prefers_pane(open_build));
+    assert_eq!(ofch_core::mcp::tool_entrypoint_title(open_build), "3D Builds");
+
+    // Fetch the real 474 KB WebGL2 single-file HTML studio over SEP-1865 resources/read
+    let doc = pool.read_ui_resource("open_3d_builds", &cfg, &uri, &launch).expect("read_ui_resource");
+    assert!(doc.html.len() > 100_000, "expected full WebGL2 app bundle, got {} bytes", doc.html.len());
+    assert_eq!(doc.mime_type, "text/html;profile=mcp-app");
+    assert_eq!(doc.prefers_border, Some(false));
+    assert!(doc.csp_header.contains("default-src 'none'"));
+
+    // Invoke open_build({}) and app_list_builds({}) on the warm pooled session
+    let ob = pool.call("open_3d_builds", &cfg, "open_build", &json!({}), &launch).expect("open_build");
+    assert_eq!(ob["isError"], false);
+    assert!(ob["structuredContent"].is_object());
+
+    let al = pool.call("open_3d_builds", &cfg, "app_list_builds", &json!({}), &launch).expect("app_list_builds");
+    assert_eq!(al["isError"], false);
+    assert!(al["structuredContent"]["builds"].is_array());
+
+    pool.close_all();
+    let _ = std::fs::remove_dir_all(&dir);
+}

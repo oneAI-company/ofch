@@ -10,6 +10,9 @@ import type {
   DeskSettings,
   DiffPayload,
   KeybindingRule,
+  McpAppCatalogItem,
+  McpAppPrepared,
+  McpAppView,
   McpServer,
   ModelSpec,
   OpenVsxExtension,
@@ -258,10 +261,42 @@ export const api = {
   removeMcpServer: (name: string) =>
     req<{ servers: McpServer[] }>(`/api/mcp/servers/${encodeURIComponent(name)}`, { method: "DELETE" }),
   connectMcpServer: (name: string) =>
-    req<{ tools: number; changing: number }>(`/api/mcp/servers/${encodeURIComponent(name)}/connect`, { method: "POST" }),
+    req<{ tools: number; changing: number; ui_apps?: number; app_only?: number }>(
+      `/api/mcp/servers/${encodeURIComponent(name)}/connect`,
+      { method: "POST" },
+    ),
   logoutMcpServer: (name: string) =>
     req<{ servers: McpServer[] }>(`/api/mcp/servers/${encodeURIComponent(name)}/logout`, { method: "POST" }),
   cancelMcpLogin: () => req<{ ok: boolean }>("/api/mcp/login/cancel", { method: "POST" }),
+  mcpAppsCatalog: () => req<{ apps: McpAppCatalogItem[] }>("/api/mcp/apps/catalog"),
+  listMcpApps: (threadId: string) => req<{ views: McpAppView[] }>(`/api/threads/${threadId}/mcp-apps`),
+  launchMcpApp: (
+    threadId: string,
+    body: { server: string; tool: string; arguments?: Record<string, unknown> },
+  ) =>
+    req<{ view: McpAppView }>(`/api/threads/${threadId}/mcp-apps/launch`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  prepareMcpApp: (threadId: string, viewId: string) =>
+    req<McpAppPrepared>(`/api/threads/${threadId}/mcp-apps/${encodeURIComponent(viewId)}/prepare`, {
+      method: "POST",
+    }),
+  mcpAppRpc: (
+    threadId: string,
+    viewId: string,
+    method: string,
+    params?: Record<string, unknown>,
+  ) =>
+    req<{ result: unknown }>(`/api/threads/${threadId}/mcp-apps/${encodeURIComponent(viewId)}/rpc`, {
+      method: "POST",
+      body: JSON.stringify({ method, params: params ?? {} }),
+    }),
+  deleteMcpApp: (threadId: string, viewId: string) =>
+    req<{ ok: boolean; removed: boolean }>(
+      `/api/threads/${threadId}/mcp-apps/${encodeURIComponent(viewId)}`,
+      { method: "DELETE" },
+    ),
   abortThread: (id: string) => req<{ ok: boolean }>(`/api/threads/${id}/abort`, { method: "POST" }),
   forkThread: (id: string, turn: number) =>
     req<Thread>(`/api/threads/${id}/fork`, { method: "POST", body: JSON.stringify({ turn }) }),

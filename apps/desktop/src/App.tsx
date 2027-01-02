@@ -28,6 +28,8 @@ import type {
   DeskSettings,
   DiffPayload,
   KeybindingRule,
+  McpAppContextAttachment,
+  McpAppView,
   ModelSpec,
   Project,
   ProjectConfigResponse,
@@ -111,6 +113,9 @@ export default function App() {
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [artifacts, setArtifacts] = useState<ArtifactMeta[]>([]);
   const [selectedArtifact, setSelectedArtifact] = useState<string | null>(null);
+  const [mcpApps, setMcpApps] = useState<McpAppView[]>([]);
+  const [selectedMcpAppId, setSelectedMcpAppId] = useState<string | null>(null);
+  const [mcpAppContexts, setMcpAppContexts] = useState<Record<string, McpAppContextAttachment[]>>({});
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [terminalText, setTerminalText] = useState("");
   const [termTab, setTermTab] = useState<"shell" | "bash" | "logs" | "events">("shell");
@@ -453,6 +458,9 @@ export default function App() {
       agentRequestRef.current += 1;
       setLiveActivity(null);
       setSelectedArtifact(null);
+      setMcpApps([]);
+      setSelectedMcpAppId(null);
+      setMcpAppContexts({});
 
       const cached = threadCacheRef.current.get(threadId);
       const summary = threadsRef.current.find((t) => t.id === threadId);
@@ -497,6 +505,36 @@ export default function App() {
     },
     [refreshActiveDetails, syncSkillsForThread],
   );
+
+  // Hydrate SEP-1865 MCP App views when switching active thread
+  useEffect(() => {
+    const tid = activeThread?.id;
+    if (!tid) {
+      setMcpApps([]);
+      setSelectedMcpAppId(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .listMcpApps(tid)
+      .then((res) => {
+        if (cancelled || wantedThreadRef.current !== tid) return;
+        const views = res.views || [];
+        setMcpApps(views);
+        setSelectedMcpAppId((cur) =>
+          cur && views.some((v) => v.id === cur) ? cur : views[views.length - 1]?.id || null,
+        );
+      })
+      .catch(() => {
+        if (!cancelled && wantedThreadRef.current === tid) {
+          setMcpApps([]);
+          setSelectedMcpAppId(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeThread?.id]);
 
   // Lazy-load transcript.json ONLY when Inspector -> Context tab is actually open
   useEffect(() => {
@@ -789,6 +827,38 @@ export default function App() {
               }
             })
             .catch(() => {});
+        } else if (data.type === "mcp_app_updated" && data.thread_id === activeIdRef.current) {
+          if (data.event === "deleted" && data.view_id) {
+            const removedId = String(data.view_id);
+            setMcpApps((prev) => prev.filter((v) => v.id !== removedId));
+            setSelectedMcpAppId((cur) => (cur === removedId ? null : cur));
+            setMcpAppContexts((prev) => {
+              if (!(removedId in prev)) return prev;
+              const { [removedId]: _, ...rest } = prev;
+              return rest;
+            });
+          } else if (data.view && typeof data.view === "object") {
+            const incoming = data.view as McpAppView;
+            setMcpApps((prev) => {
+              const idx = prev.findIndex((v) => v.id === incoming.id);
+              if (idx >= 0) {
+                const next = [...prev];
+                next[idx] = incoming;
+                return next;
+              }
+              return [...prev, incoming];
+            });
+            if (data.auto_open || incoming.prefers_pane) {
+              setSelectedMcpAppId(incoming.id);
+              setInspectorOpen(true);
+              setInspectorTab("apps");
+            }
+          } else {
+            api
+              .listMcpApps(data.thread_id)
+              .then((r) => setMcpApps(r.views || []))
+              .catch(() => {});
+          }
         } else if (data.type === "steps_updated" && data.thread_id) {
           const tid = String(data.thread_id);
           const nextSteps = Array.isArray(data.steps) ? data.steps : [];
@@ -1697,6 +1767,42 @@ export default function App() {
     [prompt],
   );
 
+  const handleMcpAppUpdateContext = useCallback((viewId: string, items: McpAppContextAttachment[]) => {
+    setMcpAppContexts((prev) => {
+      if (items.length === 0) {
+        if (!(viewId in prev)) return prev;
+        const { [viewId]: _, ...rest } = prev;
+        return rest;
+      }
+      return { ...prev, [viewId]: items };
+    });
+  }, []);
+
+  const handleMcpAppSendMessage = useCallback(
+    async (text: string): Promise<boolean> => {
+      const thr = activeThreadRef.current;
+      if (!thr) return false;
+      const trimmed = text.trim();
+      if (!trimmed) return false;
+      try {
+        const mode: "send" | "queue" | "steer" = thr.status === "running" ? "steer" : "send";
+        await api.sendMessage(thr.id, {
+          prompt: trimmed,
+          mode,
+          model: activeModelRef.current || thr.model,
+          effort: activeEffortRef.current || thr.effort,
+        });
+        await refreshActiveDetails(thr.id);
+        requestAnimationFrame(() => scrollToBottom(true));
+        return true;
+      } catch (err) {
+        notify(err instanceof Error ? err.message : "Failed sending MCP App message");
+        return false;
+      }
+    },
+    [notify, refreshActiveDetails, scrollToBottom],
+  );
+
   async function handleSend(mode: "send" | "queue" | "steer") {
     if (!activeThread) return;
     if (attachments.length === 0 && attachedFiles.length === 0) {
@@ -1715,15 +1821,18 @@ export default function App() {
       notify("Sign in to One AI Company to run agents");
       return;
     }
-    const text = [...attachments, prompt.trim()].filter(Boolean).join("\n");
+    const appCtxEntries = Object.values(mcpAppContexts).flat();
+    const appCtxText = appCtxEntries.map((c) => c.text).filter(Boolean);
+    const text = [...appCtxText, ...attachments, prompt.trim()].filter(Boolean).join("\n\n");
     if (!text && attachedFiles.length === 0) return;
     const attNames = attachedFiles.map((f) => f.name);
-    const draft = { prompt, attachments, attachedFiles };
+    const draft = { prompt, attachments, attachedFiles, mcpAppContexts };
     setPrompt("");
     setComposerCursor(0);
     setDismissedTriggerKey(null);
     setAttachments([]);
     setAttachedFiles([]);
+    setMcpAppContexts({});
     stickToBottomRef.current = true;
     try {
       const res = await api.sendMessage(activeThread.id, {
@@ -1741,6 +1850,7 @@ export default function App() {
       // Give the unsent message back unless something new was typed meanwhile
       setPrompt((cur) => cur || draft.prompt);
       setAttachments((cur) => (cur.length > 0 ? cur : draft.attachments));
+      setMcpAppContexts((cur) => (Object.keys(cur).length > 0 ? cur : draft.mcpAppContexts));
       if (wantedThreadRef.current === activeThread.id) {
         setAttachedFiles((cur) => (cur.length > 0 ? cur : draft.attachedFiles));
       }
@@ -2949,7 +3059,7 @@ export default function App() {
               setSkillsOpen(true);
               return { ok: true, skills_open: true };
             }
-            const validTabs: InspectorTab[] = ["artifacts", "browser", "context"];
+            const validTabs: InspectorTab[] = ["diff", "artifacts", "apps", "browser", "context"];
             const tab = validTabs.includes(val as InspectorTab) ? (val as InspectorTab) : "artifacts";
             setInspectorOpen(true);
             setInspectorTab(tab);
@@ -3130,6 +3240,11 @@ export default function App() {
     setSelectedArtifact(name);
     setInspectorOpen(true);
     setInspectorTab("artifacts");
+  }, []);
+  const handleStreamOpenMcpApp = useCallback((viewId: string) => {
+    setSelectedMcpAppId(viewId);
+    setInspectorOpen(true);
+    setInspectorTab("apps");
   }, []);
   const handleStreamStarterPrompt = useCallback((txt: string) => setPrompt(txt), []);
   const handleStreamWakeTimer = useCallback(
@@ -3555,6 +3670,7 @@ export default function App() {
                       showReasoning={Boolean(settings?.show_reasoning)}
                       showToolTurns={Boolean(settings?.show_tool_turns)}
                       liveActivity={liveActivity}
+                      mcpApps={mcpApps}
                       onAbort={handleStreamAbort}
                       onContinue={handleStreamContinue}
                       signedIn={Boolean(cloudStatus?.signed_in)}
@@ -3562,6 +3678,10 @@ export default function App() {
                       onRunCommand={handleRunInTerminal}
                       onCopyCode={handleStreamCopyCode}
                       onOpenArtifact={handleStreamOpenArtifact}
+                      onOpenMcpApp={handleStreamOpenMcpApp}
+                      onMcpAppSendMessage={handleMcpAppSendMessage}
+                      onMcpAppUpdateContext={handleMcpAppUpdateContext}
+                      onNotify={notify}
                       onStarterPrompt={handleStreamStarterPrompt}
                       onWakeTimer={handleStreamWakeTimer}
                       onCancelTimer={handleStreamCancelTimer}
@@ -3832,8 +3952,35 @@ export default function App() {
                       );
                     })()}
 
-                    {attachments.length > 0 && (
+                    {(attachments.length > 0 || Object.keys(mcpAppContexts).length > 0) && (
                       <div style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: "12px 16px 0" }}>
+                        {Object.entries(mcpAppContexts).flatMap(([viewId, items]) =>
+                          items.map((ctx, cIdx) => (
+                            <span
+                              key={`mcpctx-${viewId}-${cIdx}`}
+                              className="mcp-ctx-pill"
+                              title={ctx.description || ctx.text}
+                            >
+                              <span>{ctx.label}</span>
+                              <button
+                                type="button"
+                                title="Remove app context"
+                                onClick={() =>
+                                  setMcpAppContexts((prev) => {
+                                    const nextItems = (prev[viewId] || []).filter((_, i) => i !== cIdx);
+                                    if (nextItems.length === 0) {
+                                      const { [viewId]: _, ...rest } = prev;
+                                      return rest;
+                                    }
+                                    return { ...prev, [viewId]: nextItems };
+                                  })
+                                }
+                              >
+                                ×
+                              </button>
+                            </span>
+                          )),
+                        )}
                         {attachments.map((a, idx) => (
                           <span
                             key={idx}
@@ -4536,6 +4683,21 @@ export default function App() {
                 })
                 .catch(() => {});
             }}
+            mcpApps={mcpApps}
+            selectedMcpAppId={selectedMcpAppId}
+            onSelectMcpApp={setSelectedMcpAppId}
+            onMcpAppsChanged={(nextViews) => {
+              if (nextViews) {
+                setMcpApps(nextViews);
+              } else {
+                api
+                  .listMcpApps(activeThread.id)
+                  .then((r) => setMcpApps(r.views || []))
+                  .catch(() => {});
+              }
+            }}
+            onMcpAppSendMessage={handleMcpAppSendMessage}
+            onMcpAppUpdateContext={handleMcpAppUpdateContext}
             activeTab={inspectorTab}
             onTabChange={(tab) => {
               setInspectorTab(tab);

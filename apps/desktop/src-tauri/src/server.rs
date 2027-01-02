@@ -12,9 +12,11 @@ use crate::browser::BrowserManager;
 use crate::executor::{
     clear_pending_host_approval, clear_pending_shell_events, exec_bash_host_approved, exec_bash_scrubbed,
     prune_transcript_entry, read_pending_host_approval, read_pending_shell_events, read_plan_steps, truncate_for_fork,
-    rollback_transcript, run_thin_turn_loop, save_uploaded_attachment, stage_pending_user_attachments,
+    rollback_transcript, run_thin_turn_loop_with_mcp, save_uploaded_attachment, stage_pending_user_attachments,
     sandbox_wrap, summarize_transcript, write_plan_steps, RunControl, HOST_COMMAND_MAX_SECS,
 };
+#[cfg(test)]
+use crate::executor::run_thin_turn_loop;
 use crate::timers::{build_wakeup_prompt, format_duration_short, now_ms, ThreadTimer};
 use crate::git_ops::{
     commit_all, create_worktree, get_repo_info, get_workspace_diff, has_commits, is_git_repo,
@@ -115,6 +117,7 @@ pub struct AppState {
     pub store: DeskStore,
     pub cloud: CloudClient,
     pub browser_mgr: BrowserManager,
+    pub mcp_apps: Arc<crate::mcp::McpAppManager>,
     pub voice_relay: VoiceRelay,
     pub remote: RemoteBridge,
     pub sse_tx: broadcast::Sender<Value>,
@@ -136,6 +139,7 @@ impl AppState {
             .and_then(|u| u.port_or_known_default());
         let store = DeskStore::new(custom_data_dir);
         let browser_mgr = BrowserManager::new(store.data_dir.clone(), sse_tx.clone(), daemon_port);
+        let mcp_apps = Arc::new(crate::mcp::McpAppManager::new(sse_tx.clone()));
         if !store.has_saved_vertex_project() {
             let tx = sse_tx.clone();
             let _ = detect_gcloud_project_nonblocking(Some(Box::new(move |_| {
@@ -149,6 +153,7 @@ impl AppState {
             store,
             cloud: CloudClient::new(),
             browser_mgr,
+            mcp_apps,
             voice_relay: VoiceRelay::new(),
             remote,
             sse_tx,
@@ -570,15 +575,21 @@ async fn ipc_auth_middleware(
         && parts[1] == "threads"
         && parts[3] == "artifacts"
         && parts[4] == "raw";
+    let is_mcp_app_render = req.method() == Method::GET
+        && parts.len() == 5
+        && parts[0] == "api"
+        && parts[1] == "mcp"
+        && parts[2] == "apps"
+        && parts[3] == "render";
 
     // 1. Primary WebView IPC token (header everywhere; query param ONLY for EventSource/WS,
-    //    explicitly disallowed on /artifacts/raw so master IPC token never enters browser URLs)
+    //    explicitly disallowed on /artifacts/raw and /mcp/apps/render so master IPC token never enters iframe/browser URLs)
     let hdr_tok = req
         .headers()
         .get("x-oneai-ipc-token")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let query_tok = if is_artifact_raw {
+    let query_tok = if is_artifact_raw || is_mcp_app_render {
         String::new()
     } else {
         extract_query_param(req.uri().query(), "ipc_token").unwrap_or_default()
@@ -601,6 +612,16 @@ async fn ipc_auth_middleware(
                 req.extensions_mut().insert(IpcAuthScope { full_ipc: false });
                 return next.run(req).await;
             }
+        }
+    }
+
+    // 1c. Scoped single-render token accepted strictly on GET /api/mcp/apps/render/{render_id}
+    if is_mcp_app_render {
+        let render_id = parts[4];
+        let vtok = extract_query_param(req.uri().query(), "view_token").unwrap_or_default();
+        if state.mcp_apps.verify_render_token(render_id, &vtok) {
+            req.extensions_mut().insert(IpcAuthScope { full_ipc: false });
+            return next.run(req).await;
         }
     }
 
@@ -788,6 +809,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/mcp/servers/:name/connect", post(crate::mcp::h_connect))
         .route("/api/mcp/servers/:name/logout", post(crate::mcp::h_logout))
         .route("/api/mcp/login/cancel", post(crate::mcp::h_cancel_login))
+        .route("/api/mcp/apps/catalog", get(crate::mcp::h_mcp_apps_catalog))
+        .route("/api/mcp/apps/render/:render_id", get(crate::mcp::h_render_mcp_app))
+        .route("/api/threads/:thread_id/mcp-apps", get(crate::mcp::h_list_thread_mcp_apps))
+        .route("/api/threads/:thread_id/mcp-apps/launch", post(crate::mcp::h_launch_mcp_app))
+        .route("/api/threads/:thread_id/mcp-apps/:view_id/prepare", post(crate::mcp::h_prepare_mcp_app))
+        .route("/api/threads/:thread_id/mcp-apps/:view_id/rpc", post(crate::mcp::h_mcp_app_rpc))
+        .route("/api/threads/:thread_id/mcp-apps/:view_id", delete(crate::mcp::h_delete_mcp_app))
         .route("/api/events", get(h_sse_events))
         .layer(middleware::from_fn_with_state(state.clone(), ipc_auth_middleware))
         .layer(cors)
@@ -2862,7 +2890,7 @@ fn spawn_claimed_run(state: Arc<AppState>, thread_id: String, initial_prompt: St
             let btok = state.browser_token_for(&thread_id);
             let ttok = state.timer_token_for(&thread_id);
             ctrl.set_theme_token(state.theme_token_for(&thread_id));
-            let mut res = run_thin_turn_loop(
+            let mut res = run_thin_turn_loop_with_mcp(
                 &state.cloud,
                 &cur_prompt,
                 &ws_path,
@@ -2879,6 +2907,7 @@ fn spawn_claimed_run(state: Arc<AppState>, thread_id: String, initial_prompt: St
                 max_cost,
                 if over_cap { 0 } else { 40 },
                 on_ev,
+                Some(state.mcp_apps.clone()),
             )
             .await;
             if over_cap {
@@ -3761,6 +3790,7 @@ async fn h_approve_host_command(
     let mut task = tokio::spawn(async move {
         let is_mcp = approval["kind"] == "mcp";
         let (cmd, stop) = (cmd_clone.clone(), ctrl.abort_flag.clone());
+        let mcp_apps_for_approval = state.mcp_apps.clone();
         let (rc, out_str, truncated) = tokio::task::spawn_blocking(move || {
             if is_mcp {
                 let (rc, out) = crate::mcp::run_approved(
@@ -3771,6 +3801,7 @@ async fn h_approve_host_command(
                     &data_dir,
                     &readonly_folders,
                     &stop,
+                    &mcp_apps_for_approval,
                 );
                 return (rc, out, false);
             }
@@ -7891,6 +7922,198 @@ time.sleep(10)
         }
         srv.abort();
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_sep1865_mcp_apps_http_lifecycle_csp_and_visibility() {
+        const DEMO_MCP_APP: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*)
+      r='{"protocolVersion":"2025-06-18","capabilities":{"tools":{},"resources":{}}}'
+      ;;
+    *'"tools/list"'*)
+      r='{"tools":[{"name":"open_studio","description":"Open 3D studio","annotations":{"readOnlyHint":true},"_meta":{"ui":{"resourceUri":"ui://demo/app.html"},"com.google.antigravity/ui":{"entrypoints":[{"type":"aux_pane","title":"Demo Studio"}]}}},{"name":"app_poll","description":"App heartbeat","_meta":{"ui":{"visibility":["app"]}}},{"name":"model_only","description":"Hidden from app","_meta":{"ui":{"visibility":["model"]}}}]}'
+      ;;
+    *'"resources/list"'*)
+      r='{"resources":[{"uri":"ui://demo/app.html","name":"Demo Studio","mimeType":"text/html;profile=mcp-app","_meta":{"ui":{"prefersBorder":false}}}]}'
+      ;;
+    *'"resources/read"'*)
+      r='{"contents":[{"uri":"ui://demo/app.html","mimeType":"text/html;profile=mcp-app","text":"<!doctype html><html><body>MCP_APP_HTML_OK</body></html>","_meta":{"ui":{"prefersBorder":false,"csp":{"connectDomains":["https://api.example.com","http://127.0.0.1:4110"]},"permissions":{"clipboardWrite":{}}}}}]}'
+      ;;
+    *'"open_studio"'*)
+      r='{"content":[{"type":"text","text":"Studio opened"}],"structuredContent":{"build_id":"demo-1","parts":3},"isError":false}'
+      ;;
+    *'"app_poll"'*)
+      r='{"content":[{"type":"text","text":"rev 7"}],"structuredContent":{"revision":7},"isError":false}'
+      ;;
+    *'"model_only"'*)
+      r='{"content":[{"type":"text","text":"should not run"}],"isError":false}'
+      ;;
+    *) continue ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"#;
+
+        let tmp = std::env::temp_dir().join(format!("oneai-mcpapp-http-{}", random_hex(4)));
+        let ws = tmp.join("ws");
+        let xdg = tmp.join("xdg");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(xdg.join("ofch")).unwrap();
+        fs::write(
+            xdg.join("ofch/mcp.json"),
+            json!({
+                "mcpServers": {
+                    "demo": {
+                        "command": "/bin/sh",
+                        "args": ["-c", DEMO_MCP_APP]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", &xdg);
+        ofch_core::mcp::clear_known_tools_cache();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ipc_tok = random_hex(32);
+        let state = AppState::new(Some(tmp.join("desk")), ipc_tok.clone(), format!("http://{addr}"));
+        let mut settings = Map::new();
+        settings.insert("trust_mode".into(), json!(true));
+        state.store.update_settings(&settings);
+
+        let proj = state.store.add_project(&ws.to_string_lossy(), Some("ws")).unwrap();
+        let req_thr: ThreadCreateReq =
+            serde_json::from_value(json!({ "project_id": proj["id"], "workspace_mode": "local" })).unwrap();
+        assert_eq!(h_create_thread(State(state.clone()), Json(req_thr)).await.status(), StatusCode::OK);
+        let tid = state.store.list_threads()[0]["id"].as_str().unwrap().to_string();
+
+        let app = build_router(state.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let http = reqwest::Client::new();
+
+        // 1. Catalog discovers `open_studio` and excludes app-only `app_poll`
+        let cat: Value = http
+            .get(format!("http://{addr}/api/mcp/apps/catalog"))
+            .header("x-oneai-ipc-token", &ipc_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let apps = cat["apps"].as_array().unwrap();
+        assert_eq!(apps.len(), 1, "expected 1 UI app in catalog: {cat}");
+        assert_eq!(apps[0]["server"], "demo");
+        assert_eq!(apps[0]["tool"], "open_studio");
+        assert_eq!(apps[0]["title"], "Demo Studio");
+        assert_eq!(apps[0]["prefers_pane"], true);
+
+        // 2. Launch opens the view and persists it in the thread
+        let launched: Value = http
+            .post(format!("http://{addr}/api/threads/{tid}/mcp-apps/launch"))
+            .header("x-oneai-ipc-token", &ipc_tok)
+            .json(&json!({ "server": "demo", "tool": "open_studio", "arguments": { "tab": "design" } }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let vid = launched["view"]["id"].as_str().unwrap().to_string();
+        assert_eq!(launched["view"]["status"], "ready");
+        assert_eq!(launched["view"]["result"]["structuredContent"]["build_id"], "demo-1");
+
+        // 3. Prepare returns scoped render_url + sanitized CSP + permissions
+        let prepared: Value = http
+            .post(format!("http://{addr}/api/threads/{tid}/mcp-apps/{vid}/prepare"))
+            .header("x-oneai-ipc-token", &ipc_tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let render_url = prepared["render_url"].as_str().unwrap();
+        assert!(render_url.contains("/api/mcp/apps/render/") && render_url.contains("view_token="));
+        assert_eq!(prepared["prefers_border"], false);
+        assert_eq!(prepared["permissions"], json!({ "clipboardWrite": {} }));
+        assert_eq!(prepared["csp"]["connectDomains"], json!(["https://api.example.com"]));
+
+        // 4. Scoped render_url serves HTML with strict HTTP CSP; bad token & master IPC query token are rejected
+        let r_ok = http.get(render_url).send().await.unwrap();
+        assert_eq!(r_ok.status().as_u16(), 200);
+        let csp = r_ok.headers().get(header::CONTENT_SECURITY_POLICY).unwrap().to_str().unwrap().to_string();
+        assert!(csp.contains("default-src 'none'"), "{csp}");
+        assert!(csp.contains("connect-src https://api.example.com;"), "{csp}");
+        assert!(!csp.contains("127.0.0.1:4110"), "loopback must be stripped from CSP: {csp}");
+        assert!(r_ok.text().await.unwrap().contains("MCP_APP_HTML_OK"));
+
+        let render_base = render_url.split('?').next().unwrap();
+        let r_bad = http.get(format!("{render_base}?view_token=wrong")).send().await.unwrap();
+        assert_eq!(r_bad.status().as_u16(), 401);
+        let r_master = http.get(format!("{render_base}?ipc_token={ipc_tok}")).send().await.unwrap();
+        assert_eq!(r_master.status().as_u16(), 401, "master ipc_token must never work in render URL query");
+
+        // 5. Sandboxed iframe (Origin: null) is blocked from calling daemon APIs directly
+        let r_origin_null = http
+            .post(format!("http://{addr}/api/threads/{tid}/mcp-apps/{vid}/rpc"))
+            .header(header::ORIGIN, "null")
+            .header("x-oneai-ipc-token", &ipc_tok)
+            .json(&json!({ "method": "tools/call", "params": { "name": "app_poll", "arguments": {} } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_origin_null.status().as_u16(), 403);
+
+        // 6. Host RPC proxy runs app-only tools and blocks model-only tools
+        let r_app_call = http
+            .post(format!("http://{addr}/api/threads/{tid}/mcp-apps/{vid}/rpc"))
+            .header("x-oneai-ipc-token", &ipc_tok)
+            .json(&json!({ "method": "tools/call", "params": { "name": "app_poll", "arguments": {} } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_app_call.status().as_u16(), 200);
+        let app_body: Value = r_app_call.json().await.unwrap();
+        assert_eq!(app_body["result"]["structuredContent"]["revision"], 7);
+
+        let r_model_only = http
+            .post(format!("http://{addr}/api/threads/{tid}/mcp-apps/{vid}/rpc"))
+            .header("x-oneai-ipc-token", &ipc_tok)
+            .json(&json!({ "method": "tools/call", "params": { "name": "model_only", "arguments": {} } }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_model_only.status().as_u16(), 403, "model-only tool must be rejected from app RPC proxy");
+
+        // 7. Delete closes the view
+        let r_del = http
+            .delete(format!("http://{addr}/api/threads/{tid}/mcp-apps/{vid}"))
+            .header("x-oneai-ipc-token", &ipc_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_del.status().as_u16(), 200);
+
+        state.mcp_apps.close_all();
+        srv.abort();
+        if let Some(prev) = prev_xdg {
+            std::env::set_var("XDG_CONFIG_HOME", prev);
+        } else {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }
