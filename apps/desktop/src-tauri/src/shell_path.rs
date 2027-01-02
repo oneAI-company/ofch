@@ -25,7 +25,8 @@ fn look_up(shell: String) {
 
 /// Wait until the answer is there. After a broken or endless profile the PATH stays as it was.
 pub fn ready() {
-    if let Some(lookup) = LOOKUP.lock().unwrap().take() {
+    let mut guard = LOOKUP.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(lookup) = guard.take() {
         let _ = lookup.join();
     }
 }

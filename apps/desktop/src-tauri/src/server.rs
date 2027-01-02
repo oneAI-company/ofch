@@ -7961,31 +7961,21 @@ done
 
         let tmp = std::env::temp_dir().join(format!("oneai-mcpapp-http-{}", random_hex(4)));
         let ws = tmp.join("ws");
-        let xdg = tmp.join("xdg");
         fs::create_dir_all(&ws).unwrap();
-        fs::create_dir_all(xdg.join("ofch")).unwrap();
-        fs::write(
-            xdg.join("ofch/mcp.json"),
-            json!({
-                "mcpServers": {
-                    "demo": {
-                        "command": "/bin/sh",
-                        "args": ["-c", DEMO_MCP_APP]
-                    }
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
-        std::env::set_var("XDG_CONFIG_HOME", &xdg);
-        ofch_core::mcp::clear_known_tools_cache();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let ipc_tok = random_hex(32);
         let state = AppState::new(Some(tmp.join("desk")), ipc_tok.clone(), format!("http://{addr}"));
+        let mut servers = Map::new();
+        servers.insert(
+            "demo".into(),
+            json!({
+                "command": "/bin/sh",
+                "args": ["-c", DEMO_MCP_APP]
+            }),
+        );
+        state.mcp_apps.set_test_servers(servers);
         let mut settings = Map::new();
         settings.insert("trust_mode".into(), json!(true));
         state.store.update_settings(&settings);
@@ -8109,11 +8099,6 @@ done
 
         state.mcp_apps.close_all();
         srv.abort();
-        if let Some(prev) = prev_xdg {
-            std::env::set_var("XDG_CONFIG_HOME", prev);
-        } else {
-            std::env::remove_var("XDG_CONFIG_HOME");
-        }
         let _ = fs::remove_dir_all(&tmp);
     }
 }

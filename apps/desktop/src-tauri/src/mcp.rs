@@ -109,6 +109,8 @@ pub struct McpAppManager {
     rendered: Mutex<HashMap<String, RenderedApp>>,
     in_flight: Arc<Mutex<HashMap<String, usize>>>,
     sse_tx: broadcast::Sender<Value>,
+    #[cfg(test)]
+    servers_override: Mutex<Option<Map<String, Value>>>,
 }
 
 impl McpAppManager {
@@ -119,7 +121,27 @@ impl McpAppManager {
             rendered: Mutex::new(HashMap::new()),
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             sse_tx,
+            #[cfg(test)]
+            servers_override: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_test_servers(&self, servers: Map<String, Value>) {
+        *self.servers_override.lock().unwrap_or_else(|e| e.into_inner()) = Some(servers);
+    }
+
+    fn load_servers(&self) -> Map<String, Value> {
+        #[cfg(test)]
+        if let Some(override_map) = self
+            .servers_override
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return override_map;
+        }
+        mcp::load_servers()
     }
 
     fn views_file(session_dir: &Path) -> Option<(PathBuf, PathBuf)> {
@@ -753,7 +775,7 @@ pub async fn h_mcp_apps_catalog(
         .unwrap_or(false);
     let mgr = state.mcp_apps.clone();
     let apps = blocking(move || {
-        let servers = mcp::load_servers();
+        let servers = mgr.load_servers();
         let l = launch(&data_dir, &[], trust);
         let mut catalog = Vec::new();
         for (name, cfg) in servers {
@@ -819,7 +841,7 @@ pub async fn h_launch_mcp_app(
         Ok(ctx) => ctx,
         Err(resp) => return resp,
     };
-    let servers = mcp::load_servers();
+    let servers = state.mcp_apps.load_servers();
     let Some(cfg) = servers.get(&req.server).cloned() else {
         return problem_status(StatusCode::NOT_FOUND, format!("Unknown MCP server `{}`.", req.server));
     };
@@ -905,7 +927,7 @@ pub async fn h_prepare_mcp_app(
     };
     let server = view["server"].as_str().unwrap_or("").to_string();
     let uri = view["resource_uri"].as_str().unwrap_or("").to_string();
-    let servers = mcp::load_servers();
+    let servers = state.mcp_apps.load_servers();
     let Some(cfg) = servers.get(&server).cloned() else {
         return problem_status(StatusCode::NOT_FOUND, format!("MCP server `{server}` is no longer configured."));
     };
@@ -989,7 +1011,7 @@ pub async fn h_mcp_app_rpc(
         return problem_status(StatusCode::NOT_FOUND, "MCP App view not found");
     };
     let server = view["server"].as_str().unwrap_or("").to_string();
-    let servers = mcp::load_servers();
+    let servers = state.mcp_apps.load_servers();
     let Some(cfg) = servers.get(&server).cloned() else {
         return problem_status(StatusCode::NOT_FOUND, format!("MCP server `{server}` is not configured."));
     };
