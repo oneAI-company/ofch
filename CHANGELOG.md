@@ -2,6 +2,13 @@
 
 One section per release. The desktop update card and the GitHub release page show these lines, so each release has at most four, and each line has at most 60 characters.
 
+## 0.11.0
+
+- Render interactive MCP Apps in Desktop's Apps tab and chat
+- Launch MCP UI apps directly or expand them fullscreen
+- Sandbox MCP Apps with strict CSP and persistent sessions
+- Add oneai-gateway setup skill for CLIs and backend apps
+
 ## 0.10.4
 
 - Add Claude Auto, Gemini Auto, and OpenAI Auto models
