@@ -279,6 +279,15 @@ pub struct StateFileLock {
     _file: File,
 }
 
+impl Drop for StateFileLock {
+    fn drop(&mut self) {
+        // Explicit LOCK_UN releases the lock on the open file description immediately even if
+        // another thread briefly duplicated this fd via fork() before exec() closes O_CLOEXEC fds.
+        #[cfg(unix)]
+        let _ = flock_fd(&self._file, libc::LOCK_UN);
+    }
+}
+
 impl StateFileLock {
     pub fn acquire(data_dir: &Path) -> io::Result<Self> {
         let canon = ensure_private_dir(data_dir)?;
@@ -298,9 +307,18 @@ pub struct TurnLockInfo {
 }
 
 /// Cross-process non-blocking turn lock on `<data_dir>/sessions/<id>/.turn.lock`.
-/// Automatically released by the OS kernel when dropped or if the owning process crashes.
+/// Released explicitly on drop (`LOCK_UN`) and automatically by the OS kernel if the owning process crashes.
 pub struct SessionTurnLock {
     _file: File,
+}
+
+impl Drop for SessionTurnLock {
+    fn drop(&mut self) {
+        // Explicit LOCK_UN releases the lock on the open file description immediately even if
+        // another thread briefly duplicated this fd via fork() before exec() closes O_CLOEXEC fds.
+        #[cfg(unix)]
+        let _ = flock_fd(&self._file, libc::LOCK_UN);
+    }
 }
 
 impl SessionTurnLock {
@@ -390,7 +408,8 @@ pub fn inspect_session_turn_lock(data_dir: &Path, session_id: &str) -> Option<Tu
     #[cfg(unix)]
     match flock_fd(&file, libc::LOCK_EX | libc::LOCK_NB) {
         Ok(()) => {
-            // Immediately unlocked on drop: nobody holds the lock right now.
+            // Release explicitly before closing so a concurrent fork() cannot hold the probe lock.
+            let _ = flock_fd(&file, libc::LOCK_UN);
             None
         }
         Err(err) if err.kind() == io::ErrorKind::WouldBlock => Some(
@@ -1325,6 +1344,47 @@ mod tests {
         assert!(inspect_session_turn_lock(&data, "thr-lock-1").is_none());
         let lock2 = SessionTurnLock::try_acquire(&data, "thr-lock-1", "desktop").unwrap();
         drop(lock2);
+        let _ = fs::remove_dir_all(&data);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn turn_lock_releases_immediately_during_concurrent_forks() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let data = temp_dir("lock-fork");
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut spawners = Vec::new();
+        for _ in 0..2 {
+            let s = stop.clone();
+            spawners.push(std::thread::spawn(move || {
+                while !s.load(Ordering::Relaxed) {
+                    let mut cmd = Command::new("/bin/sh");
+                    cmd.args(["-c", ":"]);
+                    // SAFETY: no-op closure forces Rust's fork+exec path instead of posix_spawn,
+                    // reproducing the brief window where a child inherits O_CLOEXEC fds before exec.
+                    unsafe {
+                        cmd.pre_exec(|| Ok(()));
+                    }
+                    let _ = cmd.status();
+                }
+            }));
+        }
+
+        for i in 0..200 {
+            let lock = SessionTurnLock::try_acquire(&data, "thr-fork-race", "desktop")
+                .unwrap_or_else(|e| panic!("iteration {i} falsely locked by {e:?}"));
+            std::thread::sleep(std::time::Duration::from_micros(100));
+            drop(lock);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        for h in spawners {
+            let _ = h.join();
+        }
         let _ = fs::remove_dir_all(&data);
     }
 
