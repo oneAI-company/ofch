@@ -8,15 +8,18 @@ import type {
   DiffColorScheme,
   DiffLayout,
   DiffPayload,
+  McpAppContextAttachment,
+  McpAppView,
   Thread,
   TranscriptEntry,
 } from "../lib/types";
 import { ArtifactsPane } from "./ArtifactsPane";
 import { BrowserPane } from "./BrowserPane";
 import { DiffPane } from "./DiffPane";
+import { McpAppsPane } from "./McpAppsPane";
 import { TurnPicker } from "./TurnPicker";
 
-export type InspectorTab = "diff" | "artifacts" | "browser" | "context";
+export type InspectorTab = "diff" | "artifacts" | "apps" | "browser" | "context";
 
 interface InspectorProps {
   thread: Thread;
@@ -33,6 +36,12 @@ interface InspectorProps {
   selectedArtifact: string | null;
   onSelectArtifact: (name: string) => void;
   onRefreshArtifacts: () => void;
+  mcpApps: McpAppView[];
+  selectedMcpAppId: string | null;
+  onSelectMcpApp: (viewId: string) => void;
+  onMcpAppsChanged: (nextViews?: McpAppView[]) => void;
+  onMcpAppSendMessage: (text: string) => Promise<boolean>;
+  onMcpAppUpdateContext: (viewId: string, attachments: McpAppContextAttachment[]) => void;
   activeTab: InspectorTab;
   onTabChange: (tab: InspectorTab) => void;
   onAddNote: (note: string) => void;
@@ -69,6 +78,12 @@ export const Inspector = memo(function Inspector({
   selectedArtifact,
   onSelectArtifact,
   onRefreshArtifacts,
+  mcpApps,
+  selectedMcpAppId,
+  onSelectMcpApp,
+  onMcpAppsChanged,
+  onMcpAppSendMessage,
+  onMcpAppUpdateContext,
   activeTab,
   onTabChange,
   onAddNote,
@@ -128,6 +143,19 @@ export const Inspector = memo(function Inspector({
 
         <button
           type="button"
+          className={`insp-tab ${activeTab === "apps" ? "is-active" : ""}`}
+          onClick={() => onTabChange("apps")}
+        >
+          <span>Apps</span>
+          {mcpApps.length > 0 && (
+            <span style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: "var(--accent-pine)" }}>
+              {mcpApps.length}
+            </span>
+          )}
+        </button>
+
+        <button
+          type="button"
           className={`insp-tab ${activeTab === "browser" ? "is-active" : ""}`}
           onClick={() => onTabChange("browser")}
         >
@@ -170,6 +198,17 @@ export const Inspector = memo(function Inspector({
           selectedName={selectedArtifact}
           onSelectName={onSelectArtifact}
           onDeleted={onRefreshArtifacts}
+          onNotify={onNotify}
+        />
+      ) : activeTab === "apps" ? (
+        <McpAppsPane
+          threadId={thread.id}
+          views={mcpApps}
+          selectedViewId={selectedMcpAppId}
+          onSelectView={onSelectMcpApp}
+          onViewsChanged={onMcpAppsChanged}
+          onSendMessage={onMcpAppSendMessage}
+          onUpdateModelContext={onMcpAppUpdateContext}
           onNotify={onNotify}
         />
       ) : activeTab === "browser" ? (

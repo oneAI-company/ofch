@@ -410,6 +410,82 @@ export interface ArtifactChangeRef {
   updated_at: string;
 }
 
+export interface McpAppEntrypoint {
+  type: "aux_pane" | "global" | string;
+  title?: string;
+  hideFloatingComposer?: boolean;
+}
+
+export interface McpAppChangeRef {
+  id: string;
+  server: string;
+  tool_name: string;
+  tool_title: string;
+  resource_uri: string;
+  prefers_pane: boolean;
+  status: string;
+  revision: number;
+  updated_at: string;
+}
+
+export interface McpAppView {
+  id: string;
+  thread_id: string;
+  server: string;
+  tool_name: string;
+  tool_title: string;
+  tool?: Record<string, unknown>;
+  resource_uri: string;
+  prefers_pane: boolean;
+  entrypoints?: McpAppEntrypoint[];
+  args?: Record<string, unknown>;
+  result?: Record<string, unknown> | null;
+  status: "loading" | "ready" | "error" | "cancelled";
+  cancel_reason?: string | null;
+  revision: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface McpAppCatalogItem {
+  server: string;
+  tool: string;
+  title: string;
+  description: string;
+  resource_uri: string;
+  prefers_pane: boolean;
+  entrypoints?: McpAppEntrypoint[];
+  can_launch_empty: boolean;
+}
+
+export interface McpAppPrepared {
+  render_url: string;
+  mime_type: string;
+  csp: {
+    connectDomains?: string[];
+    resourceDomains?: string[];
+    frameDomains?: string[];
+    baseUriDomains?: string[];
+  };
+  permissions: {
+    camera?: Record<string, never>;
+    microphone?: Record<string, never>;
+    geolocation?: Record<string, never>;
+    clipboardWrite?: Record<string, never>;
+  };
+  prefers_border?: boolean | null;
+  scrollable: boolean;
+  view: McpAppView;
+}
+
+export interface McpAppContextAttachment {
+  viewId: string;
+  appTitle: string;
+  label: string;
+  description?: string;
+  text: string;
+}
+
 export interface ArtifactVersion {
   v: number;
   ts: string;
@@ -506,6 +582,7 @@ export interface HistoryItem {
   thoughts?: string;
   tools?: ToolRecord[];
   artifacts?: ArtifactChangeRef[];
+  mcp_apps?: McpAppChangeRef[];
   input_tokens?: number;
   cached_tokens?: number;
   cache_pct?: number;

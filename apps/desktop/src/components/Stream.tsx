@@ -1,7 +1,14 @@
 import { memo, useEffect, useState } from "react";
-import { Clock, FileText, Sparkles } from "lucide-react";
-import type { HistoryItem, Thread, ThreadTimer } from "../lib/types";
+import { Blocks, Clock, FileText, PanelRight, RefreshCw, Sparkles } from "lucide-react";
+import type {
+  HistoryItem,
+  McpAppContextAttachment,
+  McpAppView,
+  Thread,
+  ThreadTimer,
+} from "../lib/types";
 import { Markdown } from "./Markdown";
+import { McpAppFrame } from "./McpAppFrame";
 
 export interface LiveActivity {
   phase: string;
@@ -16,6 +23,7 @@ interface StreamProps {
   showReasoning: boolean;
   showToolTurns?: boolean;
   liveActivity: LiveActivity | null;
+  mcpApps?: McpAppView[];
   onAbort: () => void;
   onContinue: () => void;
   signedIn: boolean;
@@ -23,6 +31,10 @@ interface StreamProps {
   onRunCommand: (command: string) => void;
   onCopyCode: () => void;
   onOpenArtifact: (name: string) => void;
+  onOpenMcpApp?: (viewId: string) => void;
+  onMcpAppSendMessage?: (text: string) => Promise<boolean>;
+  onMcpAppUpdateContext?: (viewId: string, attachments: McpAppContextAttachment[]) => void;
+  onNotify?: (msg: string) => void;
   onStarterPrompt: (text: string) => void;
   onWakeTimer: (timerId: string) => void;
   onCancelTimer: (timerId: string) => void;
@@ -132,31 +144,45 @@ const UserHistoryRow = memo(function UserHistoryRow({
 });
 
 const TurnHistoryRow = memo(function TurnHistoryRow({
+  threadId,
   item,
   idx,
   fallbackModel,
   showReasoning,
   showToolTurns,
+  mcpApps,
   onRunCommand,
   onCopyCode,
   onOpenArtifact,
+  onOpenMcpApp,
+  onMcpAppSendMessage,
+  onMcpAppUpdateContext,
+  onNotify,
 }: {
+  threadId: string;
   item: HistoryItem;
   idx: number;
   fallbackModel: string;
   showReasoning: boolean;
   showToolTurns: boolean;
+  mcpApps: McpAppView[];
   onRunCommand: (command: string) => void;
   onCopyCode: () => void;
   onOpenArtifact: (name: string) => void;
+  onOpenMcpApp?: (viewId: string) => void;
+  onMcpAppSendMessage?: (text: string) => Promise<boolean>;
+  onMcpAppUpdateContext?: (viewId: string, attachments: McpAppContextAttachment[]) => void;
+  onNotify?: (msg: string) => void;
 }) {
   const [openTools, setOpenTools] = useState<Record<number, boolean>>({});
   const [thoughtsOpen, setThoughtsOpen] = useState(false);
+  const [inlineReloads, setInlineReloads] = useState<Record<string, number>>({});
 
   const turnNo = item.turn || idx;
   const hasVisibleContent = Boolean(
     (item.text && item.text.trim()) ||
     (item.artifacts && item.artifacts.length > 0) ||
+    (item.mcp_apps && item.mcp_apps.length > 0) ||
     (showReasoning && item.thoughts),
   );
   // Hide pure intermediate tool-only turns by default (enable via Settings -> Show intermediate tool & turn logs)
@@ -271,6 +297,87 @@ const TurnHistoryRow = memo(function TurnHistoryRow({
         </div>
       )}
 
+      {(item.mcp_apps || []).length > 0 && (
+        <div className="stream-mcp-apps">
+          {(item.mcp_apps || []).map((ref) => {
+            const liveView = mcpApps.find((v) => v.id === ref.id);
+            const renderInline = !ref.prefers_pane && Boolean(liveView);
+            if (renderInline && liveView) {
+              return (
+                <div key={`${ref.id}-${ref.revision}`} className="mcp-inline-card">
+                  <div className="mcp-inline-head">
+                    <span className="mcp-inline-title">
+                      <Blocks size={13} style={{ color: "var(--accent-pine)", flexShrink: 0 }} />
+                      <span>{liveView.tool_title}</span>
+                      <span className="stream-artifact-meta">
+                        {liveView.server} · {liveView.tool_name}
+                      </span>
+                    </span>
+                    <span className="mcp-inline-actions">
+                      <button
+                        type="button"
+                        className="art-icon-btn"
+                        title="Reload MCP App"
+                        onClick={() =>
+                          setInlineReloads((prev) => ({
+                            ...prev,
+                            [liveView.id]: (prev[liveView.id] || 0) + 1,
+                          }))
+                        }
+                      >
+                        <RefreshCw size={12} />
+                      </button>
+                      {onOpenMcpApp && (
+                        <button
+                          type="button"
+                          className="art-icon-btn"
+                          title="Open in Apps pane"
+                          onClick={() => onOpenMcpApp(liveView.id)}
+                        >
+                          <PanelRight size={12} />
+                        </button>
+                      )}
+                    </span>
+                  </div>
+                  <McpAppFrame
+                    threadId={threadId}
+                    view={liveView}
+                    surface="inline"
+                    reloadKey={inlineReloads[liveView.id] || 0}
+                    onRequestDisplayMode={(mode) => {
+                      if (mode === "fullscreen" && onOpenMcpApp) {
+                        onOpenMcpApp(liveView.id);
+                      }
+                      return "inline";
+                    }}
+                    onSendMessage={onMcpAppSendMessage}
+                    onUpdateModelContext={onMcpAppUpdateContext}
+                    onNotify={onNotify}
+                  />
+                </div>
+              );
+            }
+            return (
+              <button
+                key={`${ref.id}-${ref.revision}`}
+                type="button"
+                className="stream-artifact-row"
+                onClick={() => onOpenMcpApp?.(ref.id)}
+              >
+                <span className="stream-artifact-left">
+                  <Blocks size={14} style={{ color: "var(--accent-pine)", flexShrink: 0 }} />
+                  <span className="stream-artifact-name">{ref.tool_title}</span>
+                  <span className="stream-artifact-meta">
+                    {ref.server} · {ref.tool_name}
+                  </span>
+                </span>
+                <span className="stream-artifact-cta">Open in Apps →</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {item.text ? (
         <div>
           <Markdown text={item.text} onRunCommand={onRunCommand} onCopyCode={onCopyCode} />
@@ -299,6 +406,7 @@ export const Stream = memo(function Stream({
   showReasoning,
   showToolTurns = false,
   liveActivity,
+  mcpApps = [],
   onAbort,
   onContinue,
   signedIn,
@@ -306,6 +414,10 @@ export const Stream = memo(function Stream({
   onRunCommand,
   onCopyCode,
   onOpenArtifact,
+  onOpenMcpApp,
+  onMcpAppSendMessage,
+  onMcpAppUpdateContext,
+  onNotify,
   onStarterPrompt,
   onWakeTimer,
   onCancelTimer,
@@ -443,14 +555,20 @@ export const Stream = memo(function Stream({
         ) : (
           <TurnHistoryRow
             key={`${thread.id}-t-${idx}`}
+            threadId={thread.id}
             item={item}
             idx={idx}
             fallbackModel={thread.model}
             showReasoning={showReasoning}
             showToolTurns={showToolTurns}
+            mcpApps={mcpApps}
             onRunCommand={onRunCommand}
             onCopyCode={onCopyCode}
             onOpenArtifact={onOpenArtifact}
+            onOpenMcpApp={onOpenMcpApp}
+            onMcpAppSendMessage={onMcpAppSendMessage}
+            onMcpAppUpdateContext={onMcpAppUpdateContext}
+            onNotify={onNotify}
           />
         ),
       )}

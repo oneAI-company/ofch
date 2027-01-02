@@ -30,8 +30,9 @@ export function McpSettings({ onNotify }: { onNotify: (msg: string) => void }) {
     setNotes(({ [name]: _, ...rest }) => rest);
     let note: { text: string; bad: boolean };
     try {
-      const { tools, changing } = await api.connectMcpServer(name);
-      note = { text: `Works. ${tools} tools, ${changing} of them can change something.`, bad: false };
+      const { tools, changing, ui_apps } = await api.connectMcpServer(name);
+      const appNote = ui_apps && ui_apps > 0 ? `, ${ui_apps} UI ${ui_apps === 1 ? "app" : "apps"}` : "";
+      note = { text: `Works. ${tools} tools${appNote}, ${changing} of them can change something.`, bad: false };
     } catch (err) {
       note = { text: errorText(err), bad: true };
     }
